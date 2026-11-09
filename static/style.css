@@ -185,6 +185,16 @@ select:focus {
     gap: 0.5rem;
 }
 
+/* slider readouts: fixed width so dragging does not resize the track */
+#gain-display,
+#ppm-display {
+    flex: 0 0 auto;
+    min-width: 4.8rem;
+    text-align: right;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
 input[type="range"] {
     flex: 1;
     height: 4px;

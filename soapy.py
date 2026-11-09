@@ -540,6 +540,7 @@ class SoapyRx:
             self._apply_sample_rate(rate)
             if self._stream is not None:
                 self.restart_stream()
+            self._apply_ppm_locked()
             return self.sample_rate
 
     def get_sample_rate(self) -> float:
@@ -553,6 +554,9 @@ class SoapyRx:
             if code != 0:
                 _raise_soapy(f"setFrequency({freq})", code)
             self.center_freq = float(freq)
+            # the sdrplay driver applies the ppm factor to the LO it is handed,
+            # so every retune would silently drop the correction: redo it here
+            self._apply_ppm_locked()
             return self.center_freq
 
     def get_frequency(self) -> float:
@@ -622,6 +626,19 @@ class SoapyRx:
             return float(
                 self._l.SoapySDRDevice_getFrequencyCorrection(self._dev, RX, self.channel)
             )
+
+    def _apply_ppm_locked(self) -> None:
+        """Write the stored ppm to the driver again (caller holds the lock)."""
+        ppm = getattr(self, "frequency_correction", 0.0)
+        if not ppm:
+            return
+        if not self._l.SoapySDRDevice_hasFrequencyCorrection(self._dev, RX, self.channel):
+            return
+        code = self._l.SoapySDRDevice_setFrequencyCorrection(
+            self._dev, RX, self.channel, float(ppm)
+        )
+        if code != 0:
+            _raise_soapy(f"setFrequencyCorrection({ppm})", code)
 
     def set_frequency_correction(self, ppm: float) -> bool:
         """Apply a crystal correction in ppm; returns False if unsupported.

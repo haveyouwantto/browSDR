@@ -144,6 +144,19 @@ The old keys (`sdr_enabled`, `sdr_command`, `sdr_args`, `sdr_host`,
 `sdr_port`) still work: when `sdr_command` is set and `source` is absent, the
 rtl_tcp source is used.
 
+## Crystal (ppm) correction
+
+The sidebar **Source** section has a *Freq. Correction* slider (±200 ppm,
+0.5 ppm steps, **Zero** button).  `ppm` is the error of the reference crystal:
+positive means the radio tunes high, so the LO is moved to
+`f / (1 + ppm*1e-6)` and carriers appear higher by `f * ppm * 1e-6`
+(~17.8 Hz/ppm at 17.81 MHz).  Move it until a known carrier (time station,
+broadcast on a nominal frequency) sits exactly on its frequency.
+
+The value is applied on the hardware thread, re-applied after every retune
+(the SDRplay driver forgets it when the LO is reprogrammed), reported in
+`/api/status` as `frequency_correction` and persisted in `config.json`.
+
 ## Waterfall / spectrum controls
 
 | gesture | action |
