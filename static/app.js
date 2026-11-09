@@ -1405,6 +1405,51 @@ let audioReader = null;
 let audioStreaming = false;
 let audioStopped = false;
 
+/* ------------------------------------------------------- screen wake lock */
+
+/*
+ * Keep the display awake while audio plays.  The browser drops the lock
+ * whenever the page is hidden, so it is re-taken on visibilitychange; and it
+ * is only available in a secure context (https or localhost), where the whole
+ * thing is a no-op.
+ */
+let wakeLock = null;
+let wakeLockPending = false;
+
+function syncWakeLock() {
+    const wanted = audioStreaming && document.visibilityState !== 'hidden';
+
+    if (wanted) {
+        if (wakeLockPending || (wakeLock && !wakeLock.released)) return;
+        if (typeof navigator === 'undefined' || !navigator.wakeLock) return;
+        wakeLockPending = true;
+        navigator.wakeLock.request('screen').then((lock) => {
+            wakeLockPending = false;
+            wakeLock = lock;
+            lock.addEventListener('release', () => {
+                if (wakeLock === lock) wakeLock = null;
+            });
+            // the user may have stopped the audio while we were acquiring
+            if (!audioStreaming) syncWakeLock();
+        }).catch(() => {
+            wakeLockPending = false;
+            wakeLock = null;
+        });
+        return;
+    }
+
+    if (wakeLock) {
+        const lock = wakeLock;
+        wakeLock = null;
+        try {
+            const p = lock.release();
+            if (p && p.catch) p.catch(() => {});
+        } catch (e) { /* already gone */ }
+    }
+}
+
+document.addEventListener('visibilitychange', syncWakeLock);
+
 /** Mirror the audio state on the sidebar and quick tune panel buttons. */
 function setAudioUi() {
     const on = audioStreaming;
@@ -1417,6 +1462,7 @@ function setAudioUi() {
         btn.innerText = on ? 'STOP AUDIO' : 'START AUDIO';
         btn.style.opacity = on ? '0.8' : '';
     }
+    syncWakeLock();
 }
 
 const TARGET_BUFFER = 1;

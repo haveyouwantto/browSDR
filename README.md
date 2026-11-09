@@ -204,6 +204,11 @@ without the sidebar:
 * **AUDIO** starts and stops the audio stream (it reads `STOP` and lights up
   while playing; the sidebar button mirrors it), and **AUTO** fits the level
   window to the live spectrum - the same auto scale as the sidebar button.
+  While audio plays the page holds a **Screen Wake Lock** so the display does
+  not sleep, and it re-takes the lock whenever the tab becomes visible again
+  (the browser drops it while the page is hidden).  Wake locks need a secure
+  context, so this is active on `https://` or `localhost` and a no-op over
+  plain `http://` on the LAN.
 * the header shows the hardware centre frequency and the current span.
 
 ## HTTP API
