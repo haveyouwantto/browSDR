@@ -189,7 +189,7 @@ select:focus {
 #gain-display,
 #ppm-display {
     flex: 0 0 auto;
-    min-width: 4.8rem;
+    min-width: 10ch;
     text-align: right;
     white-space: nowrap;
     font-variant-numeric: tabular-nums;

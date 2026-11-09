@@ -9,7 +9,7 @@
     "auto_gain": false,
     "antenna": "",
     "bandwidth": 0,
-    "frequency_correction": 0,
+    "frequency_correction": 18,
     "buffer_seconds": 1.5,
     "dsp_threads": 3,
     "rtl_tcp_host": "127.0.0.1",

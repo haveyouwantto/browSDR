@@ -533,7 +533,7 @@ function applyStatus(st) {
     }
     const ppm = st.frequency_correction !== undefined ? st.frequency_correction : dev.frequency_correction;
     if (ppm !== undefined && ppm !== null && Date.now() - ppmTouchTs > 3000) {
-        ppmSlider.value = ppm;
+        ppmSlider.value = sliderFromPpm(ppm);
         ppmDisplay.innerText = formatPpm(ppm);
     }
 
@@ -1067,22 +1067,55 @@ bandwidthSelect.onchange = () => {
 
 /* --- crystal (ppm) correction -------------------------------------- */
 
-function formatPpm(v) {
-    const n = Number(v) || 0;
-    const txt = n.toFixed(1).replace(/\.0$/, '');
-    return `${n > 0 ? '+' : ''}${txt} ppm`;
+/*
+ * The slider is a taper, not the ppm value itself: position ±PPM_STEPS maps
+ * to ppm by a square law, so one arrow-key press is a few hundredths of a ppm
+ * next to zero (where everyone ends up hunting for the last few Hz) and ~0.4
+ * ppm at the ends.  The API and config always carry the real ppm value.
+ */
+const PPM_MAX = 200;
+const PPM_STEPS = 1000;
+
+/** slider position (-1000..1000) -> ppm */
+function ppmFromSlider(pos) {
+    const p = Math.max(-PPM_STEPS, Math.min(PPM_STEPS, Number(pos) || 0));
+    const u = p / PPM_STEPS;
+    const ppm = Math.sign(u) * PPM_MAX * u * u;
+    const abs = Math.abs(ppm);
+    const q = abs < 0.1 ? 1000 : abs < 10 ? 100 : 10;   // 0.001 / 0.01 / 0.1 ppm
+    return Math.round(ppm * q) / q;
 }
 
-function setPpm(v, apply) {
-    const n = Math.max(ppmSlider.min, Math.min(ppmSlider.max, Number(v) || 0));
-    ppmSlider.value = n;
+/** ppm -> slider position (inverse of ppmFromSlider) */
+function sliderFromPpm(ppm) {
+    const n = Math.max(-PPM_MAX, Math.min(PPM_MAX, Number(ppm) || 0));
+    const u = Math.sign(n) * Math.sqrt(Math.abs(n) / PPM_MAX);
+    return Math.round(u * PPM_STEPS);
+}
+
+function formatPpm(v) {
+    let n = Number(v) || 0;
+    if (Math.abs(n) < 0.0005) n = 0;                // no "-0.000 ppm"
+    if (n === 0) return '0 ppm';
+    const abs = Math.abs(n);
+    const digits = abs >= 10 ? 1 : abs >= 0.1 ? 2 : 3;   // fine values, fine labels
+    return `${n > 0 ? '+' : ''}${n.toFixed(digits)} ppm`;
+}
+
+function setPpm(ppm, apply) {
+    const n = Math.max(-PPM_MAX, Math.min(PPM_MAX, Number(ppm) || 0));
+    ppmSlider.value = sliderFromPpm(n);
     ppmDisplay.innerText = formatPpm(n);
     ppmTouchTs = Date.now();
     if (apply) applySettings({ frequency_correction: n });
 }
 
-ppmSlider.oninput = () => setPpm(ppmSlider.value, false);
-ppmSlider.onchange = () => setPpm(ppmSlider.value, true);
+ppmSlider.oninput = () => {
+    const n = ppmFromSlider(ppmSlider.value);
+    ppmDisplay.innerText = formatPpm(n);
+    ppmTouchTs = Date.now();
+};
+ppmSlider.onchange = () => setPpm(ppmFromSlider(ppmSlider.value), true);
 document.getElementById('ppm-zero-btn').onclick = () => setPpm(0, true);
 
 fftMinInput.oninput = () => {
