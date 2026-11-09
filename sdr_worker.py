@@ -444,6 +444,7 @@ class SDRWorker:
         self.auto_gain = bool(self.config.get("auto_gain", self.gain in (None, "", -1)))
         self.antenna = str(self.config.get("antenna", "") or "")
         self.bandwidth = float(self.config.get("bandwidth", 0) or 0)
+        self.ppm = float(self.config.get("frequency_correction", 0) or 0)
 
         buffer_seconds = float(self.config.get("buffer_seconds", 1.5))
         self.ring = RingBuffer(int(self.sample_rate * buffer_seconds))
@@ -621,7 +622,9 @@ class SDRWorker:
             if abs(rate - self.sample_rate) > 1:
                 self._queue(self._hw_set_sample_rate, rate)
         if "frequency_correction" in kwargs:
-            self._queue(self._hw_set_ppm, float(kwargs["frequency_correction"]))
+            ppm = float(kwargs["frequency_correction"] or 0)
+            self.ppm = ppm
+            self._queue(self._hw_set_ppm, ppm)
 
     def _hw_set_center_freq(self, freq: float) -> None:
         assert self.source is not None
@@ -647,7 +650,12 @@ class SDRWorker:
 
     def _hw_set_ppm(self, ppm: float) -> None:
         assert self.source is not None
-        self.source.set_frequency_correction(ppm)
+        set_ppm = getattr(self.source, "set_frequency_correction", None)
+        if set_ppm is None:
+            print(f"SDRWorker: {self.source.kind} has no ppm correction")
+            return
+        if set_ppm(ppm) is False:
+            print(f"SDRWorker: {self.source.kind} driver does not support ppm correction")
 
     def _hw_set_sample_rate(self, rate: float) -> None:
         assert self.source is not None
@@ -682,6 +690,7 @@ class SDRWorker:
             "gain_mode": "auto" if self.auto_gain else "manual",
             "antenna": self.antenna,
             "bandwidth": self.bandwidth,
+            "frequency_correction": self.ppm,
             "formats": [self.source.format] if self.source else [],
             "clients": len(self.clients),
             "streaming": streaming,

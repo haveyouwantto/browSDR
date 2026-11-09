@@ -118,6 +118,10 @@ const demodBwSelect = document.getElementById('demod-bw');
 const sampleRateSelect = document.getElementById('sample-rate-select');
 const antennaSelect = document.getElementById('antenna-select');
 const bandwidthSelect = document.getElementById('bandwidth-select');
+const ppmSlider = document.getElementById('ppm-slider');
+const ppmDisplay = document.getElementById('ppm-display');
+//: last time the ppm slider was touched (polled status must not fight it)
+let ppmTouchTs = 0;
 const deviceLabel = document.getElementById('device-label');
 const stereoIndicator = document.getElementById('stereo-indicator');
 const spanDisplay = document.getElementById('span-display');
@@ -518,6 +522,19 @@ function applyStatus(st) {
     const fr = (dev.frequency_range || [])[0];
     if (fr && fr.maximum > fr.minimum) {
         hwFreqRange = { minimum: fr.minimum, maximum: fr.maximum };
+    }
+
+    // crystal correction: the value lives in the worker, capability in the driver
+    if (dev.frequency_correction_supported === false) {
+        ppmSlider.disabled = true;
+        ppmSlider.title = 'this driver has no ppm correction';
+    } else {
+        ppmSlider.disabled = false;
+    }
+    const ppm = st.frequency_correction !== undefined ? st.frequency_correction : dev.frequency_correction;
+    if (ppm !== undefined && ppm !== null && Date.now() - ppmTouchTs > 3000) {
+        ppmSlider.value = ppm;
+        ppmDisplay.innerText = formatPpm(ppm);
     }
 
     if (dev.gain) {
@@ -1047,6 +1064,26 @@ antennaSelect.onchange = () => {
 bandwidthSelect.onchange = () => {
     applySettings({ bandwidth: Number(bandwidthSelect.value) });
 };
+
+/* --- crystal (ppm) correction -------------------------------------- */
+
+function formatPpm(v) {
+    const n = Number(v) || 0;
+    const txt = n.toFixed(1).replace(/\.0$/, '');
+    return `${n > 0 ? '+' : ''}${txt} ppm`;
+}
+
+function setPpm(v, apply) {
+    const n = Math.max(ppmSlider.min, Math.min(ppmSlider.max, Number(v) || 0));
+    ppmSlider.value = n;
+    ppmDisplay.innerText = formatPpm(n);
+    ppmTouchTs = Date.now();
+    if (apply) applySettings({ frequency_correction: n });
+}
+
+ppmSlider.oninput = () => setPpm(ppmSlider.value, false);
+ppmSlider.onchange = () => setPpm(ppmSlider.value, true);
+document.getElementById('ppm-zero-btn').onclick = () => setPpm(0, true);
 
 fftMinInput.oninput = () => {
     fftMin = Math.min(parseFloat(fftMinInput.value), fftMax - 5);

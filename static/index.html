@@ -80,6 +80,17 @@
                         <label>Analog Bandwidth</label>
                         <select id="bandwidth-select" class="sidebar-select"></select>
                     </div>
+                    <div class="control-group">
+                        <div class="label-row">
+                            <label>Freq. Correction</label>
+                            <button id="ppm-zero-btn" class="mini-btn">Zero</button>
+                        </div>
+                        <div class="range-row">
+                            <input type="range" id="ppm-slider" min="-200" max="200" step="0.5" value="0"
+                                   title="crystal error in ppm: raise it until a known carrier sits on its nominal frequency">
+                            <span id="ppm-display">0 ppm</span>
+                        </div>
+                    </div>
                 </div>
 
                 <div class="control-section">

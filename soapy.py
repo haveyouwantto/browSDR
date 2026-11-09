@@ -174,6 +174,8 @@ def _lib_api(lib: ctypes.CDLL) -> ctypes.CDLL:
 
     lib.SoapySDRDevice_hasFrequencyCorrection.restype = c.c_bool
     lib.SoapySDRDevice_hasFrequencyCorrection.argtypes = [c.c_void_p, c.c_int, c.c_size_t]
+    lib.SoapySDRDevice_getFrequencyCorrection.restype = c.c_double
+    lib.SoapySDRDevice_getFrequencyCorrection.argtypes = [c.c_void_p, c.c_int, c.c_size_t]
     lib.SoapySDRDevice_setFrequencyCorrection.restype = c.c_int
     lib.SoapySDRDevice_setFrequencyCorrection.argtypes = [
         c.c_void_p, c.c_int, c.c_size_t, c.c_double
@@ -354,6 +356,7 @@ class SoapyRx:
             self.set_antenna(antenna)
         if frequency_correction:
             self.set_frequency_correction(frequency_correction)
+        self.frequency_correction = float(frequency_correction or 0.0)
         if settings:
             for k, v in settings.items():
                 self.write_setting(k, v)
@@ -441,6 +444,8 @@ class SoapyRx:
             "stream_format": self.stream_format,
             "frequency": self.get_frequency(),
             "frequency_range": self._frequency_range(),
+            "frequency_correction": self.frequency_correction,
+            "frequency_correction_supported": self.has_frequency_correction(),
         }
 
     def _frequency_range(self) -> List[Dict[str, float]]:
@@ -605,12 +610,40 @@ class SoapyRx:
     def get_gain(self) -> float:
         return float(self._l.SoapySDRDevice_getGain(self._dev, RX, self.channel))
 
-    def set_frequency_correction(self, ppm: float) -> None:
+    def has_frequency_correction(self) -> bool:
+        """True when the driver can apply a frequency (ppm) correction."""
         with self._lock:
-            if self._l.SoapySDRDevice_hasFrequencyCorrection(self._dev, RX, self.channel):
-                self._l.SoapySDRDevice_setFrequencyCorrection(
-                    self._dev, RX, self.channel, float(ppm)
-                )
+            return bool(
+                self._l.SoapySDRDevice_hasFrequencyCorrection(self._dev, RX, self.channel)
+            )
+
+    def get_frequency_correction(self) -> float:
+        with self._lock:
+            return float(
+                self._l.SoapySDRDevice_getFrequencyCorrection(self._dev, RX, self.channel)
+            )
+
+    def set_frequency_correction(self, ppm: float) -> bool:
+        """Apply a crystal correction in ppm; returns False if unsupported.
+
+        ``ppm`` is the *error* of the reference crystal (positive = the radio
+        tunes high), so the driver moves the LO to ``f / (1 + ppm * 1e-6)``.
+        Measured on the RSP1 at 17.81 MHz: +100 ppm raises the apparent
+        frequency of every carrier by 1784 Hz (theory: 1781 Hz).  Turn it up
+        until a known carrier sits on its nominal frequency.
+        """
+        with self._lock:
+            if not self._l.SoapySDRDevice_hasFrequencyCorrection(
+                self._dev, RX, self.channel
+            ):
+                return False
+            code = self._l.SoapySDRDevice_setFrequencyCorrection(
+                self._dev, RX, self.channel, float(ppm)
+            )
+            if code != 0:
+                _raise_soapy(f"setFrequencyCorrection({ppm})", code)
+            self.frequency_correction = float(ppm)
+            return True
 
     def write_setting(self, key: str, value: str) -> None:
         with self._lock:

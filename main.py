@@ -63,6 +63,27 @@ def load_config() -> dict:
     return {}
 
 
+def save_config(updates: dict) -> None:
+    """Persist the given keys in config.json (the file is read at startup)."""
+    if not updates:
+        return
+    config = load_config()
+    changed = {k: v for k, v in updates.items() if config.get(k) != v}
+    if not changed:
+        return
+    config.update(changed)
+    tmp = "config.json.tmp"
+    try:
+        mode = os.stat("config.json").st_mode if os.path.exists("config.json") else 0o644
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(config, fh, indent=4)
+            fh.write("\n")
+        os.chmod(tmp, mode)
+        os.replace(tmp, "config.json")
+    except Exception as exc:  # noqa: BLE001
+        print(f"cannot write config.json: {exc}")
+
+
 @app.on_event("startup")
 async def startup_event() -> None:
     global sdr_worker
@@ -177,7 +198,7 @@ async def api_settings(request: Request) -> JSONResponse:
         config.update({k: v for k, v in data.items() if k in restart_keys})
         config.update({k: v for k, v in data.items()
                        if k in ("sample_rate", "center_freq", "gain", "auto_gain",
-                                "antenna", "bandwidth")})
+                                "antenna", "bandwidth", "frequency_correction")})
         ok = await sdr_worker.restart(config)
         return JSONResponse(
             {"status": "ok" if ok else "error", "status_detail": sdr_worker.status()},
@@ -199,6 +220,9 @@ async def api_settings(request: Request) -> JSONResponse:
     else:
         sdr_worker.set_hardware(**data)
         await asyncio.sleep(0.15)
+    if "frequency_correction" in data and data["frequency_correction"] is not None:
+        ppm = float(data["frequency_correction"])
+        save_config({"frequency_correction": int(ppm) if ppm.is_integer() else ppm})
     return JSONResponse({"status": "ok", "status_detail": sdr_worker.status()})
 
 
