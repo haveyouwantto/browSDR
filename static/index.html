@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>browSDR - Web SDR</title>
+    <link rel="stylesheet" href="static/style.css">
+</head>
+
+<body>
+    <div id="app">
+        <!-- Mobile Header -->
+        <div class="mobile-header">
+            <button id="sidebar-toggle" class="icon-btn">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M3 12h18M3 6h18M3 18h18" />
+                </svg>
+            </button>
+            <h1 class="mobile-title">browSDR</h1>
+            <div id="mobile-status" class="mobile-status"></div>
+        </div>
+
+        <!-- Sidebar Overlay -->
+        <div id="sidebar-overlay"></div>
+
+        <!-- Sidebar -->
+        <aside id="sidebar">
+            <div class="sidebar-header">
+                <h1>browSDR</h1>
+                <button id="sidebar-close" class="icon-btn mobile-only">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M18 6L6 18M6 6l12 12" />
+                    </svg>
+                </button>
+            </div>
+
+            <div class="sidebar-content">
+                <!-- Status Display -->
+                <div class="status-panel">
+                    <div id="center-freq-display" class="freq-box">000.000.000</div>
+                    <div id="demod-freq-display" class="freq-box small">Demod: 000.000 MHz</div>
+                    <div id="span-display" class="freq-box small">Span: -</div>
+                </div>
+
+                <!-- Controls -->
+                <div class="control-section">
+                    <h3>Frequency Control</h3>
+                    <div class="control-group">
+                        <label>Center Freq (Hz)</label>
+                        <div class="input-row">
+                            <input type="number" id="center-freq-input" value="100000000">
+                            <button id="set-center-btn">Set</button>
+                        </div>
+                    </div>
+                    <div class="control-group">
+                        <label>Demod Freq (Hz)</label>
+                        <div class="input-row">
+                            <input type="number" id="demod-freq-input" value="100000000">
+                            <button id="set-demod-btn">Set</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="control-section">
+                    <h3>Source</h3>
+                    <div class="control-group">
+                        <label>Device</label>
+                        <div id="device-label" class="freq-box small">-</div>
+                    </div>
+                    <div class="control-group">
+                        <label>Sample Rate</label>
+                        <select id="sample-rate-select" class="sidebar-select"></select>
+                    </div>
+                    <div class="control-group">
+                        <label>Antenna</label>
+                        <select id="antenna-select" class="sidebar-select"></select>
+                    </div>
+                    <div class="control-group">
+                        <label>Analog Bandwidth</label>
+                        <select id="bandwidth-select" class="sidebar-select"></select>
+                    </div>
+                </div>
+
+                <div class="control-section">
+                    <h3>Display</h3>
+                    <div class="control-group">
+                        <label>Zoom Level</label>
+                        <div class="range-row">
+                            <input type="range" id="zoom-slider" min="0" max="1" step="0.01" value="0">
+                            <span id="zoom-display">Full</span>
+                        </div>
+                    </div>
+                    <div class="control-group">
+                        <div class="label-row">
+                            <label>FFT Range (dB)</label>
+                            <button id="auto-range-btn" class="mini-btn">Auto</button>
+                        </div>
+                        <div class="range-inputs">
+                            <input type="range" id="fft-min" min="-200" max="50" step="1" value="-80">
+                            <input type="range" id="fft-max" min="-200" max="50" step="1" value="0">
+                        </div>
+                    </div>
+                    <div class="control-group check-row">
+                        <label class="checkbox-label">
+                            <input type="checkbox" id="fft-enable-checkbox" checked>
+                            <span>Enable FFT</span>
+                        </label>
+                    </div>
+                </div>
+
+                <div class="control-section">
+                    <h3>Receiver</h3>
+                    <div class="control-group">
+                        <label>Mode &amp; Bandwidth</label>
+                        <div class="input-row">
+                            <select id="demod-mode" class="sidebar-select">
+                                <option value="AM">AM</option>
+                                <option value="SAM">SAM</option>
+                                <option value="USB">USB</option>
+                                <option value="LSB">LSB</option>
+                                <option value="CW">CW</option>
+                                <option value="NFM">NFM</option>
+                                <option value="WFM">WFM</option>
+                                <option value="RAW">RAW</option>
+                            </select>
+                            <select id="demod-bw" class="sidebar-select">
+                                <!-- Populated via JS -->
+                            </select>
+                        </div>
+                    </div>
+                    <div class="control-group">
+                        <div class="label-row">
+                            <label>RF Gain</label>
+                            <label class="checkbox-label">
+                                <input type="checkbox" id="gain-auto" checked>
+                                <span style="font-size:0.75rem">Auto</span>
+                            </label>
+                        </div>
+                        <div class="range-row">
+                            <input type="range" id="gain-slider" min="0" max="42" step="0.1" value="21">
+                            <span id="gain-display">21.0 dB</span>
+                        </div>
+                    </div>
+                    <div class="control-group check-row">
+                        <span id="stereo-indicator" class="freq-box small">Stereo: -</span>
+                    </div>
+                </div>
+
+                <div class="control-section audio-section">
+                    <div class="buffer-display">
+                        <span class="label">Audio Buffer</span>
+                        <div id="buffer-status">
+                            <span style="color: #6b7280;">No audio</span>
+                        </div>
+                    </div>
+                    <button id="start-audio-btn" class="full-width-btn">START AUDIO</button>
+                </div>
+            </div>
+        </aside>
+
+        <!-- Quick tune panel (bottom right) -->
+        <div id="fab-wrap" class="fab-wrap">
+            <div id="fab-panel" class="fab-panel" hidden>
+                <div class="fab-head">
+                    <span class="fab-label">TUNE</span>
+                    <span id="fab-info" class="fab-info">-</span>
+                </div>
+
+                <div class="tune-dial-row">
+                    <div id="tune-dial" class="tune-dial"
+                         title="click above a digit for +, below for - (hold to repeat)"></div>
+                    <span class="tune-unit">Hz</span>
+                </div>
+
+                <div id="fab-modes" class="fab-buttons"></div>
+                <div id="fab-bws" class="fab-buttons"></div>
+            </div>
+
+            <button id="fab-toggle" class="fab" aria-label="Quick tune" aria-expanded="false">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                     stroke-width="2" stroke-linecap="round">
+                    <path d="M4 6h16M4 12h16M4 18h16" />
+                    <circle cx="9" cy="6" r="2.4" fill="var(--bg-color)" />
+                    <circle cx="15" cy="12" r="2.4" fill="var(--bg-color)" />
+                    <circle cx="7" cy="18" r="2.4" fill="var(--bg-color)" />
+                </svg>
+            </button>
+        </div>
+
+        <main>
+            <div class="display-container">
+                <div class="canvas-wrapper spectrum-wrapper">
+                    <canvas id="spectrum-canvas"></canvas>
+                </div>
+                <div class="canvas-wrapper waterfall-wrapper">
+                    <canvas id="scale-canvas"></canvas>
+                    <canvas id="waterfall-canvas"></canvas>
+                    <div id="overlay">
+                    </div>
+                </div>
+            </div>
+        </main>
+    </div>
+    <script src="static/app.js"></script>
+</body>
+
+</html>

@@ -1,0 +1,1062 @@
+"""Streaming DSP for browSDR.
+
+Everything here is stateful across blocks and block-size independent, so it can
+be fed whatever chunk the hardware thread delivers.
+
+Receive path::
+
+    IQ (fs) -> NCO (tuning offset) -> multi-stage decimation -> channel rate
+            -> mode demodulator -> audio LPF -> /N -> linear resample
+            -> 48 kHz float32 audio
+
+The spectrum path (crop / zoom) is separate and stateless.
+"""
+
+from __future__ import annotations
+
+import struct
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+from scipy import signal
+
+AUDIO_FS = 48000
+
+# ---------------------------------------------------------------------------
+# FFT backend
+# ---------------------------------------------------------------------------
+
+try:  # pragma: no cover - depends on the host
+    import pyfftw
+
+    pyfftw.interfaces.cache.enable()
+    pyfftw.interfaces.cache.set_keepalive_time(5.0)
+    from pyfftw.interfaces.numpy_fft import fft as _fft
+
+    FFTW_AVAILABLE = True
+except Exception:  # noqa: BLE001
+    from numpy.fft import fft as _fft
+
+    FFTW_AVAILABLE = False
+
+
+def fft_1d(x: np.ndarray) -> np.ndarray:
+    if FFTW_AVAILABLE:
+        try:
+            return _fft(x, threads=1, overwrite_input=False)
+        except Exception:  # noqa: BLE001
+            return np.fft.fft(x)
+    return np.fft.fft(x)
+
+
+# ---------------------------------------------------------------------------
+# filter helpers
+# ---------------------------------------------------------------------------
+
+
+def lowpass(fs: float, cutoff: float, order: int = 4, atten: float = 60.0) -> np.ndarray:
+    """Elliptic low-pass as second order sections (float32)."""
+    cutoff = max(min(cutoff, 0.45 * fs), fs * 1e-6)
+    return signal.ellip(
+        order, 0.5, atten, cutoff / (fs / 2.0), btype="low", output="sos"
+    ).astype(np.float32)
+
+
+def steep_lowpass(fs: float, passband: float, stopband: float,
+                  atten: float = 70.0, ripple: float = 0.5,
+                  max_order: int = 12) -> np.ndarray:
+    """Elliptic channel filter with a narrow transition band.
+
+    ``passband``/``stopband`` are absolute frequencies in Hz.  This is what
+    gives the demodulators their adjacent channel rejection: the stopband
+    starts just outside the wanted signal instead of at the Nyquist frequency.
+    """
+    nyq = 0.5 * fs
+    stopband = min(max(stopband, passband * 1.02), 0.495 * fs)
+    passband = min(max(passband, fs * 1e-5), 0.97 * stopband)
+    try:
+        order, wn = signal.ellipord(passband / nyq, stopband / nyq, ripple, atten)
+    except Exception:  # noqa: BLE001
+        order, wn = 6, passband / nyq
+    order = int(max(2, min(int(order), max_order)))
+    return signal.ellip(
+        order, ripple, atten, wn, btype="low", output="sos"
+    ).astype(np.float32)
+
+
+def _split_decim(decim: int, max_stage: int = 12) -> List[int]:
+    """Factor a decimation ratio into a few cheap stages."""
+    stages: List[int] = []
+    d = int(decim)
+    while d > 1:
+        f = min(d, max_stage)
+        while f > 1 and d % f:
+            f -= 1
+        if f < 2:
+            f = d
+        stages.append(f)
+        d //= f
+    return stages
+
+
+class Nco:
+    """Stateful complex mixer ``exp(-2j*pi*f*n/fs)``.
+
+    The per-block table is computed once and cached, while a scalar carries the
+    residual phase to the next block.  Keeping the LO phase-continuous matters:
+    restarting the phase ramp every block (as the old code did) adds a click at
+    the block rate and wrecks SSB/CW audio.
+    """
+
+    def __init__(self, fs: float, freq: float = 0.0):
+        self.fs = float(fs)
+        self._freq = float(freq)
+        self.state = np.complex64(1.0)
+        self._tables: Dict[int, np.ndarray] = {}
+
+    @property
+    def freq(self) -> float:
+        return self._freq
+
+    @freq.setter
+    def freq(self, value: float) -> None:
+        value = float(value)
+        if value != self._freq:
+            self._freq = value
+            self._tables.clear()
+
+    def _table(self, n: int) -> np.ndarray:
+        table = self._tables.get(n)
+        if table is None:
+            if len(self._tables) > 8:
+                self._tables.clear()
+            table = np.exp(
+                -2j * np.pi * self._freq * np.arange(n, dtype=np.float64) / self.fs
+            ).astype(np.complex64)
+            self._tables[n] = table
+        return table
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        n = x.shape[-1]
+        if n == 0:
+            return x
+        y = x * (self._table(n) * self.state)
+        self.state = np.complex64(
+            self.state * np.exp(-2j * np.pi * self._freq * n / self.fs)
+        )
+        return y
+
+    def reset(self) -> None:
+        self.state = np.complex64(1.0)
+
+
+class Decimator:
+    """Multi-stage, stateful complex decimator with anti-alias filtering."""
+
+    def __init__(self, fs: float, decim: int, passband: Optional[float] = None,
+                 atten: float = 60.0):
+        self.fs = float(fs)
+        self.decim = max(1, int(decim))
+        self.stages: List[Tuple[int, np.ndarray]] = []
+        fs_in = self.fs
+        if passband is None:
+            passband = 0.4 * self.fs / self.decim
+        for factor in _split_decim(self.decim):
+            out_rate = fs_in / factor
+            wp = min(passband, 0.42 * out_rate)
+            ws = 0.5 * out_rate
+            wp = min(wp, 0.97 * ws)
+            try:
+                order, wn = signal.ellipord(
+                    wp / (fs_in / 2.0), ws / (fs_in / 2.0), 0.5, atten
+                )
+            except Exception:  # noqa: BLE001
+                order, wn = 6, wp / (fs_in / 2.0)
+            order = int(max(2, min(int(order), 8)))
+            sos = signal.ellip(
+                order, 0.5, atten, wn, btype="low", output="sos"
+            ).astype(np.float32)
+            self.stages.append((factor, sos))
+            fs_in = out_rate
+        self.out_rate = fs_in
+        self._zi: List[Optional[np.ndarray]] = [None] * len(self.stages)
+
+    def reset(self) -> None:
+        self._zi = [None] * len(self.stages)
+
+    def process(self, x: np.ndarray, stateful: bool = True) -> np.ndarray:
+        y = x
+        for i, (factor, sos) in enumerate(self.stages):
+            if stateful:
+                zi = self._zi[i]
+                if zi is None:
+                    zi = np.zeros((sos.shape[0], 2), dtype=np.complex64)
+                y, zi = signal.sosfilt(sos, y, zi=zi)
+                self._zi[i] = zi
+            else:
+                y = signal.sosfilt(sos, y)
+            y = y[::factor]
+        return y
+
+
+class FirDecimator:
+    """Linear-phase (FIR) polyphase decimator.
+
+    Used for wide channels (broadcast FM): an IIR anti-alias filter has a
+    frequency dependent group delay, which phase-modulates the 19 kHz pilot and
+    destroys stereo separation (measured ~13 dB instead of >40 dB).  A linear
+    phase FIR has a constant delay for every frequency, so pilot and subcarrier
+    stay coherent.
+
+    The output is phase tracked against an absolute sample counter, so the
+    decimation phase is preserved even when input blocks are not multiples of
+    ``decim``.
+    """
+
+    def __init__(self, fs: float, decim: int, passband: float,
+                 stopband: Optional[float] = None, atten: float = 50.0):
+        self.fs = float(fs)
+        self.decim = max(1, int(decim))
+        nyq = self.fs / 2.0
+        stopband = float(stopband if stopband is not None else 0.5 * self.fs / self.decim)
+        passband = min(float(passband), 0.97 * stopband)
+        width = max((stopband - passband) / nyq, 1e-4)
+        numtaps, beta = signal.kaiserord(atten, width)
+        numtaps = int(max(numtaps, 3))
+        if numtaps % 2 == 0:
+            numtaps += 1
+        cutoff = 0.5 * (passband + stopband) / nyq
+        taps = signal.firwin(numtaps, cutoff, window=("kaiser", beta))
+        self.taps = taps.astype(np.float32)
+        self.taps /= self.taps.sum()
+        self.delay = (len(self.taps) - 1) // 2
+        self.out_rate = self.fs / self.decim
+        #: extra history so that the absolute output grid stays aligned mod decim
+        self._hist_extra = self.decim - 1
+        self.reset()
+
+    def reset(self) -> None:
+        self._history = np.zeros(len(self.taps) - 1 + self._hist_extra, dtype=np.complex64)
+        self._start_abs = 0        # absolute input index of _history[0]
+        self._next_abs = 0         # absolute input index of the next output
+        self.in_count = 0
+        self._primed = False
+
+    def process(self, x: np.ndarray, stateful: bool = True) -> np.ndarray:
+        if x.size == 0:
+            return x
+        if not stateful:
+            y = signal.upfirdn(self.taps, x, 1, self.decim)
+            skip = self.delay // self.decim
+            return y[skip:]
+        if not self._primed:
+            # prepend zeros so absolute position 0 is the first input sample
+            # and the history length is a multiple of decim (output grid stays
+            # aligned to input sample 0 for ever)
+            head = len(self.taps) - 1
+            head += (-head) % self.decim
+            self._history = np.zeros(head, dtype=np.complex64)
+            self._start_abs = -head
+            self._primed = True
+
+        buf = np.concatenate((self._history, x))
+        if buf.dtype != np.complex64:
+            buf = buf.astype(np.complex64)
+        i_first = (self._next_abs - self._start_abs) // self.decim
+        i_last = (buf.size - 1) // self.decim
+        n_out = i_last - i_first + 1
+        if n_out <= 0:
+            y = np.zeros(0, dtype=np.complex64)
+        else:
+            conv = signal.upfirdn(self.taps, buf, 1, self.decim)
+            y = conv[i_first:i_first + n_out]
+            self._next_abs += n_out * self.decim
+
+        keep_min = len(self.taps) - 1
+        extra = (buf.size - keep_min) % self.decim
+        keep = keep_min + extra
+        self._history = buf[-keep:].copy()
+        self._start_abs += buf.size - keep
+        self.in_count += x.size
+        return y
+
+
+class LinearResampler:
+    """Sample-exact rational resampler using linear interpolation.
+
+    Only used for the last small correction (e.g. 51.2 kHz -> 48 kHz) after the
+    audio was already band-limited, where linear interpolation is perfectly
+    adequate and cheap.  Positions are tracked as exact rationals (``p/q``) so
+    the output cannot drift relative to the input.
+    """
+
+    def __init__(self, fs_in: float, fs_out: float = AUDIO_FS):
+        from fractions import Fraction
+
+        self._imag: Optional["LinearResampler"] = None
+        ratio = Fraction(float(fs_in) / float(fs_out)).limit_denominator(1_000_000)
+        self.p = int(ratio.numerator)    # input samples per output sample
+        self.q = int(ratio.denominator)
+        self.prev = np.float32(0.0)
+        self.have_prev = False
+        self.in_count = 0
+        self.out_count = 0
+
+    def reset(self) -> None:
+        self.have_prev = False
+        self.in_count = 0
+        self.out_count = 0
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        x = np.asarray(x)
+        if np.iscomplexobj(x):
+            # resample I and Q independently with matching, independent state
+            if self._imag is None:
+                self._imag = LinearResampler(self.p, self.q)
+            return self.process(x.real) + 1j * self._imag.process(x.imag)
+        x = x.astype(np.float32, copy=False)
+        if x.size == 0:
+            return x
+        if self.have_prev:
+            buf = np.empty(x.size + 1, dtype=np.float32)
+            buf[0] = self.prev
+            buf[1:] = x
+            base = self.in_count - 1
+        else:
+            buf = x
+            base = 0
+
+        last = base + buf.size - 1
+        j0 = self.out_count
+        # largest output index whose interpolation pair (i, i+1) is available
+        jmax = (last * self.q - 1) // self.p
+        n_out = jmax - j0 + 1
+        if n_out <= 0:
+            self.prev = np.float32(x[-1])
+            self.have_prev = True
+            self.in_count += x.size
+            return np.zeros(0, dtype=np.float32)
+
+        pos = np.arange(j0, j0 + n_out, dtype=np.int64) * self.p
+        i0 = pos // self.q - base
+        frac = (pos % self.q).astype(np.float32) / self.q
+        y = buf[i0] * (1.0 - frac) + buf[i0 + 1] * frac
+
+        self.out_count = j0 + n_out
+        self.in_count += x.size
+        self.prev = np.float32(x[-1])
+        self.have_prev = True
+        return y.astype(np.float32, copy=False)
+
+
+class AudioAgc:
+    """Peak AGC with attack/release, driven by block statistics."""
+
+    def __init__(self, target: float = 0.5, attack: float = 0.5,
+                 release: float = 0.999, max_gain: float = 5000.0):
+        self.target = target
+        self.attack = attack
+        self.release = release
+        self.max_gain = max_gain
+        self.gain = 0.0
+        self._peak = 0.0
+
+    def reset(self) -> None:
+        self.gain = 0.0
+        self._peak = 0.0
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        if x.size == 0:
+            return x
+        peak = float(np.max(np.abs(x)))
+        if not np.isfinite(peak) or peak <= 0.0:
+            return x
+        if self.gain <= 0.0:
+            self.gain = self.target / peak
+        coeff = self.attack if peak > self._peak else self.release
+        self._peak = coeff * self._peak + (1.0 - coeff) * peak
+        target_gain = min(self.target / max(self._peak, 1e-12), self.max_gain)
+        self.gain = coeff * self.gain + (1.0 - coeff) * target_gain
+        return (x * self.gain).astype(np.float32, copy=False)
+
+
+class DcBlocker:
+    """First order DC blocker (carrier removal for AM)."""
+
+    def __init__(self, fs: float, cutoff: float = 20.0):
+        self.a = float(np.exp(-2.0 * np.pi * cutoff / fs))
+        self.b = np.asarray([1.0, -1.0], dtype=np.float32)
+        self.a_coeff = np.asarray([1.0, -self.a], dtype=np.float32)
+        self.zi = np.zeros(1, dtype=np.float32)
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        y, self.zi = signal.lfilter(self.b, self.a_coeff, x, zi=self.zi)
+        return y
+
+    def reset(self) -> None:
+        self.zi = np.zeros(1, dtype=np.float32)
+
+
+# ---------------------------------------------------------------------------
+# demodulator
+# ---------------------------------------------------------------------------
+
+#: modes understood by :class:`Demodulator`
+MODES = ("AM", "SAM", "USB", "LSB", "CW", "NFM", "WFM", "RAW")
+
+
+class Demodulator:
+    """Per-client demodulator chain (one instance per web session).
+
+    ``configure()`` is cheap to call on every block: the pipeline is only
+    rebuilt when a relevant parameter changed.
+    """
+
+    def __init__(self, fs: float, audio_fs: int = AUDIO_FS):
+        self.fs = float(fs)
+        self.audio_fs = int(audio_fs)
+        self._key: Optional[Tuple] = None
+        self.mode = "AM"
+        self.bw = 6000.0
+        self.f_offset = 0.0
+        self.ch_rate = self.fs
+        self.stereo = False
+        #: when True (default) WFM always emits 2 channels so that a running
+        #: MP3 stream never has to change its channel count mid-stream
+        self.stereo_enabled = True
+        self._build("AM", 6000.0, 0.0)
+
+    # -- pipeline construction -------------------------------------------
+    def configure(self, mode: str, bw: float, f_offset: float,
+                  fs: Optional[float] = None) -> bool:
+        mode = (mode or "AM").upper()
+        if mode not in MODES:
+            mode = "AM"
+        bw = float(max(100.0, bw))
+        f_offset = float(f_offset)
+        if fs is not None and float(fs) != self.fs:
+            self.fs = float(fs)
+            self._key = None
+        key = (mode, round(bw, 3), round(f_offset, 1))
+        if key == self._key:
+            return False
+        self._build(mode, bw, f_offset)
+        self._key = key
+        return True
+
+    def _channel_target(self, mode: str, bw: float) -> float:
+        if mode == "WFM":
+            # wide channel: keeps the whole 200 kHz FM signal far away from the
+            # decimation filter edge (avoids group-delay induced pilot phase
+            # modulation that ruins stereo separation)
+            target = 512_000.0
+        elif mode == "NFM":
+            target = 4.0 * bw
+        elif mode in ("AM", "SAM"):
+            target = 4.0 * bw
+        elif mode in ("USB", "LSB"):
+            target = max(4.0 * bw, 24_000.0)
+        elif mode == "CW":
+            target = max(6.0 * bw, 12_000.0)
+        else:  # RAW
+            target = bw
+        return max(target, self.audio_fs)
+
+    def _build(self, mode: str, bw: float, f_offset: float) -> None:
+        self.mode = mode
+        self.bw = bw
+        self.f_offset = f_offset
+
+        # --- IQ decimation ------------------------------------------------
+        decim = max(1, int(self.fs // self._channel_target(mode, bw)))
+        self.decim = decim
+        self.ch_rate = self.fs / decim
+        passband = min(0.5 * bw, 0.42 * self.ch_rate)
+        self.channel_lpf = None
+        edges = self._channel_edges(mode, bw)
+        if edges is not None:
+            self.channel_lpf = steep_lowpass(
+                self.ch_rate, edges[0], edges[1], atten=70.0
+            )
+        self.mixer = Nco(self.fs, f_offset)
+        # Anti-alias decimation.  A polyphase FIR is *much* cheaper than an IIR
+        # cascade for narrow channels (it only computes 1/decim of the outputs)
+        # and it is linear phase, which keeps the FM pilot coherent with the
+        # 38 kHz subcarrier.  For channels whose passband is close to the
+        # output Nyquist (RAW) the FIR would need hundreds of taps, so fall
+        # back to the cheap IIR cascade there.
+        if mode == "WFM":
+            # passband 95 kHz (deviation + audio), 40 dB by 200 kHz so the
+            # adjacent broadcast channel is rejected (kept at 40 dB because a
+            # longer linear phase FIR is the single most expensive thing in
+            # the WFM path)
+            self.decimator = FirDecimator(
+                self.fs, decim, passband=min(passband, 95e3),
+                stopband=min(0.5 * self.ch_rate, 200e3), atten=40.0,
+            )
+        else:
+            fir = FirDecimator(self.fs, decim, passband=passband, atten=45.0)
+            cost = len(fir.taps) * self.ch_rate      # MAC/s
+            if cost <= 20e6:
+                self.decimator = fir
+            else:
+                self.decimator = Decimator(self.fs, decim, passband=passband)
+
+        # --- audio side ---------------------------------------------------
+        self.audio_decim = max(1, int(self.ch_rate // self.audio_fs))
+        # split the audio decimation in two steps so the de-emphasis filter can
+        # run at the lower rate (it is the cheapest correct place to put it)
+        self.ad1 = 1
+        for f in (5, 4, 3, 2):
+            if self.audio_decim % f == 0:
+                self.ad1 = f
+                break
+        if self.ad1 == 1:
+            self.ad1 = self.audio_decim
+        self.ad2 = self.audio_decim // self.ad1
+        audio_rate = self.ch_rate / self.audio_decim
+
+        self._zi_audio = None
+        self._zi_lpf = None
+        self._zi_chan = None
+        self._zi_deemph = None
+
+        if mode == "WFM":
+            self._audio_cutoff = 15_000.0
+            self.audio_lpf = lowpass(self.ch_rate, 15_000.0, order=6)
+            self.mono_lpf = lowpass(self.ch_rate, 15_000.0, order=6)
+            self.lmr_lpf = lowpass(self.ch_rate, 15_000.0, order=6)
+            self.deemph = self._deemph_sos(self.ch_rate / self.ad1, 75e-6)
+            self.audio_agc = AudioAgc(target=0.45, attack=0.6, release=0.995)
+            self._zi_mono = None
+            self._zi_lmr = None
+            self._zi_mono_de = None
+            self._zi_lmr_de = None
+            self._zi_pilot = None
+            self.rs_mono = LinearResampler(audio_rate, self.audio_fs)
+            self.rs_lmr = LinearResampler(audio_rate, self.audio_fs)
+            # 19 kHz pilot -> analytic pilot -> squared -> 38 kHz subcarrier.
+            # Deriving the subcarrier from the pilot itself (instead of a PLL)
+            # is drift free: any pilot frequency error is doubled coherently.
+            self.nco_pilot = Nco(self.ch_rate, 19_000.0)
+            self.nco_sub = Nco(self.ch_rate, -38_000.0)
+            self.pilot_lpf = lowpass(self.ch_rate, 300.0, order=2)
+            self._pilot_amp = 0.0
+            self._last_sample = np.complex64(0.0)
+            self._have_last = False
+            self.stereo = False
+
+        elif mode == "NFM":
+            self._audio_cutoff = min(0.42 * bw, 4500.0)
+            self.audio_lpf = lowpass(self.ch_rate, self._audio_cutoff, order=4)
+            # NFM de-emphasis is applied at the audio rate (after resampling)
+            self.deemph = self._deemph_sos(self.audio_fs, 300e-6)
+            self.audio_agc = AudioAgc(target=0.5, attack=0.6, release=0.995)
+            self._zi_deemph_on = True
+            self.resampler = LinearResampler(audio_rate, self.audio_fs)
+            self._last_sample = np.complex64(0.0)
+            self._have_last = False
+
+        elif mode in ("AM", "SAM"):
+            self._audio_cutoff = min(0.5 * bw, 5000.0)
+            self.audio_lpf = lowpass(self.ch_rate, self._audio_cutoff, order=4)
+            self.audio_agc = AudioAgc(target=0.5, attack=0.5, release=0.998)
+            self.dcblock = DcBlocker(self.ch_rate, 20.0)
+            self.resampler = LinearResampler(audio_rate, self.audio_fs)
+            if mode == "SAM":
+                # synchronous detector carrier tracking state
+                self._sam_phase = 0.0        # carrier phase at block start (rad)
+                self._sam_omega = 0.0        # carrier frequency offset (rad/sample)
+                self._sam_locked = False
+                self._sam_acq = np.zeros(0, dtype=np.complex64)
+                self._sam_zi = None
+                self._sam_ratio = 0.0
+                self._sam_weak = 0
+                self._sam_settle = 0
+
+        elif mode in ("USB", "LSB"):
+            self._audio_cutoff = max(200.0, 0.55 * bw)
+            self.audio_lpf = lowpass(self.ch_rate, self._audio_cutoff, order=4)
+            shift = 0.5 * bw if mode == "USB" else -0.5 * bw
+            self.ssb_nco_down = Nco(self.ch_rate, shift)
+            self.ssb_nco_up = Nco(self.ch_rate, -shift)
+            self.audio_agc = AudioAgc(target=0.5, attack=0.6, release=0.995)
+            self.resampler = LinearResampler(audio_rate, self.audio_fs)
+
+        elif mode == "CW":
+            self._audio_cutoff = max(150.0, min(0.75 * bw, 900.0))
+            self.audio_lpf = lowpass(self.ch_rate, self._audio_cutoff, order=4)
+            # shift the (zero-beat) CW signal up to an audible 700 Hz note
+            self.cw_nco = Nco(self.ch_rate, -700.0)
+            self.audio_agc = AudioAgc(target=0.5, attack=0.6, release=0.995)
+            self.resampler = LinearResampler(audio_rate, self.audio_fs)
+
+        else:  # RAW: no demodulation, just rate-converted IQ as stereo floats
+            self._audio_cutoff = 0.45 * self.ch_rate
+            self.audio_lpf = None
+            self.audio_agc = None
+            self.resampler = None
+
+    def _channel_edges(self, mode: str, bw: float):
+        """(passband, stopband) in Hz for the selectivity filter."""
+        # the user bandwidth is the *passband*: keep it flat right to bw/2 and
+        # put the 70 dB point a short step further out
+        if mode in ("AM", "SAM"):
+            pb = 0.5 * bw
+            sb = pb + max(0.12 * bw, 250.0)
+        elif mode == "NFM":
+            pb = 0.5 * bw
+            sb = pb + max(0.15 * bw, 400.0)
+        elif mode in ("USB", "LSB"):
+            pb = 0.52 * bw
+            sb = pb + max(0.12 * bw, 250.0)
+        elif mode == "CW":
+            pb = 0.5 * bw
+            sb = pb + max(0.3 * bw, 150.0)
+        else:
+            return None
+        sb = min(sb, 0.45 * self.ch_rate)
+        pb = min(pb, 0.9 * sb)
+        return (pb, sb)
+
+    @staticmethod
+    def _deemph_sos(fs: float, tau: float) -> np.ndarray:
+        a = float(1.0 - np.exp(-1.0 / (fs * tau)))
+        return np.asarray(
+            signal.tf2sos([a, 0.0, 0.0], [1.0, -(1.0 - a), 0.0]), dtype=np.float32
+        )
+
+    def reset(self) -> None:
+        self._key = None
+        self._build(self.mode, self.bw, self.f_offset)
+
+    # -- helpers ----------------------------------------------------------
+    def _sos(self, sos: np.ndarray, x: np.ndarray, attr: str,
+             complex_zi: bool = False) -> np.ndarray:
+        zi = getattr(self, attr)
+        if zi is None:
+            dtype = np.complex64 if complex_zi else np.float32
+            zi = np.zeros((sos.shape[0], 2), dtype=dtype)
+        y, zi = signal.sosfilt(sos, x, zi=zi)
+        setattr(self, attr, zi)
+        return y
+
+    def _audio_chain(self, audio: np.ndarray, apply_lpf: bool = True) -> np.ndarray:
+        if apply_lpf and self.audio_lpf is not None and audio.size:
+            audio = self._sos(self.audio_lpf, audio, "_zi_audio")
+        if audio.size and self.audio_decim > 1:
+            audio = audio[:: self.audio_decim]
+        if self.resampler is not None and audio.size:
+            audio = self.resampler.process(audio)
+        if self.audio_agc is not None and audio.size:
+            audio = self.audio_agc.process(audio)
+        return audio
+
+    # -- main entry point -------------------------------------------------
+    def process(self, x: np.ndarray) -> np.ndarray:
+        """Consume a block of complex baseband, return float32 audio.
+
+        Shape is ``(n,)`` for mono and ``(n, 2)`` for stereo WFM.
+        """
+        if x.size == 0:
+            return np.zeros(0, dtype=np.float32)
+        y = self.mixer.process(x)
+        y = self.decimator.process(y)
+        if y.size == 0:
+            return np.zeros(0, dtype=np.float32)
+
+        mode = self.mode
+        ch_rate = self.ch_rate
+
+        if mode in ("AM", "SAM"):
+            if self.channel_lpf is not None:
+                y = self._sos(self.channel_lpf, y, "_zi_chan", complex_zi=True)
+            audio = self._sync_am(y) if mode == "SAM" else np.abs(y)
+            audio = self.dcblock.process(audio)
+            audio = self._audio_chain(audio)
+
+        elif mode in ("USB", "LSB"):
+            down = self.ssb_nco_down.process(y)
+            chan = self.channel_lpf if self.channel_lpf is not None else self.audio_lpf
+            filtered = self._sos(chan, down, "_zi_lpf", complex_zi=True)
+            audio = 2.0 * self.ssb_nco_up.process(filtered).real
+            audio = self._audio_chain(audio, apply_lpf=False)
+
+        elif mode == "CW":
+            # narrow filter at baseband, then shift to a 700 Hz beat note
+            chan = self.channel_lpf if self.channel_lpf is not None else self.audio_lpf
+            filtered = self._sos(chan, y, "_zi_lpf", complex_zi=True)
+            beat = 2.0 * self.cw_nco.process(filtered).real
+            audio = self._audio_chain(beat, apply_lpf=False)
+
+        elif mode in ("WFM", "NFM"):
+            if mode == "NFM" and self.channel_lpf is not None:
+                y = self._sos(self.channel_lpf, y, "_zi_chan", complex_zi=True)
+            if self._have_last:
+                prev = np.empty(y.size + 1, dtype=np.complex64)
+                prev[0] = self._last_sample
+                prev[1:] = y
+            else:
+                prev = y
+            disc = np.angle(prev[1:] * np.conj(prev[:-1]))
+            self._last_sample = np.complex64(y[-1])
+            self._have_last = True
+
+            if mode == "NFM":
+                audio = disc * (ch_rate / (2.0 * np.pi)) / max(0.6 * self.bw, 1000.0)
+                audio = self._audio_chain(audio)
+                if getattr(self, "_zi_deemph_on", False):
+                    audio = self._sos(self.deemph, audio.astype(np.float32),
+                                      "_zi_deemph")
+            else:
+                mpx = disc * (ch_rate / (2.0 * np.pi)) / 75_000.0
+                audio = self._wfm(mpx.astype(np.float32))
+
+        else:  # RAW
+            audio = np.empty(y.size * 2, dtype=np.float32)
+            audio[0::2] = y.real
+            audio[1::2] = y.imag
+
+        return np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
+
+    def _sync_am(self, y: np.ndarray) -> np.ndarray:
+        """Synchronous AM detector (product detector with a tracked carrier).
+
+        The carrier is first *acquired* from the spectrum of the channel
+        signal (the strongest line near the tuned frequency - the carrier of a
+        broadcast AM station is a discrete line, the modulation is not), then
+        tracked with a slow phase loop that follows drift and free-wheels
+        through fades.  The audio is the in-phase component, i.e. the true
+        modulation: no envelope rectification on overmodulation and no
+        detuning beat.
+
+        The loop is deliberately slow (a few Hz of bandwidth): the low
+        frequency part of the modulation sits only a few Hz away from the
+        carrier and must not pull the reference around.
+        """
+        n = y.size
+        env = np.abs(y).astype(np.float32)
+        if n < 8:
+            return env
+        fs = self.ch_rate
+        level = float(np.mean(env)) + 1e-12
+
+        # ------------------------------------------------ frequency acquisition
+        if not self._sam_locked:
+            self._sam_acq = np.concatenate((self._sam_acq, y))[-8192:]
+            if self._sam_acq.size >= 8192 and (self._sam_acq.size % 4096) < n:
+                freq = self._sam_acquire()
+                if freq is not None:
+                    self._sam_omega = 2.0 * np.pi * freq / fs
+                    self._sam_phase = 0.0
+                    self._sam_zi = None
+                    self._sam_locked = True
+                    self._sam_weak = 0
+                    self._sam_acq = np.zeros(0, dtype=np.complex64)
+            # envelope until the carrier is found
+            self._sam_phase = float(
+                (self._sam_phase + self._sam_omega * n) % (2.0 * np.pi)
+            )
+            return env
+
+        # ------------------------------------------------------- phase tracking
+        # The carrier phase is *measured* every block instead of being
+        # accumulated in a loop: a narrow complex low pass of the de-rotated
+        # signal gives the carrier phasor, its rotation gives the residual
+        # frequency, and the phase of the current block is extrapolated from
+        # that.  Nothing to tune, nothing that can run away, no phase
+        # discontinuity when the gain changes.
+        idx = np.arange(n, dtype=np.float64)
+        a = 1.0 - np.exp(-2.0 * np.pi * self.SAM_BW / fs)
+        if self._sam_zi is None:
+            self._sam_zi = np.zeros(1, dtype=np.complex64)
+
+        # continuous (open loop) de-rotation ramp: a per-block ramp that
+        # restarts at zero would be discontinuous and the carrier low pass
+        # would see a phase jump of omega*n every block
+        ph = self._sam_phase + self._sam_omega * idx
+        de = np.exp(-1j * ph).astype(np.complex64)
+        ref, self._sam_zi = signal.lfilter(
+            [a], [1.0, -(1.0 - a)], y * de, zi=self._sam_zi
+        )
+        mc = complex(np.mean(ref))
+        ratio = abs(mc) / level
+        self._sam_ratio = 0.9 * self._sam_ratio + 0.1 * ratio
+
+        if ratio > 0.10:
+            rate = 0.0
+            if self._sam_settle > 0:
+                self._sam_settle -= 1
+            else:
+                if ref.size > 1:
+                    rate = float(np.angle(np.mean(ref[1:] * np.conj(ref[:-1]))))
+                # frequency-locked loop: direct measurement, bounded by the
+                # filter bandwidth (no integrator that could run away)
+                if ratio > 0.15:
+                    self._sam_omega += self.SAM_KF * rate
+            # one pole low pass lags by tau samples; extrapolate to this block
+            tau = (1.0 - a) / a
+            theta = float(np.angle(mc)) + rate * (idx - 0.5 * (n - 1) + tau)
+            self._sam_weak = 0
+            audio = (y * np.exp(-1j * (ph + theta))).real
+        else:
+            # fade / no carrier: flywheel, and fall back to the envelope if it
+            # stays that way (SAM must never be worse than plain AM)
+            self._sam_weak += 1
+            if self._sam_weak > 250:          # ~5 s without a carrier
+                self._sam_locked = False
+                self._sam_acq = np.zeros(0, dtype=np.complex64)
+                self._sam_weak = 0
+            audio = env
+
+        # advance the open loop ramp; the phase itself is measured every block
+        # (feed forward), so nothing accumulates and nothing can run away
+        self._sam_phase = float(
+            (self._sam_phase + self._sam_omega * n) % (2.0 * np.pi)
+        )
+        return audio.astype(np.float32)
+
+    #: carrier reference low pass bandwidth (Hz) - a few Hz: the modulation's
+    #: low frequency content is only a few Hz away and must not pull the loop
+    SAM_BW = 8.0
+    SAM_KF = 0.4
+    SAM_SEARCH_HZ = 300.0
+    SAM_PREFER_HZ = 60.0
+
+    def _sam_acquire(self):
+        """Frequency of the strongest line near DC, or None if there is none."""
+        buf = self._sam_acq
+        if buf.size < 4096:
+            return None
+        nfft = 1 << 14
+        spec = np.abs(np.fft.fftshift(np.fft.fft(buf * np.hanning(buf.size), nfft)))
+        freqs = np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / self.ch_rate))
+        mask = np.abs(freqs) <= self.SAM_SEARCH_HZ
+        if not mask.any():
+            return None
+        band, f = spec[mask], freqs[mask]
+        med = float(np.median(band)) + 1e-20
+        i = int(np.argmax(band))
+        if band[i] < 8.0 * med:
+            return None
+        # a decent line close to the tuned frequency wins: that is where the
+        # operator tunes the carrier, a strong sideband may lie further away
+        near = np.abs(f) <= self.SAM_PREFER_HZ
+        if near.any():
+            j = int(np.argmax(band[near]))
+            if band[near][j] >= 0.5 * band[i]:
+                i = int(np.where(near)[0][j])
+        return float(f[i])
+
+    # -- WFM (mono + stereo) ---------------------------------------------
+    def _wfm(self, mpx: np.ndarray) -> np.ndarray:
+        # ---- pilot detection and 38 kHz subcarrier ----------------------
+        p19 = self.nco_pilot.process(mpx)
+        p_lp = self._sos(self.pilot_lpf, p19, "_zi_pilot", complex_zi=True)
+        # |p_lp|^2 = |p38| and is flat across a block: one scalar is enough
+        probe = p_lp[::8]
+        power = float(np.mean(np.square(probe.real) + np.square(probe.imag))) + 1e-12
+        amp = float(np.sqrt(power))
+        self._pilot_amp = 0.9 * self._pilot_amp + 0.1 * amp
+        stereo = self._pilot_amp > 0.006
+        self.stereo = stereo
+
+        # ---- L+R and L-R -------------------------------------------------
+        mono = self._sos(self.mono_lpf, mpx, "_zi_mono")
+        # p_lp is the pilot at baseband: squaring and shifting back to
+        # +38 kHz gives a coherent subcarrier.  Re(x*conj(c)) is expanded into
+        # real arithmetic to avoid a per-sample complex multiply + conjugate.
+        p38 = self.nco_sub.process(p_lp * p_lp)
+        lmr = (mpx.real * p38.real + mpx.imag * p38.imag)
+        lmr *= np.float32(2.0 / power)
+        lmr = self._sos(self.lmr_lpf, lmr, "_zi_lmr")
+
+        if self.ad1 > 1:
+            mono = mono[::self.ad1]
+            lmr = lmr[::self.ad1]
+        mono = self._sos(self.deemph, mono, "_zi_mono_de")
+        lmr = self._sos(self.deemph, lmr, "_zi_lmr_de")
+        if self.ad2 > 1:
+            mono = mono[::self.ad2]
+            lmr = lmr[::self.ad2]
+        mono = self.rs_mono.process(mono)
+        lmr = self.rs_lmr.process(lmr)
+
+        if stereo:
+            k = min(mono.size, lmr.size)
+            if k == 0:
+                return np.zeros(0, dtype=np.float32)
+            out = np.empty((k, 2), dtype=np.float32)
+            out[:, 0] = 0.5 * (mono[:k] + lmr[:k])
+            out[:, 1] = 0.5 * (mono[:k] - lmr[:k])
+        elif self.stereo_enabled:
+            out = np.repeat(mono[:, None], 2, axis=1)
+        else:
+            out = mono
+
+        if self.audio_agc is not None and out.size:
+            out = self.audio_agc.process(out)
+        return out.astype(np.float32, copy=False)
+
+
+# ---------------------------------------------------------------------------
+# spectrum
+# ---------------------------------------------------------------------------
+
+
+def encode_spectrum_db(db: np.ndarray) -> bytes:
+    """Delta/varint encode a dB spectrum (wire format kept from the app).
+
+    First value is a big-endian int16 in 0.1 dB units, every following value is
+    the difference: one byte when it fits 7 bits, two bytes otherwise.
+    """
+    vals = np.clip(np.asarray(db, dtype=np.float32) * 10.0, -20000.0, 20000.0)
+    vals = np.rint(vals).astype(np.int32)
+    if vals.size == 0:
+        return b""
+
+    out = bytearray(struct.pack(">h", int(np.clip(vals[0], -32768, 32767))))
+    if vals.size == 1:
+        return bytes(out)
+
+    deltas = np.diff(vals)
+    np.clip(deltas, -16383, 16383, out=deltas)
+    small = (deltas >= -64) & (deltas <= 63)
+
+    counts = np.where(small, 1, 2)
+    offsets = np.cumsum(counts) - counts
+    hi = np.where(small, deltas & 0x7F, 0x80 | ((deltas >> 8) & 0x7F)).astype(np.uint8)
+    lo = (deltas & 0xFF).astype(np.uint8)
+
+    buf = np.empty(int(counts.sum()), dtype=np.uint8)
+    buf[offsets] = hi
+    big = ~small
+    if big.any():
+        buf[offsets[big] + 1] = lo[big]
+
+    out += buf.tobytes()
+    return bytes(out)
+
+
+class SpectrumAnalyzer:
+    """Stateless FFT for the waterfall / panadapter.
+
+    * ``crop`` (zoom < 2): mix to the view centre, crop the middle bins.
+    * ``zoom`` (zoom >= 2): mix, decimate by ``M`` with an anti-alias filter
+      and transform ``width`` samples - a fraction of the cost of a giant FFT.
+    """
+
+    def __init__(self, fs: float):
+        self.fs = float(fs)
+        self._tables: Dict[Tuple[int, float], np.ndarray] = {}
+        self._windows: Dict[int, np.ndarray] = {}
+        self._decimators: Dict[int, Decimator] = {}
+
+    def _time_table(self, n: int, freq: float) -> np.ndarray:
+        key = (n, round(freq, 1))
+        table = self._tables.get(key)
+        if table is None:
+            if len(self._tables) > 12:
+                self._tables.clear()
+            table = np.exp(
+                -2j * np.pi * freq * np.arange(n, dtype=np.float64) / self.fs
+            ).astype(np.complex64)
+            self._tables[key] = table
+        return table
+
+    def _window(self, n: int) -> np.ndarray:
+        w = self._windows.get(n)
+        if w is None:
+            if len(self._windows) > 12:
+                self._windows.clear()
+            w = signal.windows.hann(n, sym=False).astype(np.float32)
+            self._windows[n] = w
+        return w
+
+    def _decimator(self, m: int) -> Decimator:
+        d = self._decimators.get(m)
+        if d is None:
+            if len(self._decimators) > 8:
+                self._decimators.clear()
+            d = Decimator(self.fs, m, passband=0.40 * self.fs / m)
+            self._decimators[m] = d
+        return d
+
+    @staticmethod
+    def input_size(width: int, zoom: float, max_size: int = 1 << 19) -> int:
+        """Number of IQ samples needed for one frame."""
+        width = max(8, int(width))
+        zoom = max(1.0, float(zoom))
+        if zoom < 2.0:
+            return int(min(max(width, width * zoom), max_size))
+        m = max(2, int(round(zoom)))
+        n = min(m * width, max_size)
+        m = max(2, n // width)
+        return m * width
+
+    def compute(
+        self, segment: np.ndarray, width: int, zoom: float, f_offset: float
+    ) -> Tuple[np.ndarray, float]:
+        """Return ``(dB spectrum with width bins, actual span in Hz)``.
+
+        The zoomed path only decimates *half* way to the display rate and
+        transforms twice as many bins, then keeps the middle ``width`` bins.
+        Decimating all the way would put the anti-alias filter's passband edge
+        at 0.4 * span, i.e. the outer 20 % of the viewport would sit in the
+        filter transition band and look cut off.
+        """
+        width = max(8, int(width))
+        zoom = max(1.0, float(zoom))
+        n = int(segment.size)
+        if n < 8:
+            return np.full(width, -200.0, dtype=np.float32), self.fs
+
+        if zoom < 2.0:
+            n_in = int(min(max(width, width * zoom), n))
+            dec = 1
+        else:
+            m = max(2, int(round(zoom)))
+            n_in = min(m * width, n)
+            # decimate to twice the bin spacing: passband 0.8*span >> viewport
+            dec = int(round(m / 2))
+            dec = max(1, min(dec, max(1, n_in // (2 * width))))
+
+        n_fft = n_in // dec
+        if n_fft < width:                      # not enough samples: no decimation
+            dec = max(1, n_in // width)
+            n_fft = max(width, n_in // dec)
+        n_in = dec * n_fft
+
+        mix = segment[-n_in:] * self._time_table(n_in, f_offset)
+        if dec > 1:
+            y = self._decimator(dec).process(mix, stateful=False)
+            if y.size < n_fft:
+                y = np.concatenate((y, np.zeros(n_fft - y.size, np.complex64)))
+            elif y.size > n_fft:
+                y = y[:n_fft]
+        else:
+            y = mix
+        window = self._window(n_fft)
+        spec = np.abs(fft_1d(y * window))
+        win_sum = float(window.sum())
+        span = self.fs * width / n_in
+
+        spec = np.fft.fftshift(spec)
+        start = (spec.size - width) // 2
+        spec = spec[max(0, start):max(0, start) + width]
+        if spec.size != width:
+            spec = np.pad(spec, (0, max(0, width - spec.size)))[:width]
+        db = 20.0 * np.log10(spec * (2.0 / max(win_sum, 1.0)) + 1e-12)
+        return db.astype(np.float32), float(span)
+
+
+# ---------------------------------------------------------------------------
+# SLIP framing (bytes.replace runs at C speed, two passes)
+# ---------------------------------------------------------------------------
+
+_ESC_7D = b"\x7d\x5d"
+_ESC_7E = b"\x7d\x5e"
+
+
+def slip_frame(payload: bytes) -> bytes:
+    return payload.replace(b"\x7d", _ESC_7D).replace(b"\x7e", _ESC_7E) + b"\x7e"

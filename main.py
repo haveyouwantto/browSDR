@@ -1,0 +1,416 @@
+"""browSDR web app: FastAPI endpoints for spectrum + audio.
+
+Wire format for the spectrum stream is unchanged (gzip + SLIP + delta encoded
+int16 dB*10) but the encoding itself is now vectorised.
+"""
+
+import asyncio
+import json
+import os
+import struct
+import time
+import uuid
+import zlib
+
+import numpy as np
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+import dsp
+from sdr_worker import SDRWorker, list_devices
+
+app = FastAPI(title="browSDR")
+sdr_worker: SDRWorker | None = None
+
+
+class QuietShutdown:
+    """Swallow the cancellation uvicorn applies to open streams at shutdown.
+
+    The spectrum/MP3 responses never end on their own, so uvicorn cancels them
+    after --timeout-graceful-shutdown.  The cancellation surfaces inside
+    starlette.responses (while sending) and would be logged as
+    "Exception in ASGI application"; here it ends the request silently.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await self.app(scope, receive, send)
+        except asyncio.CancelledError:
+            return
+
+
+app.add_middleware(QuietShutdown)
+
+app.mount("/static", StaticFiles(directory="static"), name="static")
+
+#: target waterfall/panadapter frame rate
+FFT_FPS = 20.0
+
+
+def load_config() -> dict:
+    if os.path.exists("config.json"):
+        try:
+            with open("config.json", "r", encoding="utf-8") as fh:
+                print("Loaded config.json")
+                return json.load(fh)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Error loading config.json: {exc}")
+    print("config.json not found, using defaults")
+    return {}
+
+
+@app.on_event("startup")
+async def startup_event() -> None:
+    global sdr_worker
+    sdr_worker = SDRWorker(config=load_config())
+    ok = await sdr_worker.start()
+    if not ok:
+        print("SDRWorker started without a device (see /api/status)")
+
+
+@app.on_event("shutdown")
+async def shutdown_event() -> None:
+    if sdr_worker is not None:
+        await sdr_worker.stop()
+
+
+# ---------------------------------------------------------------------------
+# pages / session
+# ---------------------------------------------------------------------------
+
+
+@app.get("/")
+async def get_index() -> Response:
+    with open("static/index.html", "r", encoding="utf-8") as fh:
+        return Response(content=fh.read(), media_type="text/html")
+
+
+@app.get("/register")
+async def register() -> dict:
+    session_id = str(uuid.uuid4())
+    if sdr_worker is None:
+        return {"session_id": session_id, "center_freq": 100e6,
+                "sample_rate": 2.048e6, "status": {}}
+    client = sdr_worker.update_client(session_id)
+    client.audio_ptr = sdr_worker.ring.total
+    return {
+        "session_id": session_id,
+        "center_freq": sdr_worker.center_freq,
+        "sample_rate": sdr_worker.sample_rate,
+        "demod_freq": client.demod_freq,
+        "status": sdr_worker.status(),
+    }
+
+
+@app.post("/control/{session_id}")
+async def control(session_id: str, request: Request) -> dict:
+    if sdr_worker is None:
+        return {"status": "error", "detail": "worker not ready"}
+    data = await request.json()
+    # "center_freq" retunes the *hardware*, the frontend sends view_center_freq
+    # for the display and demod_freq for the channel.
+    sdr_worker.update_client(session_id, **data)
+    return {"status": "ok"}
+
+
+# ---------------------------------------------------------------------------
+# status / hardware control
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/status")
+async def api_status() -> dict:
+    if sdr_worker is None:
+        return {"source": None, "error": "worker not ready"}
+    sdr_worker.drop_idle_clients()
+    return sdr_worker.status()
+
+
+@app.get("/api/devices")
+async def api_devices() -> dict:
+    return {"devices": list_devices()}
+
+
+@app.get("/api/session/{session_id}")
+async def api_session(session_id: str) -> JSONResponse:
+    if sdr_worker is None:
+        return JSONResponse({"detail": "worker not ready"}, 503)
+    client = sdr_worker.clients.get(session_id)
+    if client is None:
+        return JSONResponse({"detail": "unknown session"}, 404)
+    demod = client.demod
+    return JSONResponse({
+        "mode": demod.mode,
+        "bw": demod.bw,
+        "demod_freq": client.demod_freq,
+        "offset": client.demod_freq - sdr_worker.center_freq,
+        "channel_rate": demod.ch_rate,
+        "audio_fs": demod.audio_fs,
+        "stereo": bool(getattr(demod, "stereo", False)),
+        "pilot": float(getattr(demod, "_pilot_amp", 0.0)),
+        "agc": float(getattr(demod.audio_agc, "gain", 1.0) or 1.0)
+        if getattr(demod, "audio_agc", None) else 1.0,
+        "audio_ptr_lag": sdr_worker.ring.total - client.audio_ptr,
+    })
+
+
+@app.get("/api/config")
+async def api_config() -> dict:
+    return {"config": load_config()}
+
+
+@app.post("/api/settings")
+async def api_settings(request: Request) -> JSONResponse:
+    """Apply hardware settings (gain, antenna, bandwidth, sample rate, ...)."""
+    if sdr_worker is None:
+        return JSONResponse({"status": "error", "detail": "worker not ready"}, 503)
+    data = await request.json()
+
+    restart_keys = ("source", "soapy_device", "soapy_settings", "stream_format",
+                    "rtl_tcp_host", "rtl_tcp_port")
+    if any(k in data for k in restart_keys):
+        config = dict(sdr_worker.config)
+        config.update({k: v for k, v in data.items() if k in restart_keys})
+        config.update({k: v for k, v in data.items()
+                       if k in ("sample_rate", "center_freq", "gain", "auto_gain",
+                                "antenna", "bandwidth")})
+        ok = await sdr_worker.restart(config)
+        return JSONResponse(
+            {"status": "ok" if ok else "error", "status_detail": sdr_worker.status()},
+            200 if ok else 500,
+        )
+
+    if "sample_rate" in data and data["sample_rate"]:
+        payload = {k: v for k, v in data.items()
+                   if k in ("center_freq", "gain", "auto_gain", "antenna",
+                            "bandwidth", "frequency_correction")}
+        payload["sample_rate"] = float(data["sample_rate"])
+        sdr_worker.set_hardware(**payload)
+        # poll briefly so the reply reflects the new rate (a driver may need to
+        # tear down and recreate the stream, which can take a moment)
+        for _ in range(60):
+            await asyncio.sleep(0.05)
+            if abs(sdr_worker.sample_rate - float(data["sample_rate"])) < 1:
+                break
+    else:
+        sdr_worker.set_hardware(**data)
+        await asyncio.sleep(0.15)
+    return JSONResponse({"status": "ok", "status_detail": sdr_worker.status()})
+
+
+# ---------------------------------------------------------------------------
+# spectrum streams
+# ---------------------------------------------------------------------------
+
+
+def _frame(payload: bytes) -> bytes:
+    return dsp.slip_frame(payload)
+
+
+async def _stream_guard(source):
+    """End a streaming response quietly when the server shuts down.
+
+    uvicorn cancels stream tasks after ``--timeout-graceful-shutdown``; without
+    this the cancellation surfaces through the ASGI stack as an
+    "Exception in ASGI application" traceback in the journal.
+    """
+    try:
+        async for chunk in source:
+            yield chunk
+    except asyncio.CancelledError:
+        return
+
+
+async def fft_bin_stream(session_id: str):
+    """gzip + SLIP framed binary spectrum stream (20 fps)."""
+    compressor = zlib.compressobj(level=1, wbits=31)  # gzip container
+    yield compressor.compress(b"")
+    yield compressor.flush(zlib.Z_SYNC_FLUSH)
+
+    period = 1.0 / FFT_FPS
+    last_total = -1
+    while True:
+        started = time.monotonic()
+        if sdr_worker is None:
+            await asyncio.sleep(0.1)
+            continue
+
+        res = await sdr_worker.get_fft(session_id)
+        if res and res.get("data") and sdr_worker.ring.total != last_total:
+            last_total = sdr_worker.ring.total
+            header = struct.pack(
+                "<dddff",
+                float(res["hw_center"]),
+                float(res["center_freq"]),
+                float(res["sample_rate"]),
+                float(res["zoom"]),
+                float(res["actual_span"]),
+            )
+            framed = _frame(header + res["data"])
+            chunk = compressor.compress(framed)
+            if chunk:
+                yield chunk
+            flush = compressor.flush(zlib.Z_SYNC_FLUSH)
+            if flush:
+                yield flush
+
+        elapsed = time.monotonic() - started
+        await asyncio.sleep(max(0.0, period - elapsed))
+
+
+@app.get("/stream/fft_bin/{session_id}")
+async def get_fft_bin_stream(session_id: str) -> StreamingResponse:
+    return StreamingResponse(
+        _stream_guard(fft_bin_stream(session_id)),
+        media_type="application/octet-stream",
+        headers={"Content-Encoding": "gzip", "Cache-Control": "no-store"},
+    )
+
+
+async def fft_stream(session_id: str):
+    """Legacy SSE spectrum stream (base64 payload, ~20 fps)."""
+    import base64
+
+    period = 1.0 / FFT_FPS
+    while True:
+        started = time.monotonic()
+        if sdr_worker is None:
+            await asyncio.sleep(0.1)
+            continue
+        res = await sdr_worker.get_fft(session_id)
+        if res:
+            payload = {
+                "data": base64.b64encode(res["data"]).decode("utf-8"),
+                "center_freq": res["center_freq"],
+                "hw_center": res["hw_center"],
+                "sample_rate": res["sample_rate"],
+                "zoom": res["zoom"],
+                "actual_span": res["actual_span"],
+                "width": res.get("width", 1024),
+            }
+            yield f"data: {json.dumps(payload)}\n\n"
+        elapsed = time.monotonic() - started
+        await asyncio.sleep(max(0.0, period - elapsed))
+
+
+@app.get("/stream/fft/{session_id}")
+async def get_fft_stream(session_id: str) -> StreamingResponse:
+    return StreamingResponse(
+        _stream_guard(fft_stream(session_id)), media_type="text/event-stream"
+    )
+
+
+async def audio_status_stream(session_id: str):
+    while True:
+        await asyncio.sleep(1.0)
+        yield 'data: {"ping":true}\n\n'
+
+
+@app.get("/stream/audio/{session_id}")
+async def get_audio_stream(session_id: str) -> StreamingResponse:
+    return StreamingResponse(
+        _stream_guard(audio_status_stream(session_id)),
+        media_type="text/event-stream",
+    )
+
+
+# ---------------------------------------------------------------------------
+# audio
+# ---------------------------------------------------------------------------
+
+
+class _ByteStream:
+    """Minimal write-only file object for libsndfile (no seeking needed)."""
+
+    __slots__ = ("buf",)
+
+    def __init__(self) -> None:
+        self.buf = bytearray()
+
+    def write(self, data) -> int:
+        self.buf.extend(data)
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+    def tell(self) -> int:
+        return len(self.buf)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return 0
+
+
+@app.get("/audio/{session_id}.mp3")
+async def audio_mp3_view(session_id: str) -> StreamingResponse:
+    return StreamingResponse(
+        _stream_guard(mp3_generator(session_id)),
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def mp3_generator(session_id: str):
+    import soundfile as sf
+
+    stream = _ByteStream()
+    sf_file = None
+    channels = 2  # fixed for the lifetime of the stream (MP3 is not mid-stream
+    # reconfigurable); mono blocks are simply duplicated
+
+    try:
+        while True:
+            if sdr_worker is None:
+                await asyncio.sleep(0.1)
+                continue
+
+            res = await sdr_worker.demodulate_audio(session_id)
+            if not res:
+                await asyncio.sleep(0.005)
+                continue
+
+            samples, _agc, audio_fs = res
+            samples = np.asarray(samples, dtype=np.float32)
+            np.clip(samples, -1.0, 1.0, out=samples)
+            if samples.ndim == 1:
+                samples = np.repeat(samples[:, None], channels, axis=1)
+            elif samples.shape[1] != channels:
+                if samples.shape[1] > channels:
+                    samples = samples[:, :channels]
+                else:
+                    samples = np.repeat(samples[:, :1], channels, axis=1)
+
+            if sf_file is None:
+                sf_file = sf.SoundFile(
+                    stream,
+                    mode="w",
+                    samplerate=int(audio_fs),
+                    channels=channels,
+                    format="MP3",
+                )
+
+            sf_file.write(samples)
+            if stream.buf:
+                out = bytes(stream.buf)
+                stream.buf.clear()
+                yield out
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        print(f"MP3 stream error: {type(exc).__name__}: {exc}")
+    finally:
+        if sf_file is not None:
+            try:
+                sf_file.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="0.0.0.0", port=8001)

@@ -1,0 +1,1469 @@
+/* browSDR frontend
+ *
+ * Spectrum frames arrive as gzip'ed SLIP packets:
+ *   header = <dddff  (hw_center, view_center, sample_rate, zoom, span)
+ *   body   = int16 dB*10 + 7/15 bit deltas
+ */
+
+let sessionId = null;
+let centerFreq = 100000000;     // displayed view centre
+let demodFreq = 100000000;      // demodulator centre
+let hwCenterFreq = 100000000;   // hardware (LO) centre
+let sampleRate = 2048000;
+let zoom = 1;
+let actualSpan = 2048000;
+
+let status = null;              // last /api/status reply
+let gainRange = { min: 0, max: 42, step: 0.1, value: 21, auto: true };
+
+const canvas = document.getElementById('waterfall-canvas');
+const ctx = canvas.getContext('2d', { alpha: false });
+const spectrumCanvas = document.getElementById('spectrum-canvas');
+const tctx = spectrumCanvas.getContext('2d');
+const scaleCanvas = document.getElementById('scale-canvas');
+const sctx = scaleCanvas.getContext('2d');
+
+// double buffered waterfall: blitting a canvas onto itself every frame is slow
+const wfBuffer = document.createElement('canvas');
+const wfCtx = wfBuffer.getContext('2d', { alpha: false });
+// gesture snapshot: every frame of a pan/zoom chain is rebuilt from this copy,
+// so the history is resampled exactly once instead of once per pointer event
+const wfSnapshot = document.createElement('canvas');
+const wfSnapshotCtx = wfSnapshot.getContext('2d', { alpha: false });
+
+//: axis mapping the pixels currently in wfBuffer belong to
+let wfView = null;
+//: mapping of the pixels stored in wfSnapshot (null if no chain is running)
+let wfSnapView = null;
+let wfTransformUntil = 0;
+let wfRebuildKey = '';
+//: ImageData of the most recent spectrum row
+let lastRow = null;
+
+const waterfallHeight = 512;
+let autoRangeDone = false;
+let firstFFTTime = null;
+let lastFFT = null;
+
+let fftMin = -110;
+let fftMax = -20;
+
+//: suppress server echoes of zoom/centre while a gesture is in flight
+let gestureGuardUntil = 0;
+const demodFreqInput = document.getElementById('demod-freq-input');
+
+const zoomSlider = document.getElementById('zoom-slider');
+const zoomDisplay = document.getElementById('zoom-display');
+const gainSlider = document.getElementById('gain-slider');
+const gainDisplay = document.getElementById('gain-display');
+const gainAuto = document.getElementById('gain-auto');
+const fftMinInput = document.getElementById('fft-min');
+const fftMaxInput = document.getElementById('fft-max');
+const demodModeSelect = document.getElementById('demod-mode');
+const demodBwSelect = document.getElementById('demod-bw');
+const sampleRateSelect = document.getElementById('sample-rate-select');
+const antennaSelect = document.getElementById('antenna-select');
+const bandwidthSelect = document.getElementById('bandwidth-select');
+const deviceLabel = document.getElementById('device-label');
+const stereoIndicator = document.getElementById('stereo-indicator');
+const spanDisplay = document.getElementById('span-display');
+
+let demodBw = 6000;
+
+// ---------------------------------------------------------- quick tune FAB
+const fabWrap = document.getElementById('fab-wrap');
+const fabToggle = document.getElementById('fab-toggle');
+const fabPanel = document.getElementById('fab-panel');
+const fabInfo = document.getElementById('fab-info');
+const fabModesEl = document.getElementById('fab-modes');
+const fabBwsEl = document.getElementById('fab-bws');
+const tuneDial = document.getElementById('tune-dial');
+
+const FAB_MODES = ['AM', 'USB', 'LSB', 'CW', 'NFM', 'WFM'];
+let fabOpen = false;
+let fabDigits = '';
+let fabBwMode = null;
+let fabRepeatDelay = null;
+let fabRepeatTimer = null;
+let hwFreqRange = null;
+
+function setFabOpen(open) {
+    fabOpen = open;
+    fabPanel.hidden = !open;
+    fabToggle.classList.toggle('open', open);
+    fabToggle.setAttribute('aria-expanded', String(open));
+    if (open) renderFab(true);
+}
+
+fabToggle.addEventListener('click', () => setFabOpen(!fabOpen));
+
+document.addEventListener('pointerdown', (e) => {
+    if (!fabOpen) return;
+    if (fabWrap && fabWrap.contains(e.target)) return;
+    setFabOpen(false);
+});
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && fabOpen) setFabOpen(false);
+});
+
+/** 12 digit dial: one column per power of ten. */
+function buildDial() {
+    tuneDial.innerHTML = '';
+    for (let place = 11; place >= 0; place--) {
+        const cell = document.createElement('div');
+        cell.className = 'tune-digit';
+        cell.dataset.place = String(place);
+
+        const up = document.createElement('button');
+        up.className = 'half up';
+        up.type = 'button';
+        up.setAttribute('aria-label', `+${Math.pow(10, place)} Hz`);
+
+        const value = document.createElement('span');
+        value.className = 'digit-value';
+        value.textContent = '0';
+
+        const dn = document.createElement('button');
+        dn.className = 'half dn';
+        dn.type = 'button';
+        dn.setAttribute('aria-label', `-${Math.pow(10, place)} Hz`);
+
+        cell.appendChild(up);
+        cell.appendChild(value);
+        cell.appendChild(dn);
+        tuneDial.appendChild(cell);
+
+        if (place > 0 && place % 3 === 0) {
+            const sep = document.createElement('span');
+            sep.className = 'digit-sep';
+            sep.textContent = ',';
+            tuneDial.appendChild(sep);
+        }
+    }
+}
+
+function stopFabRepeat() {
+    if (fabRepeatDelay) { clearTimeout(fabRepeatDelay); fabRepeatDelay = null; }
+    if (fabRepeatTimer) { clearInterval(fabRepeatTimer); fabRepeatTimer = null; }
+}
+
+function stepDemod(place, dir) {
+    const delta = dir * Math.pow(10, place);
+    setDemodFreq(demodFreq + delta);
+}
+
+tuneDial.addEventListener('pointerdown', (e) => {
+    const half = e.target.closest ? e.target.closest('.half') : null;
+    if (!half) return;
+    const cell = half.closest('.tune-digit');
+    if (!cell) return;
+    e.preventDefault();
+    const place = Number(cell.dataset.place);
+    const dir = half.classList.contains('up') ? 1 : -1;
+    stopFabRepeat();
+    stepDemod(place, dir);
+    fabRepeatDelay = setTimeout(() => {
+        fabRepeatTimer = setInterval(() => stepDemod(place, dir), 90);
+    }, 420);
+});
+tuneDial.addEventListener('pointerup', stopFabRepeat);
+tuneDial.addEventListener('pointercancel', stopFabRepeat);
+tuneDial.addEventListener('pointerleave', stopFabRepeat);
+// sliding off the digit also stops the auto-repeat
+tuneDial.addEventListener('pointerout', (e) => {
+    const from = e.target.closest ? e.target.closest('.half') : null;
+    const to = e.relatedTarget && e.relatedTarget.closest
+        ? e.relatedTarget.closest('.half') : null;
+    if (from && !to) stopFabRepeat();
+});
+
+tuneDial.addEventListener('wheel', (e) => {
+    const cell = e.target.closest ? e.target.closest('.tune-digit') : null;
+    if (!cell) return;
+    e.preventDefault();
+    stepDemod(Number(cell.dataset.place), e.deltaY < 0 ? 1 : -1);
+}, { passive: false });
+
+/** Change the demodulator frequency (and follow it with the hardware). */
+function setDemodFreq(freq) {
+    if (!isFinite(freq)) return;
+    let f = Math.round(freq);
+    const lo = hwFreqRange ? hwFreqRange.minimum : 0;
+    const hi = hwFreqRange ? hwFreqRange.maximum : 999999999999;
+    f = Math.min(hi, Math.max(lo, f));
+    if (f === Math.round(demodFreq)) return;
+    demodFreq = f;
+    demodFreqInput.value = f;
+
+    if (Math.abs(demodFreq - hwCenterFreq) > sampleRate * 0.45) {
+        // walked out of the captured band: move the hardware with it
+        hwCenterFreq = demodFreq;
+        centerFreq = demodFreq;
+        document.getElementById('center-freq-input').value = demodFreq;
+        scheduleControl({
+            center_freq: demodFreq,
+            view_center_freq: demodFreq,
+            demod_freq: demodFreq,
+        });
+    } else {
+        scheduleControl({ demod_freq: demodFreq });
+    }
+    requestRender();
+}
+
+function fabModeButton(mode) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'wide';
+    b.dataset.mode = mode;
+    b.textContent = mode;
+    if (mode === 'AM') {
+        // the AM button doubles as the AM <-> synchronous AM switch
+        b.title = 'AM / SAM (synchronous AM) - click to toggle';
+    }
+    b.onclick = () => {
+        let next = mode;
+        if (mode === 'AM') {
+            next = demodModeSelect.value === 'AM' ? 'SAM' : 'AM';
+        }
+        demodModeSelect.value = next;
+        demodModeSelect.onchange();
+        renderFab(true);
+    };
+    return b;
+}
+
+function renderFab(force) {
+    if (!fabOpen && !force) return;
+
+    // --- digits
+    const digits = String(Math.max(0, Math.round(demodFreq))).padStart(12, '0').slice(-12);
+    if (digits !== fabDigits || force) {
+        fabDigits = digits;
+        // leading zeros are dimmed, the first significant digit is not
+        const firstSignificant = digits.search(/[1-9]/);
+        const cells = tuneDial.querySelectorAll('.tune-digit');
+        for (let i = 0; i < cells.length; i++) {
+            const cell = cells[i];
+            const place = Number(cell.dataset.place);
+            const idx = 11 - place;
+            const span = cell.querySelector('.digit-value');
+            if (span) span.textContent = digits[idx];
+            const dim = firstSignificant < 0 ? place > 0 : idx < firstSignificant;
+            cell.classList.toggle('dim', dim);
+        }
+    }
+
+    // --- centre / span info
+    fabInfo.textContent = `${formatFreq(hwCenterFreq)} · ${formatSpan(actualSpan)}`;
+
+    // --- modes
+    if (force || !fabModesEl.childElementCount) {
+        fabModesEl.innerHTML = '';
+        FAB_MODES.forEach((m) => fabModesEl.appendChild(fabModeButton(m)));
+    }
+    const curMode = demodModeSelect.value;
+    for (const b of fabModesEl.children) {
+        const m = b.dataset.mode;
+        if (m === 'AM') {
+            // label shows the mode this button currently selects
+            b.textContent = curMode === 'SAM' ? 'SAM' : 'AM';
+            b.classList.toggle('active', curMode === 'AM' || curMode === 'SAM');
+            b.classList.toggle('sync', curMode === 'SAM');
+        } else {
+            b.classList.toggle('active', m === curMode);
+        }
+    }
+
+    // --- filter bandwidths of the current mode
+    const mode = demodModeSelect.value;
+    if (force || fabBwMode !== mode) {
+        fabBwMode = mode;
+        fabBwsEl.innerHTML = '';
+        (bwPresets[mode] || []).forEach((bw) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.dataset.bw = String(bw);
+            b.textContent = bw >= 1000 ? `${bw / 1000}k` : `${bw}`;
+            b.onclick = () => {
+                demodBwSelect.value = String(bw);
+                demodBwSelect.onchange();
+                renderFab(true);
+            };
+            fabBwsEl.appendChild(b);
+        });
+    }
+    for (const b of fabBwsEl.children) {
+        b.classList.toggle('active', Number(b.dataset.bw) === Math.round(demodBw));
+    }
+}
+
+/* ------------------------------------------------------------------ utils */
+
+function formatFreq(hz) {
+    hz = Number(hz) || 0;
+    if (Math.abs(hz) >= 1e6) return (hz / 1e6).toFixed(6).replace(/\.?0+$/, "") + " MHz";
+    if (Math.abs(hz) >= 1e3) return (hz / 1e3).toFixed(3).replace(/\.?0+$/, "") + " kHz";
+    return Math.round(hz) + " Hz";
+}
+
+function formatSpan(hz) {
+    if (hz >= 1e6) return (hz / 1e6).toFixed(3).replace(/\.?0+$/, "") + " MHz";
+    if (hz >= 1e3) return (hz / 1e3).toFixed(1).replace(/\.?0+$/, "") + " kHz";
+    return hz.toFixed(0) + " Hz";
+}
+
+function getNiceInterval(span, targetTicks) {
+    const raw = span / Math.max(1, targetTicks);
+    const exponent = Math.floor(Math.log10(raw));
+    const fraction = raw / Math.pow(10, exponent);
+    let nice = 10;
+    if (fraction < 1.5) nice = 1;
+    else if (fraction < 3) nice = 2;
+    else if (fraction < 7) nice = 5;
+    return nice * Math.pow(10, exponent);
+}
+
+/* ---------------------------------------------------------------- canvas */
+
+function resizeCanvas() {
+    const dpi = window.devicePixelRatio || 1;
+
+    const wfW = Math.max(1, Math.round(canvas.clientWidth * dpi));
+    const wfH = Math.max(1, Math.round(canvas.clientHeight * dpi));
+    if (canvas.width !== wfW || canvas.height !== wfH) {
+        canvas.width = wfW;
+        canvas.height = wfH;
+        wfBuffer.width = wfW;
+        wfBuffer.height = wfH;
+        wfCtx.fillStyle = '#000';
+        wfCtx.fillRect(0, 0, wfW, wfH);
+        wfView = null;
+        wfSnapView = null;
+        wfRebuildKey = '';
+        lastRow = null;
+    }
+
+    const spW = Math.max(1, Math.round(spectrumCanvas.clientWidth * dpi));
+    const spH = Math.max(1, Math.round(spectrumCanvas.clientHeight * dpi));
+    if (spectrumCanvas.width !== spW || spectrumCanvas.height !== spH) {
+        spectrumCanvas.width = spW;
+        spectrumCanvas.height = spH;
+        tctx.setTransform(dpi, 0, 0, dpi, 0, 0);
+    }
+
+    scaleCanvas.width = Math.max(1, Math.round(scaleCanvas.clientWidth * dpi));
+    scaleCanvas.height = Math.max(1, Math.round(25 * dpi));
+    sctx.setTransform(dpi, 0, 0, dpi, 0, 0);
+
+    if (sessionId) updateControl({ canvas_width: canvas.width });
+    updateDisplay();
+}
+
+window.addEventListener('resize', resizeCanvas);
+
+/* ------------------------------------------------------------------- api */
+
+async function api(path, options) {
+    const res = await fetch(path, options);
+    if (!res.ok) throw new Error(`${path}: ${res.status}`);
+    return res.json();
+}
+
+function updateControl(params) {
+    if (!sessionId) return;
+    fetch(`/control/${sessionId}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(params)
+    }).catch(e => console.error('control failed', e));
+}
+
+// gestures fire at pointer-move rate: coalesce them into <=20 requests/s
+let pendingParams = {};
+let controlTimer = null;
+function scheduleControl(params) {
+    Object.assign(pendingParams, params);
+    if (controlTimer !== null) return;
+    controlTimer = setTimeout(() => {
+        controlTimer = null;
+        const payload = pendingParams;
+        pendingParams = {};
+        updateControl(payload);
+    }, 50);
+}
+
+async function applySettings(params) {
+    try {
+        const data = await api('/api/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(params)
+        });
+        if (data.status_detail) applyStatus(data.status_detail);
+    } catch (e) {
+        console.error('settings failed', e);
+    }
+}
+
+function fillSelect(select, values, current, formatter) {
+    select.innerHTML = '';
+    (values || []).forEach(v => {
+        const opt = document.createElement('option');
+        opt.value = v;
+        opt.innerText = formatter ? formatter(v) : v;
+        select.appendChild(opt);
+    });
+    if (current !== undefined && current !== null) select.value = current;
+}
+
+function applyStatus(st) {
+    if (!st) return;
+    status = st;
+    const dev = st.device || {};
+    if (dev.sample_rate) sampleRate = dev.sample_rate;
+    if (st.center_freq !== undefined && Math.abs(st.center_freq - hwCenterFreq) > 1) {
+        hwCenterFreq = st.center_freq;
+        centerFreq = st.center_freq;
+    }
+
+    deviceLabel.innerText = `${dev.driver || st.source || '?'} ${dev.hardware || ''} ${dev.stream_format ? '(' + dev.stream_format + ')' : ''}`.trim();
+
+    const rates = (dev.sample_rates || []).filter(r => r >= 250e3 && r <= 20e6);
+    if (rates.length) {
+        fillSelect(sampleRateSelect, rates, String(Math.round(st.sample_rate || sampleRate)),
+            r => formatSpan(Number(r)));
+    } else {
+        fillSelect(sampleRateSelect, [st.sample_rate], String(Math.round(st.sample_rate || sampleRate)),
+            r => formatSpan(Number(r)));
+    }
+
+    const antennas = dev.antennas || [];
+    fillSelect(antennaSelect, antennas.length ? antennas : ['-'], dev.antenna || (antennas[0] || '-'));
+    antennaSelect.disabled = antennas.length <= 1;
+
+    const bws = (dev.bandwidths || []);
+    const bwValues = ['0'].concat(bws.map(b => String(Math.round(b))));
+    fillSelect(bandwidthSelect, bwValues, String(Math.round(st.bandwidth || 0)),
+        b => (Number(b) === 0 ? 'Auto' : formatSpan(Number(b))));
+
+    const fr = (dev.frequency_range || [])[0];
+    if (fr && fr.maximum > fr.minimum) {
+        hwFreqRange = { minimum: fr.minimum, maximum: fr.maximum };
+    }
+
+    if (dev.gain) {
+        gainRange = dev.gain;
+        gainSlider.min = gainRange.min;
+        gainSlider.max = gainRange.max;
+        gainSlider.step = gainRange.step || 0.1;
+        if (!gainAuto.checked) {
+            gainSlider.value = gainRange.value;
+            gainDisplay.innerText = `${Number(gainRange.value).toFixed(1)} dB`;
+        }
+        gainAuto.checked = String(st.gain_mode || 'auto') === 'auto';
+    }
+
+    document.getElementById('center-freq-input').value = Math.round(centerFreq);
+    updateDisplay();
+}
+
+async function register() {
+    const data = await api('/register');
+    sessionId = data.session_id;
+    hwCenterFreq = data.center_freq;
+    centerFreq = data.center_freq;
+    demodFreq = data.demod_freq !== undefined ? data.demod_freq : data.center_freq;
+    sampleRate = data.sample_rate;
+    if (data.status) applyStatus(data.status);
+
+    updateDisplay();
+    startFFTStream();
+    resizeCanvas();
+    requestAnimationFrame(resizeCanvas);
+}
+
+/* --------------------------------------------------------- fft transport */
+
+class PacketParser {
+    constructor(onPacket) {
+        this.onPacket = onPacket;
+        this.buffer = new Uint8Array(1024 * 256);
+        this.ptr = 0;
+        this.inEscape = false;
+    }
+
+    push(chunk) {
+        for (let i = 0; i < chunk.length; i++) {
+            const b = chunk[i];
+
+            if (b === 0x7E) {                       // end of frame
+                if (this.ptr > 0) this.onPacket(this.buffer.slice(0, this.ptr));
+                this.ptr = 0;
+                this.inEscape = false;
+                continue;
+            }
+            if (b === 0x7D) {                       // escape
+                this.inEscape = true;
+                continue;
+            }
+            const val = this.inEscape ? (b ^ 0x20) : b;
+            this.inEscape = false;
+            if (this.ptr < this.buffer.length) {
+                this.buffer[this.ptr++] = val;
+            } else {
+                this.ptr = 0;                       // overflow: drop frame
+                this.inEscape = false;
+            }
+        }
+    }
+}
+
+const spectrumBuffer = new Float32Array(8192);
+
+async function startFFTStream() {
+    let retry = 0;
+    const connect = async () => {
+        try {
+            const response = await fetch(`/stream/fft_bin/${sessionId}`);
+            if (!response.ok) throw new Error(`stream ${response.status}`);
+            const reader = response.body.getReader();
+            const parser = new PacketParser(handleFFTPacket);
+            retry = 0;
+            for (; ;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                parser.push(value);
+            }
+        } catch (e) {
+            console.error('FFT stream error:', e);
+        } finally {
+            const delay = Math.min(5000, 500 * Math.pow(2, retry++));
+            setTimeout(connect, delay);
+        }
+    };
+    connect();
+}
+
+function handleFFTPacket(packet) {
+    if (packet.length < 34) return;                 // header + at least one bin
+
+    const dv = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
+    const hwCenter = dv.getFloat64(0, true);
+    const viewCenter = dv.getFloat64(8, true);
+    const sRate = dv.getFloat64(16, true);
+    const zoomVal = dv.getFloat32(24, true);
+    const actSpan = dv.getFloat32(28, true);
+
+    hwCenterFreq = hwCenter;
+    sampleRate = sRate;
+    // ignore the echoed view parameters for a moment after a pinch/wheel:
+    // frames already in flight still describe the previous span
+    if (performance.now() > gestureGuardUntil) {
+        if (viewCenter !== centerFreq || zoomVal !== zoom || actSpan !== actualSpan) {
+            // the view moved for us (another client, hardware change): move the
+            // stored history with it, exactly like a gesture would
+            beginHistoryTransform();
+            centerFreq = viewCenter;
+            zoom = zoomVal;
+            actualSpan = actSpan || sampleRate / zoom;
+            updateDisplay();
+        }
+    }
+
+    const binData = packet.subarray(32);
+    const view = new DataView(binData.buffer, binData.byteOffset, binData.byteLength);
+    const maxBins = spectrumBuffer.length;
+
+    let prev = view.getInt16(0, false);
+    spectrumBuffer[0] = prev / 10.0;
+    let count = 1;
+    let offset = 2;
+
+    while (offset < binData.length && count < maxBins) {
+        const b = binData[offset++];
+        let delta;
+        if (b < 128) {
+            delta = (b >= 64) ? b - 128 : b;
+        } else {
+            if (offset >= binData.length) break;
+            delta = ((b & 0x7F) << 8) | binData[offset++];
+            if (delta >= 0x4000) delta -= 0x8000;
+        }
+        prev += delta;
+        spectrumBuffer[count++] = prev / 10.0;
+    }
+
+    lastFFT = spectrumBuffer.subarray(0, count);
+    renderSpectrum(lastFFT);
+    renderWaterfall(lastFFT);
+
+    if (!firstFFTTime) firstFFTTime = Date.now();
+    if (!autoRangeDone && Date.now() - firstFFTTime > 2000) {
+        triggerAutoRange(lastFFT);
+        autoRangeDone = true;
+    }
+}
+
+function triggerAutoRange(fft) {
+    if (!fft || !fft.length) return;
+    let sum = 0;
+    let max = -200;
+    for (let i = 0; i < fft.length; i++) {
+        sum += fft[i];
+        if (fft[i] > max) max = fft[i];
+    }
+    const avg = sum / fft.length;
+    fftMin = Math.round(avg - 6);
+    fftMax = Math.round(max + 3);
+    fftMinInput.value = fftMin;
+    fftMaxInput.value = fftMax;
+}
+
+/* ------------------------------------------------------------- rendering */
+
+function getHotColor(v) {
+    let r = 0, g = 0, b = 0;
+    if (v < 64) {
+        b = 4 * v;
+    } else if (v < 128) {
+        g = 4 * (v - 64);
+        b = 255;
+    } else if (v < 192) {
+        r = 4 * (v - 128);
+        g = 255;
+        b = 255 - 4 * (v - 128);
+    } else {
+        r = 255;
+        g = 255 - 4 * (v - 192);
+    }
+    return [r, g, b];
+}
+
+/* precomputed 256 entry colour lookup table */
+const hotLut = new Uint8Array(256 * 3);
+for (let i = 0; i < 256; i++) {
+    const [r, g, b] = getHotColor(i);
+    hotLut[i * 3] = r;
+    hotLut[i * 3 + 1] = g;
+    hotLut[i * 3 + 2] = b;
+}
+
+/* ------------------------------------------------ waterfall history moves */
+
+function viewMapping() {
+    return {
+        center: centerFreq,
+        span: actualSpan,
+        max: fftMax,
+        range: Math.max(1e-6, fftMax - fftMin),
+    };
+}
+
+/**
+ * Where the pixels of view ``prev`` have to be drawn in view ``next``.
+ *
+ * Only the *frequency* axis is mapped onto the heat map: pan is a horizontal
+ * translation, zoom a horizontal scale.  The waterfall's vertical axis is
+ * time, so dB changes (pan or zoom of the level axis) must never move the
+ * stored history - they only affect the colour mapping of new rows.
+ */
+function historyTransform(prev, next, w) {
+    return {
+        xScale: prev.span / next.span,
+        dx: ((prev.center - prev.span / 2) - (next.center - next.span / 2)) / next.span * w,
+        yScale: 1,
+        dy: 0,
+    };
+}
+
+/** Start (or continue) a pan/zoom chain; snapshots the image once. */
+function beginHistoryTransform() {
+    const now = performance.now();
+    const active = wfSnapView !== null && now <= wfTransformUntil;
+    wfTransformUntil = now + 250;
+    const w = wfBuffer.width;
+    const h = wfBuffer.height;
+    if (active || !wfView || w < 2 || h < 2) return;
+
+    if (wfSnapshot.width !== w) wfSnapshot.width = w;
+    if (wfSnapshot.height !== h) wfSnapshot.height = h;
+    wfSnapshotCtx.globalCompositeOperation = 'copy';
+    wfSnapshotCtx.drawImage(wfBuffer, 0, 0);
+    wfSnapView = { ...wfView };
+    wfRebuildKey = '';
+}
+
+function transformActive() {
+    return wfSnapView !== null && performance.now() <= wfTransformUntil;
+}
+
+/** Redraw the snapshot on the current axes (single resample from the original). */
+function rebuildFromSnapshot() {
+    const w = wfBuffer.width;
+    const h = wfBuffer.height;
+    if (!wfSnapView || w < 2 || h < 2) return;
+
+    const key = `${centerFreq}|${actualSpan}|${fftMax}|${fftMin}`;
+    if (key === wfRebuildKey) return;
+    wfRebuildKey = key;
+
+    const t = historyTransform(wfSnapView, viewMapping(), w);
+    // pure pans snap to whole pixels, so a long drag does not smear the image
+    const dx = Math.abs(t.xScale - 1) < 1e-3 ? Math.round(t.dx) : t.dx;
+
+    wfCtx.globalCompositeOperation = 'copy';
+    wfCtx.fillStyle = '#000';
+    wfCtx.fillRect(0, 0, w, h);
+    wfCtx.globalCompositeOperation = 'source-over';
+    // vertical extent unchanged: rows stay where they are, only time scrolls
+    wfCtx.drawImage(wfSnapshot, 0, 0, w, h, dx, 0, w * t.xScale, h);
+}
+
+function putTopRow() {
+    if (!lastRow || lastRow.width !== wfBuffer.width) return;
+    wfCtx.putImageData(lastRow, 0, 0);
+}
+
+let rowImage = null;
+
+function buildRow(fft) {
+    const w = wfBuffer.width;
+    if (!rowImage || rowImage.width !== w) rowImage = new ImageData(w, 1);
+    const row = rowImage;
+    const data = row.data;
+    const range = Math.max(1e-6, fftMax - fftMin);
+    const scale = 255 / range;
+    const n = fft.length;
+
+    for (let x = 0; x < w; x++) {
+        const i = Math.min(n - 1, Math.floor(x * n / w));
+        let v = ((fft[i] - fftMin) * scale) | 0;
+        if (v < 0) v = 0; else if (v > 255) v = 255;
+        const o = v * 3;
+        const p = x * 4;
+        data[p] = hotLut[o];
+        data[p + 1] = hotLut[o + 1];
+        data[p + 2] = hotLut[o + 2];
+        data[p + 3] = 255;
+    }
+    return row;
+}
+
+function renderWaterfall(fft) {
+    const w = wfBuffer.width;
+    const h = wfBuffer.height;
+    if (w < 1 || h < 1) return;
+
+    if (fft && fft.length) lastRow = buildRow(fft);
+    if (!lastRow) return;
+
+    if (transformActive()) {
+        // panning/zooming: history is the snapshot re-mapped onto the new axes
+        rebuildFromSnapshot();
+        putTopRow();
+    } else {
+        wfSnapView = null;
+        // normal operation: scroll down one row and add the newest on top
+        wfCtx.globalCompositeOperation = 'copy';
+        wfCtx.drawImage(wfBuffer, 0, 1);
+        wfCtx.globalCompositeOperation = 'source-over';
+        putTopRow();
+    }
+    wfView = viewMapping();
+
+    ctx.drawImage(wfBuffer, 0, 0);
+}
+
+/** Repaint during a gesture (no new spectrum row yet). */
+function redrawWaterfall() {
+    if (!transformActive()) return;
+    rebuildFromSnapshot();
+    putTopRow();
+    wfView = viewMapping();
+    ctx.drawImage(wfBuffer, 0, 0);
+}
+
+function drawFrequencyScale() {
+    const wLogical = scaleCanvas.clientWidth;
+    const hLogical = scaleCanvas.clientHeight;
+    sctx.clearRect(0, 0, wLogical, hLogical);
+    sctx.strokeStyle = '#4b5563';
+    sctx.fillStyle = '#94a3b8';
+    sctx.font = '10px "JetBrains Mono", monospace';
+    sctx.textAlign = 'center';
+
+    const span = actualSpan;
+    const startFreq = centerFreq - span / 2;
+    const endFreq = centerFreq + span / 2;
+    const targetTicks = Math.max(4, Math.floor(wLogical / 70));
+    const interval = getNiceInterval(span, targetTicks);
+    const firstTick = Math.ceil(startFreq / interval) * interval;
+
+    for (let f = firstTick; f <= endFreq; f += interval) {
+        const x = ((f - startFreq) / span) * wLogical;
+        if (x < -10 || x > wLogical + 10) continue;
+        sctx.beginPath();
+        sctx.moveTo(x, 0);
+        sctx.lineTo(x, 6);
+        sctx.stroke();
+        sctx.fillText(formatFreq(f), x, 19);
+    }
+}
+
+function renderSpectrum(fft) {
+    const wLogical = spectrumCanvas.clientWidth;
+    const hLogical = spectrumCanvas.clientHeight;
+    tctx.clearRect(0, 0, wLogical, hLogical);
+
+    const span = actualSpan;
+    const startFreq = centerFreq - span / 2;
+    const endFreq = centerFreq + span / 2;
+
+    // frequency grid
+    const targetFTicks = Math.max(4, Math.floor(wLogical / 70));
+    const fInterval = getNiceInterval(span, targetFTicks);
+    const firstFTick = Math.ceil(startFreq / fInterval) * fInterval;
+    tctx.strokeStyle = 'rgba(107, 107, 107, 0.6)';
+    tctx.lineWidth = 1;
+    for (let f = firstFTick; f <= endFreq; f += fInterval) {
+        const x = ((f - startFreq) / span) * wLogical;
+        tctx.beginPath();
+        tctx.moveTo(x, 0);
+        tctx.lineTo(x, hLogical);
+        tctx.stroke();
+    }
+
+    // dB grid
+    const dBRange = Math.max(1, fftMax - fftMin);
+    const aInterval = getNiceInterval(dBRange, Math.max(4, Math.floor(hLogical / 40)));
+    const firstATick = Math.ceil(fftMin / aInterval) * aInterval;
+    tctx.fillStyle = 'rgba(148, 163, 184, 0.75)';
+    tctx.font = '10px "JetBrains Mono", monospace';
+    tctx.textAlign = 'left';
+    for (let db = firstATick; db <= fftMax; db += aInterval) {
+        const y = hLogical - ((db - fftMin) / dBRange) * hLogical;
+        tctx.beginPath();
+        tctx.strokeStyle = 'rgba(107, 107, 107, 0.6)';
+        tctx.moveTo(0, y);
+        tctx.lineTo(wLogical, y);
+        tctx.stroke();
+        tctx.fillText(db.toFixed(0), 4, y - 2);
+    }
+
+    // trace
+    if (fft && fft.length > 0) {
+        tctx.beginPath();
+        tctx.strokeStyle = '#38bdf8';
+        tctx.lineWidth = 1.5;
+        const n = fft.length;
+        for (let i = 0; i < n; i++) {
+            const x = (i / (n - 1)) * wLogical;
+            const y = hLogical - ((fft[i] - fftMin) / dBRange) * hLogical;
+            if (i === 0) tctx.moveTo(x, y);
+            else tctx.lineTo(x, y);
+        }
+        tctx.stroke();
+    }
+
+    // demodulator passband overlay
+    let dStart, dEnd;
+    const mode = demodModeSelect.value;
+    if (mode === 'USB') {
+        dStart = demodFreq;
+        dEnd = demodFreq + demodBw;
+    } else if (mode === 'LSB') {
+        dStart = demodFreq - demodBw;
+        dEnd = demodFreq;
+    } else if (mode === 'CW') {
+        dStart = demodFreq - demodBw / 2;
+        dEnd = demodFreq + demodBw / 2;
+    } else {
+        dStart = demodFreq - demodBw / 2;
+        dEnd = demodFreq + demodBw / 2;
+    }
+    const x1 = ((dStart - startFreq) / span) * wLogical;
+    const x2 = ((dEnd - startFreq) / span) * wLogical;
+    tctx.fillStyle = 'rgba(255, 255, 255, 0.18)';
+    tctx.fillRect(x1, 0, x2 - x1, hLogical);
+
+    const xMid = (x1 + x2) / 2;
+    tctx.fillStyle = '#38bdf8';
+    tctx.fillRect(xMid - 1, 0, 2, hLogical);
+}
+
+function updateDisplay() {
+    redrawWaterfall();
+    document.getElementById('center-freq-display').innerText = formatFreq(centerFreq);
+    document.getElementById('demod-freq-display').innerText = `Demod: ${formatFreq(demodFreq)}`;
+    spanDisplay.innerText = `Span: ${formatSpan(actualSpan)}`;
+    const mobileStatus = document.getElementById('mobile-status');
+    if (mobileStatus) mobileStatus.innerText = formatFreq(demodFreq);
+
+    drawFrequencyScale();
+    renderSpectrum(lastFFT);
+    renderFab(false);
+}
+
+/* -------------------------------------------------------------- controls */
+
+const bwPresets = {
+    'AM': [3000, 6000, 9000, 12000],
+    'SAM': [3000, 6000, 9000, 12000],
+    'USB': [1800, 2400, 2700, 3000, 3200],
+    'LSB': [1800, 2400, 2700, 3000, 3200],
+    'CW': [250, 500, 1000],
+    'NFM': [12500, 15000, 25000],
+    'WFM': [180000, 200000, 250000],
+    'RAW': [24000, 48000, 96000, 192000]
+};
+
+function updateBwOptions(mode, keep) {
+    const list = bwPresets[mode] || [9000];
+    demodBwSelect.innerHTML = '';
+    list.forEach(bw => {
+        const opt = document.createElement('option');
+        opt.value = bw;
+        opt.innerText = bw >= 1000 ? (bw / 1000) + ' kHz' : bw + ' Hz';
+        demodBwSelect.appendChild(opt);
+    });
+    const def = (keep && list.includes(keep)) ? keep : list[Math.floor(list.length / 2)];
+    demodBwSelect.value = def;
+    demodBw = def;
+}
+
+demodModeSelect.onchange = () => {
+    const mode = demodModeSelect.value;
+    updateBwOptions(mode, demodBw);
+    updateControl({ demod_mode: mode, demod_bw: demodBw });
+    stereoIndicator.innerText = 'Stereo: -';
+    updateDisplay();
+};
+
+demodBwSelect.onchange = () => {
+    demodBw = parseInt(demodBwSelect.value, 10);
+    updateControl({ demod_bw: demodBw });
+    updateDisplay();
+};
+
+gainSlider.oninput = () => {
+    const val = parseFloat(gainSlider.value);
+    gainDisplay.innerText = `${val.toFixed(1)} dB`;
+};
+
+gainSlider.onchange = () => {
+    gainAuto.checked = false;
+    applySettings({ gain: parseFloat(gainSlider.value), auto_gain: false });
+};
+
+gainAuto.onchange = () => {
+    if (gainAuto.checked) {
+        applySettings({ auto_gain: true });
+    } else {
+        applySettings({ gain: parseFloat(gainSlider.value), auto_gain: false });
+    }
+};
+
+sampleRateSelect.onchange = () => {
+    applySettings({ sample_rate: Number(sampleRateSelect.value) });
+};
+
+antennaSelect.onchange = () => {
+    applySettings({ antenna: antennaSelect.value });
+};
+
+bandwidthSelect.onchange = () => {
+    applySettings({ bandwidth: Number(bandwidthSelect.value) });
+};
+
+fftMinInput.oninput = () => {
+    fftMin = Math.min(parseFloat(fftMinInput.value), fftMax - 5);
+    fftMinInput.value = fftMin;
+    renderSpectrum(lastFFT);
+};
+fftMaxInput.oninput = () => {
+    fftMax = Math.max(parseFloat(fftMaxInput.value), fftMin + 5);
+    fftMaxInput.value = fftMax;
+    renderSpectrum(lastFFT);
+};
+
+document.getElementById('auto-range-btn').onclick = () => {
+    if (lastFFT) triggerAutoRange(lastFFT);
+};
+
+zoomSlider.oninput = () => {
+    applyZoom(Math.pow(maxZoom(), parseFloat(zoomSlider.value)), demodFreq);
+};
+
+/* ---------------------------------------------------- zoom + dB range */
+
+function clamp01(v) {
+    return v < 0 ? 0 : (v > 1 ? 1 : v);
+}
+
+//: must match MAX_FFT_INPUT in sdr_worker.py (IQ samples per FFT frame)
+const MAX_FFT_INPUT = 1 << 18;
+
+function maxZoom() {
+    const width = Math.max(64, canvas.width);
+    // the server never uses more than MAX_FFT_INPUT samples per frame
+    return Math.max(1, Math.min(sampleRate, MAX_FFT_INPUT) / width);
+}
+
+function freqFromX(clientX, rect) {
+    const u = (clientX - rect.left) / Math.max(1, rect.width);
+    return centerFreq + (u - 0.5) * actualSpan;
+}
+
+function markGesture() {
+    gestureGuardUntil = performance.now() + 400;
+}
+
+// gestures update at pointer rate; coalesce the canvas redraw to one frame
+let renderQueued = false;
+function requestRender() {
+    if (renderQueued) return;
+    renderQueued = true;
+    requestAnimationFrame(() => {
+        renderQueued = false;
+        updateDisplay();
+    });
+}
+
+function spanLimits() {
+    return [sampleRate / maxZoom(), sampleRate];
+}
+
+function clampSpan(span) {
+    const [lo, hi] = spanLimits();
+    return Math.min(hi, Math.max(lo, span));
+}
+
+/**
+ * Apply a view (span + centre) in one go.  Zoom and pan are deliberately not
+ * separate operations here: a gesture always produces both, and this is the
+ * only place that writes them, so the two can never fight each other.
+ */
+function applyView(span, centre) {
+    if (!isFinite(span) || !isFinite(centre)) return;
+    beginHistoryTransform();
+    span = clampSpan(span);
+
+    const lo = hwCenterFreq - sampleRate / 2 + span / 2;
+    const hi = hwCenterFreq + sampleRate / 2 - span / 2;
+    centre = lo <= hi ? Math.min(hi, Math.max(lo, centre)) : hwCenterFreq;
+
+    zoom = sampleRate / span;
+    actualSpan = span;
+    centerFreq = Math.round(centre);
+    zoomSlider.value = maxZoom() > 1 ? Math.log(zoom) / Math.log(maxZoom()) : 0;
+    zoomDisplay.innerText = `x${zoom.toFixed(1)}`;
+
+    markGesture();
+    scheduleControl({ zoom: zoom, view_center_freq: centerFreq });
+    requestRender();
+}
+
+/** Zoom keeping ``anchorFreq`` pinned under the fingers/cursor. */
+function applyZoom(newZoom, anchorFreq) {
+    if (!isFinite(newZoom)) return;
+    const z = Math.min(maxZoom(), Math.max(1, newZoom));
+    const span = clampSpan(sampleRate / z);
+    const span0 = actualSpan > 0 ? actualSpan : sampleRate;
+    const u = isFinite(anchorFreq)
+        ? (anchorFreq - (centerFreq - span0 / 2)) / span0
+        : 0.5;
+    const centre = isFinite(anchorFreq)
+        ? anchorFreq - (u - 0.5) * span
+        : centerFreq;
+    applyView(span, centre);
+}
+
+function clampRange(range) {
+    return Math.min(180, Math.max(5, range));
+}
+
+/** dB value shown at ``frac`` (0 = top = fftMax, 1 = bottom = fftMin). */
+function dbAt(frac) {
+    return fftMax - frac * (fftMax - fftMin);
+}
+
+/** Write the level window; ``topDb`` is the dB value at the top edge. */
+function setDbWindow(topDb, range) {
+    if (!isFinite(topDb)) return;
+    // NOT a history transform: the vertical axis is time, the dB window only
+    // changes the colour mapping of the rows drawn from now on
+    range = clampRange(range);
+    let hi = topDb;
+    let lo = hi - range;
+    if (hi > 50) { hi = 50; lo = hi - range; }
+    if (lo < -200) { lo = -200; hi = lo + range; }
+
+    fftMin = Math.round(lo * 10) / 10;
+    fftMax = Math.round(hi * 10) / 10;
+    fftMinInput.value = fftMin;
+    fftMaxInput.value = fftMax;
+    markGesture();
+    renderSpectrum(lastFFT);
+}
+
+/** Zoom the level axis around ``anchorFrac`` (0..1 from the top). */
+function applyDbRange(newRange, anchorFrac) {
+    if (!isFinite(newRange)) return;
+    anchorFrac = clamp01(isFinite(anchorFrac) ? anchorFrac : 0.5);
+    const range = clampRange(newRange);
+    const anchorDb = dbAt(anchorFrac);
+    setDbWindow(anchorDb + anchorFrac * range, range);
+}
+
+/* ------------------------------------------------------ one-finger drag */
+
+/** Pan frequency (horizontal) or the dB window (vertical). */
+/** Pan the frequency axis from a drag offset (fraction of the view width). */
+function applyPanFreq(center0, dxFrac) {
+    applyView(actualSpan, center0 - dxFrac * actualSpan);
+}
+
+/** Pan the level axis from a drag (the dB value under the finger follows it). */
+function applyPanDb(anchorDb, range, frac) {
+    setDbWindow(anchorDb + clamp01(frac) * range, range);
+}
+
+/* ------------------------------------------------------- gestures */
+
+function tuneAt(clientX, rect) {
+    demodFreq = Math.round(centerFreq + (clientX - rect.left) / Math.max(1, rect.width) * actualSpan
+        - actualSpan / 2);
+    demodFreqInput.value = demodFreq;
+    scheduleControl({ demod_freq: demodFreq });
+    requestRender();
+}
+
+/**
+ * Waterfall/spectrum direct manipulation:
+ *   pinch horizontally    -> zoom (anchor stays under the fingers)
+ *   pinch vertically      -> FFT dB range
+ *   one-finger horizontal -> drag the view centre (pan)
+ *   wheel / trackpad      -> zoom,  shift+wheel -> dB range
+ *   tap / click           -> tune the demodulator
+ */
+function attachGestures(el) {
+    const points = new Map();
+    let mode = null;
+    let tap = null;
+    let pan0 = null;
+    let pinch0 = null;
+    const rectOf = () => el.getBoundingClientRect();
+
+    el.style.touchAction = 'none';
+
+    el.addEventListener('pointerdown', (e) => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        try { el.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+        points.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+        if (points.size === 1) {
+            mode = 'tap';
+            pan0 = null;
+            tap = { x: e.clientX, y: e.clientY, moved: false };
+        } else if (points.size === 2) {
+            const [a, b] = [...points.values()];
+            const rect = rectOf();
+            mode = 'pinch';
+            tap = null;
+            const sepX = Math.abs(a.x - b.x);
+            const sepY = Math.abs(a.y - b.y);
+            const frac0 = clamp01(((a.y + b.y) / 2 - rect.top) / Math.max(1, rect.height));
+            pinch0 = {
+                // raw separations: a purely vertical/horizontal pinch has a
+                // zero spread on the other axis, which must mean "no change"
+                dx: sepX,
+                dy: sepY,
+                // 45 degree rule: the finger direction picks the axis
+                axis: sepX >= sepY ? 'h' : 'v',
+                span: actualSpan,
+                range: fftMax - fftMin,
+                // frequency + level under the fingers when the gesture started
+                freq: freqFromX((a.x + b.x) / 2, rect),
+                frac: frac0,
+                anchorDb: dbAt(frac0),
+            };
+        }
+    });
+
+    el.addEventListener('pointermove', (e) => {
+        if (!points.has(e.pointerId)) return;
+        points.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+        const rect = rectOf();
+        if (mode === 'tap' && tap) {
+            const dx = e.clientX - tap.x;
+            const dy = e.clientY - tap.y;
+            if (!tap.moved) {
+                if (Math.hypot(dx, dy) <= 8) return;
+                tap.moved = true;
+                // strict 45 degree split between the two axes
+                if (Math.abs(dx) >= Math.abs(dy)) {
+                    mode = 'pan';
+                    // anchor at the touch-down point so the whole drag counts
+                    pan0 = { center: centerFreq, x: tap.x };
+                } else {
+                    mode = 'dbpan';
+                    pan0 = {
+                        y: tap.y,
+                        range: fftMax - fftMin,
+                        anchorDb: dbAt((tap.y - rect.top) / Math.max(1, rect.height)),
+                    };
+                }
+            }
+        }
+        if (mode === 'pan' && pan0) {
+            applyPanFreq(pan0.center, (e.clientX - pan0.x) / Math.max(1, rect.width));
+            return;
+        }
+        if (mode === 'dbpan' && pan0) {
+            const frac = (e.clientY - rect.top) / Math.max(1, rect.height);
+            applyPanDb(pan0.anchorDb, pan0.range, frac);
+            return;
+        }
+        if (mode !== 'pinch' || !pinch0 || points.size < 2) return;
+
+        const [a, b] = [...points.values()];
+        const mx = (a.x + b.x) / 2;
+        const my = (a.y + b.y) / 2;
+        if (pinch0.axis === 'h') {
+            // horizontal pinch: spread zooms, midpoint drag pans - both at once
+            const rx = pinch0.dx >= 16
+                ? Math.max(0.25, Math.abs(a.x - b.x) / pinch0.dx) : 1;
+            const span = clampSpan(pinch0.span / rx);
+            const u = (mx - rect.left) / Math.max(1, rect.width);
+            applyView(span, pinch0.freq - (u - 0.5) * span);
+        } else {
+            // vertical pinch: spread changes the dB range, midpoint drag pans
+            // the level window; 5% dead zone so jitter does not wobble it
+            const ry = pinch0.dy >= 16
+                ? Math.max(0.25, Math.abs(a.y - b.y) / pinch0.dy) : 1;
+            const dev = ry - 1;
+            const eff = 1 + Math.sign(dev) * Math.max(0, Math.abs(dev) - 0.05);
+            const range = clampRange(pinch0.range / (eff || 1));
+            const frac = (my - rect.top) / Math.max(1, rect.height);
+            setDbWindow(pinch0.anchorDb + clamp01(frac) * range, range);
+        }
+    });
+
+    const finish = (e) => {
+        if (!points.has(e.pointerId)) return;
+        const wasTap = mode === 'tap' && tap && !tap.moved;
+        points.delete(e.pointerId);
+
+        if (points.size < 2) pinch0 = null;
+        if (points.size === 0) {
+            if (wasTap && e.type === 'pointerup') tuneAt(e.clientX, rectOf());
+            mode = null;
+            tap = null;
+            pan0 = null;
+        } else {
+            // one finger left after a pinch: never treat it as a tap
+            mode = 'drag';
+            tap = null;
+        }
+    };
+    el.addEventListener('pointerup', finish);
+    el.addEventListener('pointercancel', finish);
+
+    el.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const rect = rectOf();
+        const unit = e.deltaMode === 1 ? 16 : (e.deltaMode === 2 ? rect.height : 1);
+        const dy = e.deltaY * unit;
+        if (e.shiftKey) {
+            const frac = clamp01((e.clientY - rect.top) / Math.max(1, rect.height));
+            applyDbRange((fftMax - fftMin) * Math.exp(dy * 0.0015), frac);
+        } else {
+            // trackpad pinch (ctrl+wheel) and plain wheel both zoom
+            applyZoom(zoom * Math.exp(-dy * 0.0025), freqFromX(e.clientX, rect));
+        }
+    }, { passive: false });
+}
+
+document.getElementById('set-center-btn').onclick = () => {
+    const f = parseFloat(document.getElementById('center-freq-input').value);
+    if (!isFinite(f)) return;
+    hwCenterFreq = f;
+    centerFreq = f;
+    updateControl({ center_freq: f, view_center_freq: f });
+    // retune the demodulator with the hardware so the channel is followed
+    demodFreq = f;
+    updateControl({ demod_freq: f });
+    updateDisplay();
+};
+
+document.getElementById('set-demod-btn').onclick = () => {
+    const f = parseFloat(document.getElementById('demod-freq-input').value);
+    if (!isFinite(f)) return;
+    demodFreq = f;
+    updateControl({ demod_freq: f });
+    updateDisplay();
+};
+
+attachGestures(canvas);
+attachGestures(spectrumCanvas);
+
+document.getElementById('fft-enable-checkbox').onchange = (e) => {
+    updateControl({ fft_enabled: e.target.checked });
+};
+
+/* ---------------------------------------------------------------- audio */
+
+const audioPlayer = new Audio();
+let sourceBuffer = null;
+let mediaSource = null;
+let bufferQueue = [];
+let bufferStatusElement = null;
+
+const TARGET_BUFFER = 1;
+const P_GAIN = 0.5;
+const MIN_RATE = 0.5;
+const MAX_RATE = 1.5;
+
+setInterval(() => {
+    if (!audioPlayer || audioPlayer.paused || audioPlayer.buffered.length === 0) {
+        updateBufferStatus(null);
+        return;
+    }
+    const bufferedEnd = audioPlayer.buffered.end(audioPlayer.buffered.length - 1);
+    const bufferLength = bufferedEnd - audioPlayer.currentTime;
+    const error = bufferLength - TARGET_BUFFER;
+    let targetRate = 1.0 + error * P_GAIN;
+    targetRate = Math.max(MIN_RATE, Math.min(MAX_RATE, targetRate));
+    if (Math.abs(audioPlayer.playbackRate - targetRate) > 0.005) {
+        audioPlayer.playbackRate = targetRate;
+    }
+    let state = 'optimal';
+    if (bufferLength < TARGET_BUFFER - 0.25) state = 'low';
+    else if (bufferLength > TARGET_BUFFER + 0.25) state = 'high';
+    updateBufferStatus(bufferLength, state, targetRate);
+}, 200);
+
+async function startAudioMSE() {
+    mediaSource = new MediaSource();
+    audioPlayer.src = URL.createObjectURL(mediaSource);
+
+    mediaSource.addEventListener('sourceopen', async () => {
+        const mime = 'audio/mpeg';
+        if (!MediaSource.isTypeSupported(mime)) {
+            console.error('MSE: audio/mpeg not supported by this browser');
+            return;
+        }
+        sourceBuffer = mediaSource.addSourceBuffer(mime);
+        sourceBuffer.mode = 'sequence';
+        sourceBuffer.addEventListener('updateend', () => {
+            if (bufferQueue.length > 0 && !sourceBuffer.updating) {
+                try {
+                    sourceBuffer.appendBuffer(bufferQueue.shift());
+                } catch (e) {
+                    console.error('appendBuffer failed', e);
+                }
+            }
+        });
+
+        try {
+            const response = await fetch(`/audio/${sessionId}.mp3`);
+            const reader = response.body.getReader();
+            for (; ;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (sourceBuffer.updating || bufferQueue.length > 0) {
+                    // keep the queue bounded
+                    if (bufferQueue.length > 100) bufferQueue.shift();
+                    bufferQueue.push(value);
+                } else {
+                    sourceBuffer.appendBuffer(value);
+                }
+            }
+            if (mediaSource.readyState === 'open') mediaSource.endOfStream();
+        } catch (e) {
+            console.error('MSE fetch error:', e);
+        }
+    });
+
+    audioPlayer.play().catch(err => console.error('MSE playback start failed', err));
+}
+
+function updateBufferStatus(bufferLength, state = null, rate = 1.0) {
+    if (!bufferStatusElement) bufferStatusElement = document.getElementById('buffer-status');
+    if (!bufferStatusElement) return;
+    if (bufferLength === null) {
+        bufferStatusElement.innerHTML = '<span style="color: #6b7280;">No audio</span>';
+        return;
+    }
+    let color = '#10b981';
+    let icon = '●';
+    if (state === 'low') { color = '#ef4444'; icon = '▼'; }
+    else if (state === 'high') { color = '#f59e0b'; icon = '▲'; }
+    bufferStatusElement.innerHTML = `
+        <div style="display: flex; flex-direction: column; align-items: flex-end; line-height: 1.2;">
+            <span style="color: ${color}; font-weight: 600;">${icon} ${bufferLength.toFixed(2)}s</span>
+            <span style="color: #94a3b8; font-size: 0.7em;">${rate.toFixed(2)}x</span>
+        </div>`;
+}
+
+document.getElementById('start-audio-btn').onclick = (e) => {
+    if (!audioPlayer.src) {
+        startAudioMSE();
+        e.target.innerText = 'Audio Playing';
+        e.target.style.opacity = '0.7';
+    }
+};
+
+/* --------------------------------------------------------------- sidebar */
+
+const sidebar = document.getElementById('sidebar');
+const toggleBtn = document.getElementById('sidebar-toggle');
+const closeBtn = document.getElementById('sidebar-close');
+const overlay = document.getElementById('sidebar-overlay');
+
+function openSidebar() {
+    sidebar.classList.add('open');
+    overlay.classList.add('visible');
+}
+function closeSidebar() {
+    sidebar.classList.remove('open');
+    overlay.classList.remove('visible');
+}
+if (toggleBtn) toggleBtn.onclick = openSidebar;
+if (closeBtn) closeBtn.onclick = closeSidebar;
+if (overlay) overlay.onclick = closeSidebar;
+
+/* ------------------------------------------------------------------ boot */
+
+updateBwOptions('AM');
+buildDial();
+updateBufferStatus(null);
+register().catch(e => console.error('register failed', e));
+
+// keep device/status in sync (rate changes, errors, ...)
+setInterval(async () => {
+    try {
+        const st = await api('/api/status');
+        if (st.error) console.warn('SDR error:', st.error);
+        if (st.sample_rate && Math.abs(st.sample_rate - sampleRate) > 1) applyStatus(st);
+    } catch (e) {
+        /* ignore */
+    }
+}, 3000);
+
+// per-session status (demodulator state / stereo lock)
+setInterval(async () => {
+    if (!sessionId) return;
+    try {
+        const s = await api(`/api/session/${sessionId}`);
+        if (s.mode === 'WFM') {
+            stereoIndicator.innerText = `Stereo: ${s.stereo ? 'locked' : 'mono'} (pilot ${s.pilot.toFixed(3)})`;
+        } else {
+            stereoIndicator.innerText = `Mode: ${s.mode} ${s.bw >= 1000 ? (s.bw / 1000) + 'k' : s.bw + 'Hz'}`;
+        }
+    } catch (e) {
+        /* ignore */
+    }
+}, 2000);

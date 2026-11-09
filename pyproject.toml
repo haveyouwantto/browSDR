@@ -1,0 +1,19 @@
+[project]
+name = "browsdr"
+version = "0.2.0"
+description = "Web SDR with direct SoapySDR support, streaming DSP and audio"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "fastapi>=0.100",
+    "uvicorn>=0.23",
+    "soundfile>=0.12",
+]
+
+[project.optional-dependencies]
+fast = ["pyfftw>=0.13"]
+
+[tool.uv]
+# pyfftw needs the system FFTW libraries: sudo apt install libfftw3-dev

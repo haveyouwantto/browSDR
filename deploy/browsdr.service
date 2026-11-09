@@ -1,0 +1,29 @@
+[Unit]
+Description=browSDR - web SDR (SoapySDR)
+Documentation=file:///home/hywt/browSDR-new/README.md
+After=network-online.target sound.target sdrplay.service
+Wants=network-online.target sdrplay.service
+# keep retrying forever: the RSP1 can disappear/reappear (USB reset, replug)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=hywt
+Group=hywt
+SupplementaryGroups=plugdev audio
+WorkingDirectory=/home/hywt/browSDR-new
+Environment=PYTHONUNBUFFERED=1
+Environment=HOME=/home/hywt
+# streams are infinite (spectrum/MP3), so cap the graceful shutdown wait
+ExecStart=/home/hywt/browSDR-new/.venv/bin/python -m uvicorn main:app --host 0.0.0.0 --port 8001 --timeout-graceful-shutdown 5
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillSignal=SIGTERM
+# the DSP is real-time; give it a small priority boost over user shells/agents
+Nice=-5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
