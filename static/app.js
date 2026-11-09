@@ -130,13 +130,16 @@ const fabToggle = document.getElementById('fab-toggle');
 const fabPanel = document.getElementById('fab-panel');
 const fabInfo = document.getElementById('fab-info');
 const fabModesEl = document.getElementById('fab-modes');
-const fabBwsEl = document.getElementById('fab-bws');
+const fabBwValue = document.getElementById('fab-bw-value');
+const fabBwDown = document.getElementById('fab-bw-down');
+const fabBwUp = document.getElementById('fab-bw-up');
+const fabAudioBtn = document.getElementById('fab-audio');
+const fabAutoBtn = document.getElementById('fab-auto');
 const tuneDial = document.getElementById('tune-dial');
 
 const FAB_MODES = ['AM', 'USB', 'LSB', 'CW', 'NFM', 'WFM'];
 let fabOpen = false;
 let fabDigits = '';
-let fabBwMode = null;
 let fabRepeatDelay = null;
 let fabRepeatTimer = null;
 let hwFreqRange = null;
@@ -150,6 +153,36 @@ function setFabOpen(open) {
 }
 
 fabToggle.addEventListener('click', () => setFabOpen(!fabOpen));
+fabBwDown.addEventListener('click', () => stepBw(-1));
+fabBwUp.addEventListener('click', () => stepBw(+1));
+fabAutoBtn.addEventListener('click', () => autoScaleFft());
+fabAudioBtn.addEventListener('click', () => toggleAudioMse());
+
+/** Compact bandwidth label: 9000 -> "9k", 2700 -> "2.7k", 250 -> "250". */
+function bwLabel(bw) {
+    bw = Math.round(Number(bw) || 0);
+    if (bw < 1000) return String(bw);
+    const k = bw / 1000;
+    return (bw % 1000 ? k.toFixed(1) : k.toFixed(0)) + 'k';
+}
+
+/** Step the filter bandwidth through the presets of the current mode. */
+function stepBw(dir) {
+    const list = bwPresets[demodModeSelect.value] || [];
+    if (!list.length) return;
+    const cur = Math.round(demodBw);
+    let i = list.indexOf(cur);
+    if (i < 0) {
+        i = 0;
+        for (let k = 1; k < list.length; k++) {
+            if (Math.abs(list[k] - cur) < Math.abs(list[i] - cur)) i = k;
+        }
+    }
+    i = (i + dir + list.length) % list.length;
+    demodBwSelect.value = String(list[i]);
+    demodBwSelect.onchange();
+    renderFab(true);
+}
 
 document.addEventListener('pointerdown', (e) => {
     if (!fabOpen) return;
@@ -329,27 +362,8 @@ function renderFab(force) {
         }
     }
 
-    // --- filter bandwidths of the current mode
-    const mode = demodModeSelect.value;
-    if (force || fabBwMode !== mode) {
-        fabBwMode = mode;
-        fabBwsEl.innerHTML = '';
-        (bwPresets[mode] || []).forEach((bw) => {
-            const b = document.createElement('button');
-            b.type = 'button';
-            b.dataset.bw = String(bw);
-            b.textContent = bw >= 1000 ? `${bw / 1000}k` : `${bw}`;
-            b.onclick = () => {
-                demodBwSelect.value = String(bw);
-                demodBwSelect.onchange();
-                renderFab(true);
-            };
-            fabBwsEl.appendChild(b);
-        });
-    }
-    for (const b of fabBwsEl.children) {
-        b.classList.toggle('active', Number(b.dataset.bw) === Math.round(demodBw));
-    }
+    // --- filter bandwidth stepper (< 9k >)
+    fabBwValue.textContent = bwLabel(demodBw);
 }
 
 /* ------------------------------------------------------------------ utils */
@@ -1045,9 +1059,15 @@ fftMaxInput.oninput = () => {
     renderSpectrum(lastFFT);
 };
 
-document.getElementById('auto-range-btn').onclick = () => {
-    if (lastFFT) triggerAutoRange(lastFFT);
-};
+document.getElementById('auto-range-btn').onclick = () => autoScaleFft();
+
+/** Fit the level window to the current spectrum (AUTO in the quick panel). */
+function autoScaleFft() {
+    const fft = specSmooth || lastFFT;
+    if (!fft || !fft.length) return;
+    triggerAutoRange(fft);
+    renderSpectrum(lastFFT);
+}
 
 zoomSlider.oninput = () => {
     applyZoom(Math.pow(maxZoom(), parseFloat(zoomSlider.value)), demodFreq);
@@ -1380,6 +1400,24 @@ let sourceBuffer = null;
 let mediaSource = null;
 let bufferQueue = [];
 let bufferStatusElement = null;
+let audioObjectUrl = null;
+let audioReader = null;
+let audioStreaming = false;
+let audioStopped = false;
+
+/** Mirror the audio state on the sidebar and quick tune panel buttons. */
+function setAudioUi() {
+    const on = audioStreaming;
+    if (fabAudioBtn) {
+        fabAudioBtn.textContent = on ? 'STOP' : 'AUDIO';
+        fabAudioBtn.classList.toggle('active', on);
+    }
+    const btn = document.getElementById('start-audio-btn');
+    if (btn) {
+        btn.innerText = on ? 'STOP AUDIO' : 'START AUDIO';
+        btn.style.opacity = on ? '0.8' : '';
+    }
+}
 
 const TARGET_BUFFER = 1;
 const P_GAIN = 0.5;
@@ -1406,10 +1444,17 @@ setInterval(() => {
 }, 200);
 
 async function startAudioMSE() {
+    if (audioStreaming) return;
+    audioStopped = false;
+    audioStreaming = true;
+    setAudioUi();
+
     mediaSource = new MediaSource();
-    audioPlayer.src = URL.createObjectURL(mediaSource);
+    audioObjectUrl = URL.createObjectURL(mediaSource);
+    audioPlayer.src = audioObjectUrl;
 
     mediaSource.addEventListener('sourceopen', async () => {
+        if (audioStopped) return;
         const mime = 'audio/mpeg';
         if (!MediaSource.isTypeSupported(mime)) {
             console.error('MSE: audio/mpeg not supported by this browser');
@@ -1430,9 +1475,10 @@ async function startAudioMSE() {
         try {
             const response = await fetch(`/audio/${sessionId}.mp3`);
             const reader = response.body.getReader();
+            audioReader = reader;
             for (; ;) {
                 const { done, value } = await reader.read();
-                if (done) break;
+                if (done || audioStopped) break;
                 if (sourceBuffer.updating || bufferQueue.length > 0) {
                     // keep the queue bounded
                     if (bufferQueue.length > 100) bufferQueue.shift();
@@ -1441,13 +1487,44 @@ async function startAudioMSE() {
                     sourceBuffer.appendBuffer(value);
                 }
             }
-            if (mediaSource.readyState === 'open') mediaSource.endOfStream();
+            if (!audioStopped && mediaSource.readyState === 'open') mediaSource.endOfStream();
         } catch (e) {
-            console.error('MSE fetch error:', e);
+            if (!audioStopped) console.error('MSE fetch error:', e);
         }
     });
 
     audioPlayer.play().catch(err => console.error('MSE playback start failed', err));
+}
+
+/** Tear the stream down and reset everything, so a restart works cleanly. */
+function stopAudioMSE() {
+    audioStopped = true;
+    audioStreaming = false;
+    setAudioUi();
+
+    if (audioReader) {
+        try { audioReader.cancel(); } catch (e) { /* already closed */ }
+        audioReader = null;
+    }
+    audioPlayer.pause();
+    audioPlayer.removeAttribute('src');
+    try { audioPlayer.load(); } catch (e) { /* not supported everywhere */ }
+    if (audioObjectUrl) {
+        try { URL.revokeObjectURL(audioObjectUrl); } catch (e) { /* ignore */ }
+        audioObjectUrl = null;
+    }
+    if (mediaSource && mediaSource.readyState === 'open') {
+        try { mediaSource.endOfStream(); } catch (e) { /* ignore */ }
+    }
+    sourceBuffer = null;
+    mediaSource = null;
+    bufferQueue = [];
+    updateBufferStatus(null);
+}
+
+function toggleAudioMse() {
+    if (audioStreaming) stopAudioMSE();
+    else startAudioMSE();
 }
 
 function updateBufferStatus(bufferLength, state = null, rate = 1.0) {
@@ -1468,13 +1545,7 @@ function updateBufferStatus(bufferLength, state = null, rate = 1.0) {
         </div>`;
 }
 
-document.getElementById('start-audio-btn').onclick = (e) => {
-    if (!audioPlayer.src) {
-        startAudioMSE();
-        e.target.innerText = 'Audio Playing';
-        e.target.style.opacity = '0.7';
-    }
-};
+document.getElementById('start-audio-btn').onclick = () => toggleAudioMse();
 
 /* --------------------------------------------------------------- sidebar */
 
@@ -1499,6 +1570,7 @@ if (overlay) overlay.onclick = closeSidebar;
 
 updateBwOptions('AM');
 buildDial();
+setAudioUi();
 updateBufferStatus(null);
 register().catch(e => console.error('register failed', e));
 

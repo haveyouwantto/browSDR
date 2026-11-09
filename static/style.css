@@ -590,7 +590,8 @@ canvas {
     gap: 0.25rem;
 }
 
-.fab-buttons button {
+.fab-buttons button,
+.fab-buttons .fab-value {
     flex: 1 1 auto;
     padding: 0.28rem 0.35rem;
     font-size: 0.7rem;
@@ -604,6 +605,15 @@ canvas {
 }
 
 .fab-buttons button:hover { border-color: #475569; color: var(--text-color); }
+
+/* static cell in a .fab-buttons row (the bandwidth readout between < and >) */
+.fab-buttons .fab-value {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-color);
+    cursor: default;
+}
 
 .fab-buttons button.active {
     background: rgba(56, 189, 248, 0.18);

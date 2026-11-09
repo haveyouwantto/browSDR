@@ -196,10 +196,14 @@ without the sidebar:
   Hold to auto-repeat (~10 steps/s), or use the mouse wheel over a digit.
   The value is clamped to the hardware frequency range, and if you walk out of
   the captured band the hardware centre follows so the signal stays audible.
-* **mode buttons** (AM/USB/LSB/CW/NFM/WFM) and the **filter bandwidth buttons**
-  for the current mode.  The **AM** button doubles as the synchronous AM
-  switch: click it while AM is active to switch to SAM (the button then reads
-  `SAM` in amber), click again to go back.
+* **mode buttons** (AM/USB/LSB/CW/NFM/WFM).  The **AM** button doubles as the
+  synchronous AM switch: click it while AM is active to switch to SAM (the
+  button then reads `SAM` in amber), click again to go back.
+* a **bandwidth stepper** `< 9k >` that walks the presets of the current mode
+  (`2.7k`, `250`, `180k`, ...), wrapping at both ends.
+* **AUDIO** starts and stops the audio stream (it reads `STOP` and lights up
+  while playing; the sidebar button mirrors it), and **AUTO** fits the level
+  window to the live spectrum - the same auto scale as the sidebar button.
 * the header shows the hardware centre frequency and the current span.
 
 ## HTTP API
