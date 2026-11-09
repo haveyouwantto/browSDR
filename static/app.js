@@ -48,6 +48,60 @@ let lastFFT = null;
 let fftMin = -110;
 let fftMax = -20;
 
+/*
+ * Zoom amplitude compensation.
+ *
+ * A display bin covers span / width = sample_rate / (zoom * width) of the
+ * band, so as the view is zoomed in each bin collects 1/zoom as much noise
+ * power: the noise floor of the FFT drops by 10*log10(zoom) while coherent
+ * carriers stay put.  Left alone the whole trace sinks out of the dB window
+ * the deeper you zoom.  The window is therefore moved down by exactly that
+ * amount whenever the zoom changes, so the trace keeps its height on screen
+ * and only the dB range (axis labels, min/max inputs) moves.
+ *
+ * The bin values themselves are never touched: this is a display range
+ * offset, not a gain applied to the spectrum.
+ */
+function zoomFloorDb(z) {
+    return 10 * Math.log10(Math.max(1, z));
+}
+
+function compensateZoomDb(prevZoom, newZoom) {
+    if (!isFinite(prevZoom) || !isFinite(newZoom)) return;
+    const shift = zoomFloorDb(prevZoom) - zoomFloorDb(newZoom);   // <0 zooming in
+    if (!shift) return;
+    // keep full precision internally: a pinch delivers hundreds of tiny zoom
+    // steps, and rounding each one would accumulate into visible drift
+    fftMin += shift;
+    fftMax += shift;
+    fftMinInput.value = Math.round(fftMin * 10) / 10;
+    fftMaxInput.value = Math.round(fftMax * 10) / 10;
+}
+
+/*
+ * Height smoothing for the spectrum (upper) pane: fast attack, slow decay.
+ * Real peaks still jump up on the frame they appear, while the noise grass
+ * settles instead of flickering frame to frame.  Only the drawn trace is
+ * smoothed - the waterfall keeps the raw bins.
+ */
+const SPEC_ATTACK = 0.55;
+const SPEC_DECAY = 0.16;
+let specSmooth = null;
+
+function smoothSpectrum(fft) {
+    if (!fft || !fft.length) return null;
+    if (!specSmooth || specSmooth.length !== fft.length) {
+        specSmooth = Float32Array.from(fft);
+        return specSmooth;
+    }
+    for (let i = 0; i < fft.length; i++) {
+        const v = fft[i];
+        const s = specSmooth[i];
+        specSmooth[i] = s + (v - s) * (v > s ? SPEC_ATTACK : SPEC_DECAY);
+    }
+    return specSmooth;
+}
+
 //: suppress server echoes of zoom/centre while a gesture is in flight
 let gestureGuardUntil = 0;
 const demodFreqInput = document.getElementById('demod-freq-input');
@@ -565,6 +619,7 @@ function handleFFTPacket(packet) {
             // stored history with it, exactly like a gesture would
             beginHistoryTransform();
             centerFreq = viewCenter;
+            compensateZoomDb(zoom, zoomVal);   // keep the trace where it is
             zoom = zoomVal;
             actualSpan = actSpan || sampleRate / zoom;
             updateDisplay();
@@ -595,12 +650,13 @@ function handleFFTPacket(packet) {
     }
 
     lastFFT = spectrumBuffer.subarray(0, count);
+    smoothSpectrum(lastFFT);
     renderSpectrum(lastFFT);
     renderWaterfall(lastFFT);
 
     if (!firstFFTTime) firstFFTTime = Date.now();
     if (!autoRangeDone && Date.now() - firstFFTTime > 2000) {
-        triggerAutoRange(lastFFT);
+        triggerAutoRange(specSmooth || lastFFT);
         autoRangeDone = true;
     }
 }
@@ -614,7 +670,7 @@ function triggerAutoRange(fft) {
         if (fft[i] > max) max = fft[i];
     }
     const avg = sum / fft.length;
-    fftMin = Math.round(avg - 6);
+    fftMin = Math.round(avg - 6);   // fftMin/fftMax are already the shown range
     fftMax = Math.round(max + 3);
     fftMinInput.value = fftMin;
     fftMaxInput.value = fftMax;
@@ -851,15 +907,17 @@ function renderSpectrum(fft) {
         tctx.fillText(db.toFixed(0), 4, y - 2);
     }
 
-    // trace
-    if (fft && fft.length > 0) {
+    // trace (smoothed heights; the waterfall uses the raw bins)
+    const trace = (specSmooth && fft && specSmooth.length === fft.length)
+        ? specSmooth : fft;
+    if (trace && trace.length > 0) {
         tctx.beginPath();
         tctx.strokeStyle = '#38bdf8';
         tctx.lineWidth = 1.5;
-        const n = fft.length;
+        const n = trace.length;
         for (let i = 0; i < n; i++) {
             const x = (i / (n - 1)) * wLogical;
-            const y = hLogical - ((fft[i] - fftMin) / dBRange) * hLogical;
+            const y = hLogical - ((trace[i] - fftMin) / dBRange) * hLogical;
             if (i === 0) tctx.moveTo(x, y);
             else tctx.lineTo(x, y);
         }
@@ -1053,7 +1111,9 @@ function applyView(span, centre) {
     const hi = hwCenterFreq + sampleRate / 2 - span / 2;
     centre = lo <= hi ? Math.min(hi, Math.max(lo, centre)) : hwCenterFreq;
 
+    const prevZoom = zoom;
     zoom = sampleRate / span;
+    compensateZoomDb(prevZoom, zoom);
     actualSpan = span;
     centerFreq = Math.round(centre);
     zoomSlider.value = maxZoom() > 1 ? Math.log(zoom) / Math.log(maxZoom()) : 0;

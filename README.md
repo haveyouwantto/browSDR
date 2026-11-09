@@ -171,6 +171,20 @@ display rate and crops the middle bins, so the anti-alias filter passband is
 twice the viewport wide and the spectrum stays flat right to the screen edges.  Gesture parameters are coalesced to at
 most 20 requests/s.
 
+Two details keep the picture readable while zooming:
+
+* **Height smoothing** - the spectrum trace is drawn with a fast-attack,
+  slow-decay filter (rises on the frame a peak appears, falls gently), so the
+  noise grass stops flickering from frame to frame.  The waterfall always uses
+  the raw bins.
+* **Zoom amplitude compensation** - a displayed bin covers
+  `sample_rate / (zoom * width)` of the band, so each bin collects `1/zoom` as
+  much noise power: the noise floor of the FFT sinks by `10*log10(zoom)` while
+  coherent carriers stay put.  The level window is shifted down by exactly that
+  amount whenever the zoom changes, so the trace keeps its height on screen and
+  only the dB range (axis labels and the min/max fields) moves.  The bin values
+  themselves are never rescaled - it is a display range offset, not a gain.
+
 ## Quick tune panel (bottom right)
 
 The round button in the bottom-right corner expands a compact panel for tuning
