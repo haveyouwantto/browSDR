@@ -29,6 +29,7 @@ import numpy as np
 import soapy
 from dsp import (
     AUDIO_FS,
+    MODES,
     Demodulator,
     SpectrumAnalyzer,
     WienerDenoiser,
@@ -41,6 +42,13 @@ MAX_FFT_INPUT = 1 << 21
 AUDIO_BLOCK_SECONDS = 0.02
 #: if a client falls further behind than this, jump to the live edge
 MAX_AUDIO_LAG_SECONDS = 0.35
+#: no samples for this long (or this many consecutive stream errors) means the
+#: device is gone: the supervisor closes it and polls until it comes back
+NO_DATA_TIMEOUT = 5.0
+MAX_STREAM_ERRORS = 10
+#: reconnect polling: first retry after RECONNECT_MIN s, backing off to _MAX
+RECONNECT_MIN = 1.0
+RECONNECT_MAX = 5.0
 
 
 # ---------------------------------------------------------------------------
@@ -226,12 +234,31 @@ class SoapySource(Source):
         self.dev = soapy.SoapyRx(**kwargs)
         self.format = self.dev.stream_format
         self.mtu = int(self.dev.mtu)
+        self._desc: Dict[str, object] = {}
+        self.refresh_description()
+
+    @property
+    def sample_rate(self) -> float:
+        return float(self.dev.sample_rate)
+
+    @property
+    def center_freq(self) -> float:
+        return float(self.dev.center_freq)
 
     def read(self, buffer: np.ndarray) -> int:
         return self.dev.read(buffer)
 
+    def refresh_description(self) -> None:
+        """Re-query the driver (takes the device lock: hardware thread only)."""
+        try:
+            self._desc = self.dev.describe()
+        except Exception as exc:  # noqa: BLE001
+            print(f"SoapySource: describe failed: {exc}")
+
     def describe(self) -> Dict[str, object]:
-        return self.dev.describe()
+        # cached: describe() hits the driver and would block on the device
+        # lock held by readStream; /api/status must never do that
+        return self._desc or {"driver": self.kind}
 
     # settings are applied from the hardware thread only
     def set_center_freq(self, freq: float) -> None:
@@ -419,7 +446,10 @@ class Client:
         self.last_seen = time.time()
         self.audio_fs = AUDIO_FS
 
+    _MODES = MODES
+
     def update(self, **kwargs) -> None:
+        """Apply session settings; unknown keys and bad values are ignored."""
         # legacy aliases used by older frontends
         if "bw" in kwargs:
             kwargs.setdefault("demod_bw", kwargs["bw"])
@@ -430,16 +460,49 @@ class Client:
         if "denoise" in kwargs and bool(kwargs["denoise"]) != self.denoise:
             # stale noise statistics must not leak into the new state
             self.denoiser.reset()
-        for key, value in kwargs.items():
-            if key == "denoise":
-                value = bool(value)
-            elif key == "denoise_strength":
-                value = float(np.clip(float(value), 0.0, 1.0))
-            elif key == "fft_fps":
-                value = float(np.clip(float(value), 1.0, 60.0))
-            if hasattr(self, key):
-                setattr(self, key, value)
+        for key, raw in kwargs.items():
+            conv = self._SETTINGS.get(key)
+            if conv is None:
+                continue  # not a session setting (never setattr arbitrary names)
+            try:
+                value = conv(raw)
+            except (TypeError, ValueError):
+                continue
+            if value is None:
+                continue
+            setattr(self, key, value)
         self.last_seen = time.time()
+
+    def touch(self) -> None:
+        self.last_seen = time.time()
+
+
+def _finite(lo: float, hi: float):
+    def conv(v):
+        f = float(v)
+        if not np.isfinite(f):
+            return None
+        return float(min(max(f, lo), hi))
+    return conv
+
+
+def _mode(v):
+    m = str(v).upper()
+    return m if m in Client._MODES else None
+
+
+Client._SETTINGS = {
+    "canvas_width": lambda v: int(min(max(int(v), 64), 8192)),
+    "zoom": _finite(1.0, 1e6),
+    "view_center_freq": _finite(0.0, 1e12),
+    "demod_freq": _finite(0.0, 1e12),
+    "demod_mode": _mode,
+    "demod_bw": _finite(10.0, 5e6),
+    "fft_enabled": bool,
+    "fft_fps": _finite(1.0, 60.0),
+    "denoise": bool,
+    "denoise_strength": _finite(0.0, 1.0),
+}
 
 
 # ---------------------------------------------------------------------------
@@ -477,81 +540,220 @@ class SDRWorker:
         self.samples_seen = 0
         self.last_sample_time = 0.0
 
+        # hot plug
+        self.state = "searching"         # "connected" | "lost" | "searching"
+        self.reconnects = 0
+        self._had_device = False        # a device was open at least once
+        self._closing = False
+        self._busy = False               # restart()/reconnect in progress
+        self._lost = threading.Event()   # set by the hardware thread
+        self._sup_task: Optional[asyncio.Task] = None
+        self._next_try = 0.0
+        self._retry_delay = RECONNECT_MIN
+        self._last_open_error: Optional[str] = None
+
+        # automatic hardware recentring (filter vs analog bandwidth)
+        self.auto_retune = bool(self.config.get("auto_retune", True))
+        #: where the passband lands after a retune, as a fraction of the usable
+        #: bandwidth away from the LO (keeps it off the DC spike)
+        self.retune_offset = float(self.config.get("auto_retune_offset", 0.125))
+
     # -- lifecycle --------------------------------------------------------
-    async def start(self) -> bool:
+    def _runtime_config(self) -> Dict[str, object]:
+        """config.json merged with what the user changed at run time.
+
+        A re-opened device must come back exactly as it was left (centre,
+        rate, gain, antenna, ppm), not as config.json says.
+        """
+        cfg = dict(self.config)
+        cfg.update(
+            sample_rate=self.sample_rate,
+            center_freq=self.center_freq,
+            antenna=self.antenna,
+            bandwidth=self.bandwidth,
+            frequency_correction=self.ppm,
+            auto_gain=self.auto_gain,
+            gain=self.gain,
+        )
+        return cfg
+
+    async def start(self, cfg: Optional[Dict[str, object]] = None,
+                    quiet: bool = False) -> bool:
+        """Open the source and start the hardware thread.
+
+        ``quiet`` suppresses repeated identical failure messages (used by the
+        reconnect poller, which would otherwise log every attempt).
+        """
         loop = asyncio.get_running_loop()
         try:
-            self.source = await loop.run_in_executor(None, make_source, self.config)
+            source = await loop.run_in_executor(
+                None, make_source, cfg if cfg is not None else self.config
+            )
         except Exception as exc:  # noqa: BLE001
-            self.error = f"{type(exc).__name__}: {exc}"
-            print(f"SDRWorker: cannot open source: {self.error}")
+            msg = f"{type(exc).__name__}: {exc}"
+            self.error = msg
+            if not quiet or msg != self._last_open_error:
+                print(f"SDRWorker: cannot open source: {msg}")
+            self._last_open_error = msg
+            if self.state != "lost":
+                self.state = "searching"
             return False
+        self._last_open_error = None
+        self.source = source
 
-        self.sample_rate = float(getattr(self.source, "sample_rate", self.sample_rate))
-        self.center_freq = float(
-            getattr(self.source, "center_freq", self.center_freq)
-        )
+        self.sample_rate = float(getattr(source, "sample_rate", self.sample_rate))
+        self.center_freq = float(getattr(source, "center_freq", self.center_freq))
         self.ring = RingBuffer(
             int(self.sample_rate * float(self.config.get("buffer_seconds", 1.5)))
         )
         self._hw_buf = np.zeros(
-            self.source.mtu * 2,
-            dtype=np.int16 if self.source.format == "CS16" else
-            np.float32 if self.source.format == "CF32" else np.uint8,
+            source.mtu * 2,
+            dtype=np.int16 if source.format == "CS16" else
+            np.float32 if source.format == "CF32" else np.uint8,
         )
 
-        self._stop.clear()
+        # one stop event per thread: a thread that is still stuck inside a
+        # dead driver call must never wake up and resume against the new device
+        self._stop = threading.Event()
+        self._lost.clear()
         self._hw_thread = threading.Thread(
-            target=self._hw_loop, name="sdr-hw", daemon=True
+            target=self._hw_loop, args=(source, self._stop),
+            name="sdr-hw", daemon=True,
         )
         self._hw_thread.start()
         self.error = None
+        self.state = "connected"
+        self._had_device = True
         print(
-            f"SDRWorker: {self.source.kind} source ready, "
+            f"SDRWorker: {source.kind} source ready, "
             f"{self.sample_rate/1e6:.3f} MSps, {self.center_freq/1e6:.4f} MHz, "
-            f"format {self.source.format}, mtu {self.source.mtu}"
+            f"format {source.format}, mtu {source.mtu}"
         )
         return True
 
-    async def stop(self) -> None:
+    async def _release_source(self) -> None:
+        """Stop the hardware thread and close the device (never blocks forever)."""
         self._stop.set()
         thread, self._hw_thread = self._hw_thread, None
+        loop = asyncio.get_running_loop()
         if thread is not None:
-            await asyncio.get_running_loop().run_in_executor(None, thread.join, 3.0)
+            await loop.run_in_executor(None, thread.join, 3.0)
             if thread.is_alive():
                 # a driver call is wedged: do not touch the device handle from
                 # here (close() would block on the same lock) - leaking it is
-                # fine, the process is going away
+                # fine, the stop event keeps the old thread from ever resuming
                 print("SDRWorker: hardware thread did not stop; leaving device open")
                 self.source = None
         src, self.source = self.source, None
         if src is not None:
+            def _close() -> None:
+                try:
+                    src.close()
+                except Exception:  # noqa: BLE001
+                    pass
             try:
-                src.close()
-            except Exception:  # noqa: BLE001
-                pass
+                await asyncio.wait_for(loop.run_in_executor(None, _close), 5.0)
+            except asyncio.TimeoutError:
+                print("SDRWorker: closing the device timed out; abandoned")
+
+    async def stop(self) -> None:
+        await self._release_source()
         self._executor.shutdown(wait=False, cancel_futures=True)
 
-    async def restart(self, config: Optional[Dict[str, object]] = None) -> bool:
+    async def shutdown(self) -> None:
+        """Final stop at application exit (also ends the reconnect poller)."""
+        self._closing = True
+        task, self._sup_task = self._sup_task, None
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
         await self.stop()
-        if config is not None:
-            self.config = dict(config)
-        self._executor = ThreadPoolExecutor(
-            max_workers=int(self.config.get("dsp_threads", 3)),
-            thread_name_prefix="dsp",
-        )
-        ok = await self.start()
-        if ok:
-            for client in self.clients.values():
-                self._rebind_client(client)
-        return ok
+
+    async def restart(self, config: Optional[Dict[str, object]] = None) -> bool:
+        while self._busy:               # never overlap with a reconnect attempt
+            await asyncio.sleep(0.05)
+        self._busy = True
+        try:
+            await self.stop()
+            if config is not None:
+                self.config = dict(config)
+            self._executor = ThreadPoolExecutor(
+                max_workers=int(self.config.get("dsp_threads", 3)),
+                thread_name_prefix="dsp",
+            )
+            self._lost.clear()
+            ok = await self.start()
+            if ok:
+                for client in list(self.clients.values()):
+                    self._rebind_client(client)
+            else:
+                # not plugged in (yet): the poller keeps trying with the new
+                # configuration, so plugging the device in later just works
+                self._next_try = time.monotonic() + self._retry_delay
+            return ok
+        finally:
+            self._busy = False
+
+    # -- hot plug ---------------------------------------------------------
+    def start_supervisor(self) -> None:
+        """Watch the device: reopen it when it is (re)plugged in."""
+        if self._sup_task is None:
+            self._sup_task = asyncio.get_running_loop().create_task(
+                self._supervise(), name="sdr-supervisor"
+            )
+
+    async def _supervise(self) -> None:
+        while not self._closing:
+            try:
+                await asyncio.sleep(0.5)
+                if self._busy or self._closing:
+                    continue
+                if self.source is not None and not self._lost.is_set():
+                    continue                       # healthy
+                if self.source is not None:        # the hardware thread gave up
+                    self._busy = True
+                    try:
+                        await self._release_source()
+                    finally:
+                        self._busy = False
+                    self._retry_delay = RECONNECT_MIN
+                    self._next_try = time.monotonic() + RECONNECT_MIN
+                    self.state = "lost"
+                if time.monotonic() < self._next_try:
+                    continue
+                self._busy = True
+                try:
+                    had = self._had_device
+                    ok = await self.start(self._runtime_config(), quiet=True)
+                    if ok:
+                        for client in list(self.clients.values()):
+                            self._rebind_client(client)
+                        self._retry_delay = RECONNECT_MIN
+                        if had:
+                            self.reconnects += 1
+                            print(f"SDRWorker: device back (reconnect #{self.reconnects})")
+                        else:
+                            print("SDRWorker: device connected")
+                    else:
+                        self._retry_delay = min(self._retry_delay * 1.5, RECONNECT_MAX)
+                        self._next_try = time.monotonic() + self._retry_delay
+                finally:
+                    self._busy = False
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._busy = False
+                print(f"SDRWorker: supervisor error: {type(exc).__name__}: {exc}")
 
     # -- hardware thread --------------------------------------------------
     def _queue(self, fn, *args) -> None:
         with self._cmd_lock:
             self._cmds.append((fn, args))
 
-    def _apply_commands(self) -> None:
+    def _apply_commands(self) -> bool:
         with self._cmd_lock:
             cmds, self._cmds = self._cmds, []
         for fn, args in cmds:
@@ -560,27 +762,52 @@ class SDRWorker:
             except Exception as exc:  # noqa: BLE001
                 self.error = f"{type(exc).__name__}: {exc}"
                 print(f"SDRWorker: hardware command failed: {self.error}")
+        refresh = getattr(self.source, "refresh_description", None)
+        if cmds and refresh is not None:
+            refresh()
+        return bool(cmds)
 
-    def _hw_loop(self) -> None:
-        assert self.source is not None and self._hw_buf is not None
-        fmt = self.source.format
-        src = self.source
-        hw_buf = self._hw_buf
+    def _hw_loop(self, src: Source, stop: threading.Event) -> None:
+        fmt = src.format
         scale = 1.0 / 32768.0
+        last_ok = time.monotonic()
+        errors = 0
 
-        while not self._stop.is_set():
-            self._apply_commands()
-            if self._stop.is_set():
+        def lost(reason: str) -> None:
+            self.error = f"device lost: {reason}"
+            self.state = "lost"
+            print(f"SDRWorker: {self.error}")
+            self._lost.set()
+
+        while not stop.is_set():
+            if self._apply_commands():
+                last_ok = time.monotonic()   # a retune/rate change may stall reads
+            if stop.is_set():
                 break
+            hw_buf = self._hw_buf            # replaced by a sample-rate change
             try:
                 n = src.read(hw_buf)
             except Exception as exc:  # noqa: BLE001
+                errors += 1
                 self.error = f"read failed: {type(exc).__name__}: {exc}"
-                print(f"SDRWorker: {self.error}")
-                time.sleep(0.2)
+                if errors == 1:
+                    print(f"SDRWorker: {self.error}")
+                if errors >= MAX_STREAM_ERRORS:
+                    lost(f"{errors} consecutive stream errors")
+                    return
+                time.sleep(0.1)
                 continue
+            if stop.is_set():
+                break                        # do not feed a ring that moved on
             if n <= 0:
+                if time.monotonic() - last_ok > NO_DATA_TIMEOUT:
+                    lost(f"no samples for {NO_DATA_TIMEOUT:.0f} s")
+                    return
                 continue
+            if errors:
+                errors = 0
+                self.error = None
+            last_ok = time.monotonic()
             view = hw_buf[: 2 * n]
             if fmt == "CS16":
                 self.ring.write_cs16(view, scale)
@@ -598,7 +825,7 @@ class SDRWorker:
         client.denoiser.reset()
         client.audio_ptr = self.ring.total
 
-    def update_client(self, session_id: str, **kwargs) -> Client:
+    def update_client(self, session_id: str, /, **kwargs) -> Client:
         client = self.clients.get(session_id)
         if client is None:
             client = Client(session_id, self.sample_rate, self.center_freq)
@@ -611,7 +838,102 @@ class SDRWorker:
             self.clients[session_id] = client
         client.update(**kwargs)
         self._apply_hardware(**kwargs)
+        self._auto_retune(client, kwargs)
         return client
+
+    # -- automatic recentring ---------------------------------------------
+    def analog_bandwidth(self) -> float:
+        """Usable bandwidth around the LO in Hz.
+
+        The analog filter setting (explicit, else what the driver reports),
+        never wider than the sample rate; the sample rate itself when the
+        device has no analog bandwidth control (rtl_tcp).
+        """
+        fs = float(self.sample_rate)
+        abw = float(self.bandwidth or 0.0)
+        if abw <= 0 and self.source is not None:
+            try:
+                abw = float(self.source.describe().get("bandwidth") or 0.0)
+            except Exception:  # noqa: BLE001
+                abw = 0.0
+        return min(abw, fs) if abw > 0 else fs
+
+    @staticmethod
+    def passband(mode: str, freq: float, bw: float) -> Tuple[float, float]:
+        """RF edges (Hz) of the demodulator filter."""
+        mode = str(mode).upper()
+        if mode == "USB":
+            return freq, freq + bw
+        if mode == "LSB":
+            return freq - bw, freq
+        return freq - 0.5 * bw, freq + 0.5 * bw
+
+    def _frequency_limits(self) -> Tuple[float, float]:
+        lo, hi = 0.0, 1e12
+        try:
+            ranges = self.source.describe().get("frequency_range") or []
+            if ranges:
+                lo = min(float(r["minimum"]) for r in ranges)
+                hi = max(float(r["maximum"]) for r in ranges)
+        except Exception:  # noqa: BLE001
+            pass
+        return lo, hi
+
+    def _auto_retune(self, client: Client, kwargs: Dict[str, object]) -> None:
+        """Move the hardware centre when the filter no longer fits the analog band.
+
+        Triggered by a change of the client's frequency, mode or filter
+        bandwidth.  While the passband lies inside ``centre +/- analog_bw/2``
+        nothing happens.  Otherwise the LO moves so the passband fits again,
+        leaving it on the side it came from (more room in the direction of
+        travel, and away from the DC spike).  An explicit ``center_freq`` from
+        the client always wins.
+        """
+        if not self.auto_retune or self.source is None:
+            return
+        if "center_freq" in kwargs:
+            return
+        if not any(k in kwargs for k in ("demod_freq", "demod_mode", "demod_bw",
+                                         "mode", "bw")):
+            return
+        lo, hi = self.passband(client.demod_mode, client.demod_freq, client.demod_bw)
+        usable = self.analog_bandwidth()
+        half = 0.5 * usable
+        c = self.center_freq
+        if lo >= c - half - 0.5 and hi <= c + half + 0.5:
+            return                                      # fits: nothing to do
+
+        width = hi - lo
+        mid = 0.5 * (lo + hi)
+        off = max(0.0, min(self.retune_offset * usable, 0.5 * (usable - width)))
+        if lo < c - half and hi > c + half:
+            off = 0.0                                   # wider than the band
+        elif hi > c + half:
+            new = mid + off                             # left through the top
+        else:
+            new = mid - off                             # left through the bottom
+        if off == 0.0:
+            new = mid
+        fmin, fmax = self._frequency_limits()
+        new = float(round(min(max(new, fmin), fmax)))
+        if new == c:
+            return
+        print(f"SDRWorker: filter {lo/1e6:.4f}-{hi/1e6:.4f} MHz leaves the "
+              f"{usable/1e6:.3f} MHz analog band, retuning {c/1e6:.4f} -> "
+              f"{new/1e6:.4f} MHz")
+        self._apply_hardware(center_freq=new)
+        # the requesting client keeps looking at its channel
+        client.view_center_freq = float(round(mid))
+        self._clamp_views()
+
+    def _clamp_views(self) -> None:
+        """Keep every client's spectrum view inside the captured band."""
+        c, fs = self.center_freq, self.sample_rate
+        for cl in list(self.clients.values()):
+            span = fs / max(1.0, float(cl.zoom))
+            lo, hi = c - fs / 2 + span / 2, c + fs / 2 - span / 2
+            v = float(cl.view_center_freq)
+            cl.view_center_freq = min(hi, max(lo, v)) if lo <= hi else c
 
     def set_hardware(self, **kwargs) -> None:
         """Apply hardware settings without creating a session."""
@@ -690,7 +1012,7 @@ class SDRWorker:
             dtype=np.int16 if self.source.format == "CS16" else
             np.float32 if self.source.format == "CF32" else np.uint8,
         )
-        for client in self.clients.values():
+        for client in list(self.clients.values()):
             self._rebind_client(client)
 
     # -- status -----------------------------------------------------------
@@ -715,6 +1037,11 @@ class SDRWorker:
             "formats": [self.source.format] if self.source else [],
             "clients": len(self.clients),
             "streaming": streaming,
+            "state": self.state,
+            "connected": self.source is not None and not self._lost.is_set(),
+            "reconnects": self.reconnects,
+            "analog_bandwidth": self.analog_bandwidth(),
+            "auto_retune": self.auto_retune,
             "samples_seen": self.samples_seen,
             "error": self.error,
         }
@@ -722,7 +1049,10 @@ class SDRWorker:
     # -- DSP entry points (called from the event loop) --------------------
     async def get_fft(self, session_id: str) -> Optional[Dict[str, object]]:
         client = self.clients.get(session_id)
-        if client is None or not client.fft_enabled:
+        if client is None:
+            return None
+        client.touch()
+        if not client.fft_enabled:
             return None
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._executor, self._compute_fft, client)
@@ -762,6 +1092,7 @@ class SDRWorker:
         client = self.clients.get(session_id)
         if client is None:
             return None
+        client.touch()
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._executor, self._compute_audio, client)
 

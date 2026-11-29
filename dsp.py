@@ -180,9 +180,13 @@ class Decimator:
             fs_in = out_rate
         self.out_rate = fs_in
         self._zi: List[Optional[np.ndarray]] = [None] * len(self.stages)
+        #: per-stage decimation phase carried between blocks (keeps the
+        #: output grid continuous: no extra sample at block boundaries)
+        self._phase: List[int] = [0] * len(self.stages)
 
     def reset(self) -> None:
         self._zi = [None] * len(self.stages)
+        self._phase = [0] * len(self.stages)
 
     def process(self, x: np.ndarray, stateful: bool = True) -> np.ndarray:
         y = x
@@ -193,9 +197,13 @@ class Decimator:
                     zi = np.zeros((sos.shape[0], 2), dtype=np.complex64)
                 y, zi = signal.sosfilt(sos, y, zi=zi)
                 self._zi[i] = zi
+                phase = self._phase[i]
+                n_in = y.size
+                y = y[phase::factor]
+                self._phase[i] = (phase - n_in) % factor
             else:
                 y = signal.sosfilt(sos, y)
-            y = y[::factor]
+                y = y[::factor]
         return y
 
 
@@ -765,7 +773,8 @@ class Demodulator:
             self._audio_cutoff = 0.45 * self.ch_rate
             self.audio_lpf = None
             self.audio_agc = None
-            self.resampler = None
+            # complex rate conversion ch_rate -> audio_fs (exact, drift free)
+            self.resampler = LinearResampler(self.ch_rate, self.audio_fs)
 
     def _channel_edges(self, mode: str, bw: float):
         """(passband, stopband) in Hz for the selectivity filter."""
@@ -783,6 +792,10 @@ class Demodulator:
         elif mode == "CW":
             pb = 0.5 * bw
             sb = pb + max(0.3 * bw, 150.0)
+        elif mode == "RAW":
+            # the bandwidth is a filter; the output rate is fixed at audio_fs
+            pb = 0.5 * bw
+            sb = min(pb + max(0.12 * bw, 250.0), 0.47 * self.audio_fs)
         else:
             return None
         sb = min(sb, 0.45 * self.ch_rate)
@@ -882,10 +895,13 @@ class Demodulator:
                 mpx = disc * (ch_rate / (2.0 * np.pi)) / 75_000.0
                 audio = self._wfm(mpx.astype(np.float32))
 
-        else:  # RAW
-            audio = np.empty(y.size * 2, dtype=np.float32)
-            audio[0::2] = y.real
-            audio[1::2] = y.imag
+        else:  # RAW: filtered IQ at audio_fs as an (n, 2) stereo block
+            if self.channel_lpf is not None:
+                y = self._sos(self.channel_lpf, y, "_zi_chan", complex_zi=True)
+            y = self.resampler.process(y)
+            audio = np.empty((y.size, 2), dtype=np.float32)
+            audio[:, 0] = y.real
+            audio[:, 1] = y.imag
 
         return np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
 

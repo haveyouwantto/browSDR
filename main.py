@@ -90,13 +90,15 @@ async def startup_event() -> None:
     sdr_worker = SDRWorker(config=load_config())
     ok = await sdr_worker.start()
     if not ok:
-        print("SDRWorker started without a device (see /api/status)")
+        print("SDRWorker started without a device: waiting for it to be plugged in")
+    # hot plug: reopen the device whenever it (re)appears
+    sdr_worker.start_supervisor()
 
 
 @app.on_event("shutdown")
 async def shutdown_event() -> None:
     if sdr_worker is not None:
-        await sdr_worker.stop()
+        await sdr_worker.shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -128,13 +130,21 @@ async def register() -> dict:
 
 
 @app.post("/control/{session_id}")
-async def control(session_id: str, request: Request) -> dict:
+async def control(session_id: str, request: Request):
     if sdr_worker is None:
         return {"status": "error", "detail": "worker not ready"}
-    data = await request.json()
+    try:
+        data = await request.json()
+    except ValueError:
+        return JSONResponse({"status": "error", "detail": "invalid JSON"}, 400)
+    if not isinstance(data, dict):
+        return JSONResponse({"status": "error", "detail": "expected an object"}, 400)
     # "center_freq" retunes the *hardware*, the frontend sends view_center_freq
     # for the display and demod_freq for the channel.
-    sdr_worker.update_client(session_id, **data)
+    try:
+        sdr_worker.update_client(session_id, **data)
+    except (TypeError, ValueError) as exc:
+        return JSONResponse({"status": "error", "detail": str(exc)}, 400)
     return {"status": "ok"}
 
 
@@ -402,7 +412,9 @@ async def mp3_generator(session_id: str):
 
             res = await sdr_worker.demodulate_audio(session_id)
             if not res:
-                await asyncio.sleep(0.005)
+                # unknown session: do not spin; known session: wait for samples
+                known = session_id in sdr_worker.clients
+                await asyncio.sleep(0.005 if known else 0.25)
                 continue
 
             samples, _agc, audio_fs = res

@@ -255,6 +255,10 @@ _ERRORS = {
 }
 
 
+class StreamError(RuntimeError):
+    """The RX stream failed (typically: the device went away)."""
+
+
 def _raise_soapy(what: str, code: int = 0) -> None:
     msg = lib().SoapySDRDevice_lastError()
     detail = (msg or b"").decode("utf-8", "replace")
@@ -504,14 +508,17 @@ class SoapyRx:
             )
             if ret > 0:
                 return ret
-            if ret in (SOAPY_SDR_TIMEOUT, SOAPY_SDR_OVERFLOW):
-                return 0
-            # stream error: report once, keep the object alive
-            print(
-                f"SoapySDR readStream: {_ERRORS.get(ret, ret)}"
+            if ret in (SOAPY_SDR_TIMEOUT, SOAPY_SDR_OVERFLOW,
+                       SOAPY_SDR_CORRUPTION, SOAPY_SDR_TIME_ERROR,
+                       SOAPY_SDR_UNDERFLOW):
+                return 0        # transient: the caller just reads again
+            # STREAM_ERROR / NOT_SUPPORTED / unknown: what a driver returns
+            # when the device was unplugged.  Raise so the worker can count
+            # consecutive failures and start its reconnect logic.
+            raise StreamError(
+                f"readStream: {_ERRORS.get(ret, ret)}"
                 f" ({(self._l.SoapySDRDevice_lastError() or b'').decode()})"
             )
-            return 0
 
     def restart_stream(self) -> None:
         """Recreate the stream (needed by some drivers after a rate change)."""

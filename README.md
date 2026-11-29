@@ -135,6 +135,10 @@ To go back to OpenWebRX: disable/stop `browsdr`, then enable/start
     "frequency_correction": 0,          // ppm
     "buffer_seconds": 1.5,              // ring buffer depth
     "dsp_threads": 3,
+    "auto_retune": true,                // recentre the hardware when the filter
+                                        // no longer fits the analog bandwidth
+    "auto_retune_offset": 0.125,        // where the channel lands after a retune,
+                                        // as a fraction of the bandwidth off the LO
     "denoise": false,                   // server-side Wiener denoiser
     "denoise_strength": 1.0,            // 0 = off, 1 = full
     "rtl_tcp_host": "127.0.0.1",        // only for source = "rtl_tcp"
@@ -278,6 +282,52 @@ The data lives in `static/bandplan.js`.  It deliberately includes allocations
 beyond the current SDR's tuning range - 2.4 GHz, 5/6 GHz, 10 GHz, 24/47/60 GHz
 and the 122/245 GHz ISM slots - so the plan also works with future hardware.
 
+## Hot plug
+
+The device does not have to be present when the server starts, and it may
+disappear at any time.  A supervisor task reopens it whenever it (re)appears:
+
+* **Start without a device**: the web UI works, `/api/status` reports
+  `"state": "searching"`, and the device is opened as soon as it is plugged in
+  (polled every 1 s, backing off to 5 s; identical errors are logged once).
+* **Unplug**: the hardware thread declares the device lost after
+  10 consecutive stream errors, or 5 s without samples (a driver that just
+  times out forever).  The device is closed (never blocking forever on a dead
+  driver) and `state` becomes `"lost"`.
+* **Replug**: the device is reopened with the settings it had when it
+  vanished (centre, sample rate, gain, antenna, bandwidth, ppm) rather than
+  those in `config.json`; sessions are rebound and audio/spectrum streams
+  resume without a page reload.  `/api/status` shows `connected`, `state` and
+  `reconnects`.
+* `POST /api/settings` with a restart key (`source`, `soapy_device`, ...) while
+  the device is absent returns an error but keeps the new configuration; the
+  device is opened with it when it appears.
+
+The SDRplay API daemon (`sdrplay.service`) must stay up for the RSP1 to be
+re-detected.
+
+## Automatic recentring
+
+When the demodulator's filter would leave the analog bandwidth of the
+hardware, the server moves the hardware centre.  The analog bandwidth is the
+`bandwidth` setting (or what the driver reports when it is 0), never more than
+the sample rate; devices without an analog filter (rtl_tcp) use the sample
+rate.  The filter edges are `f +/- bw/2` for AM/SAM/NFM/WFM/CW/RAW,
+`f .. f+bw` for USB and `f-bw .. f` for LSB.
+
+* The filter has to fit **completely** inside `centre +/- bandwidth/2`;
+  otherwise the LO moves so that it does.
+* The channel is placed `auto_retune_offset` x bandwidth away from the LO, on
+  the side it came from: it stays off the DC spike and there is room to keep
+  tuning in the same direction before the next retune.
+* A filter wider than the bandwidth is centred.  The result is clamped to the
+  device's tuning range.
+* Triggered by a change of frequency, mode or filter bandwidth.  An explicit
+  `center_freq` in the same request always wins.  Set `"auto_retune": false`
+  to disable.
+* All sessions share one hardware centre: moving it for one client moves it
+  for every client (views are clamped back into the new band).
+
 ## HTTP API
 
 | endpoint | description |
@@ -285,7 +335,7 @@ and the 122/245 GHz ISM slots - so the plan also works with future hardware.
 | `GET /` | web UI |
 | `GET /register` | new session id + hardware centre/rate |
 | `POST /control/{session}` | demod settings: `demod_freq`, `demod_mode` (`AM SAM USB LSB CW NFM WFM RAW`), `demod_bw`, `denoise` (bool), `denoise_strength` (0..1), `view_center_freq`, `zoom`, `canvas_width`, `fft_enabled`, `fft_fps` (1..60), `center_freq` (retunes hardware), `gain`, `gain_mode`, `antenna`, `bandwidth`, `sample_rate` |
-| `GET /api/status` | device capabilities, current rate/gain/bandwidth, streaming state, error |
+| `GET /api/status` | device capabilities, current rate/gain/bandwidth, streaming state, `state` (`connected`/`lost`/`searching`), `connected`, `reconnects`, `analog_bandwidth`, error |
 | `GET /api/session/{session}` | demodulator state (mode, channel rate, stereo lock, pilot level, AGC, denoise, FFT fps) |
 | `GET /api/devices` | SoapySDR enumeration |
 | `GET /api/config` | current config.json |
@@ -316,6 +366,9 @@ git (see `.gitignore`) - it is development material only.
 ```bash
 # offline DSP tests, synthetic signals (no hardware needed)
 .venv/bin/python tests/test_dsp.py
+
+# worker: hot plug, session keep-alive, auto recentring (fake device)
+.venv/bin/python tests/test_worker.py
 
 # headless check of the waterfall zoom/pinch/dB-range gesture math (needs node)
 node tests/test_gestures.js

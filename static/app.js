@@ -298,19 +298,9 @@ function setDemodFreq(freq) {
     demodFreqInput.value = f;
 
     applyStickyStepBand(oldFreq);
-    if (Math.abs(demodFreq - hwCenterFreq) > sampleRate * 0.45) {
-        // walked out of the captured band: move the hardware with it
-        hwCenterFreq = demodFreq;
-        centerFreq = demodFreq;
-        document.getElementById('center-freq-input').value = demodFreq;
-        scheduleControl({
-            center_freq: demodFreq,
-            view_center_freq: demodFreq,
-            demod_freq: demodFreq,
-        });
-    } else {
-        scheduleControl({ demod_freq: demodFreq });
-    }
+    // the server recentres the hardware when the filter no longer fits the
+    // analog bandwidth; the new centre arrives with the spectrum header
+    scheduleControl({ demod_freq: demodFreq });
     requestRender();
 }
 
@@ -657,6 +647,11 @@ function handleFFTPacket(packet) {
 
     hwCenterFreq = hwCenter;
     sampleRate = sRate;
+    // the server may recentre the hardware (filter vs analog bandwidth)
+    const cfi = document.getElementById('center-freq-input');
+    if (cfi && document.activeElement !== cfi && Number(cfi.value) !== hwCenter) {
+        cfi.value = hwCenter;
+    }
     // ignore the echoed view parameters for a moment after a pinch/wheel:
     // frames already in flight still describe the previous span
     if (performance.now() > gestureGuardUntil) {
