@@ -290,6 +290,10 @@ button:hover {
     cursor: pointer;
 }
 
+.muted {
+    opacity: 0.45;
+}
+
 /* Buffer Status */
 .buffer-display {
     display: flex;

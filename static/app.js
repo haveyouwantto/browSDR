@@ -23,6 +23,10 @@ const tctx = spectrumCanvas.getContext('2d');
 const scaleCanvas = document.getElementById('scale-canvas');
 const sctx = scaleCanvas.getContext('2d');
 
+const BAND_PLAN_DATA = (typeof BAND_PLAN !== 'undefined') ? BAND_PLAN : [];
+const BAND_COLORS = (typeof BAND_TYPE_COLORS !== 'undefined') ? BAND_TYPE_COLORS : {};
+let bandRibbonView = null;
+
 // double buffered waterfall: blitting a canvas onto itself every frame is slow
 const wfBuffer = document.createElement('canvas');
 const wfCtx = wfBuffer.getContext('2d', { alpha: false });
@@ -113,8 +117,11 @@ const gainDisplay = document.getElementById('gain-display');
 const gainAuto = document.getElementById('gain-auto');
 const fftMinInput = document.getElementById('fft-min');
 const fftMaxInput = document.getElementById('fft-max');
+const fftFpsSelect = document.getElementById('fft-fps-select');
 const demodModeSelect = document.getElementById('demod-mode');
 const demodBwSelect = document.getElementById('demod-bw');
+const tuneStepSelect = document.getElementById('tune-step');
+const stickyTuningCheckbox = document.getElementById('sticky-tuning');
 const sampleRateSelect = document.getElementById('sample-rate-select');
 const antennaSelect = document.getElementById('antenna-select');
 const bandwidthSelect = document.getElementById('bandwidth-select');
@@ -270,9 +277,12 @@ tuneDial.addEventListener('pointerout', (e) => {
 
 tuneDial.addEventListener('wheel', (e) => {
     const cell = e.target.closest ? e.target.closest('.tune-digit') : null;
-    if (!cell) return;
     e.preventDefault();
-    stepDemod(Number(cell.dataset.place), e.deltaY < 0 ? 1 : -1);
+    if (cell) {
+        stepDemod(Number(cell.dataset.place), e.deltaY < 0 ? 1 : -1);
+    } else {
+        setDemodFreq(demodFreq + (e.deltaY < 0 ? 1 : -1) * tuneStep);
+    }
 }, { passive: false });
 
 /** Change the demodulator frequency (and follow it with the hardware). */
@@ -283,9 +293,11 @@ function setDemodFreq(freq) {
     const hi = hwFreqRange ? hwFreqRange.maximum : 999999999999;
     f = Math.min(hi, Math.max(lo, f));
     if (f === Math.round(demodFreq)) return;
+    const oldFreq = demodFreq;
     demodFreq = f;
     demodFreqInput.value = f;
 
+    applyStickyStepBand(oldFreq);
     if (Math.abs(demodFreq - hwCenterFreq) > sampleRate * 0.45) {
         // walked out of the captured band: move the hardware with it
         hwCenterFreq = demodFreq;
@@ -424,6 +436,7 @@ function resizeCanvas() {
         tctx.setTransform(dpi, 0, 0, dpi, 0, 0);
     }
 
+    scaleCanvas.style.height = '25px';
     scaleCanvas.width = Math.max(1, Math.round(scaleCanvas.clientWidth * dpi));
     scaleCanvas.height = Math.max(1, Math.round(25 * dpi));
     sctx.setTransform(dpi, 0, 0, dpi, 0, 0);
@@ -561,6 +574,8 @@ async function register() {
     demodFreq = data.demod_freq !== undefined ? data.demod_freq : data.center_freq;
     sampleRate = data.sample_rate;
     if (data.status) applyStatus(data.status);
+
+    applyStickyStep(true);
 
     updateDisplay();
     startFFTStream();
@@ -875,6 +890,13 @@ function drawFrequencyScale() {
     const wLogical = scaleCanvas.clientWidth;
     const hLogical = scaleCanvas.clientHeight;
     sctx.clearRect(0, 0, wLogical, hLogical);
+    sctx.fillStyle = '#0f1115';
+    sctx.fillRect(0, 0, wLogical, hLogical);
+
+    drawBandPlanOverlay(wLogical, hLogical);
+
+    // 25 px scale layout: band names (top), ticks, frequency labels
+    const y0 = 9;
     sctx.strokeStyle = '#4b5563';
     sctx.fillStyle = '#94a3b8';
     sctx.font = '10px "JetBrains Mono", monospace';
@@ -887,16 +909,137 @@ function drawFrequencyScale() {
     const interval = getNiceInterval(span, targetTicks);
     const firstTick = Math.ceil(startFreq / interval) * interval;
 
+    sctx.beginPath();
+    sctx.moveTo(0, y0 + 0.5);
+    sctx.lineTo(wLogical, y0 + 0.5);
+    sctx.stroke();
+
     for (let f = firstTick; f <= endFreq; f += interval) {
         const x = ((f - startFreq) / span) * wLogical;
         if (x < -10 || x > wLogical + 10) continue;
         sctx.beginPath();
-        sctx.moveTo(x, 0);
-        sctx.lineTo(x, 6);
+        sctx.moveTo(x, y0);
+        sctx.lineTo(x, y0 + 4);
         sctx.stroke();
-        sctx.fillText(formatFreq(f), x, 19);
+        sctx.fillText(formatFreq(f), x, 23);
     }
 }
+
+/* ---------------------------------------------------------- band plan */
+
+function bandColor(type) {
+    return BAND_COLORS[type] || BAND_COLORS.other || '#64748b';
+}
+
+/** Compact frequency label for the band-plan tooltip (GHz/MHz/kHz). */
+function formatBandFreq(hz) {
+    if (hz >= 1e9) {
+        const g = hz / 1e9;
+        return (g >= 10 ? g.toFixed(1) : g.toFixed(3))
+            .replace(/\.?0+$/, '') + ' GHz';
+    }
+    if (hz >= 1e6) {
+        return (hz / 1e6).toFixed(3).replace(/\.?0+$/, '') + ' MHz';
+    }
+    if (hz >= 1e3) {
+        return (hz / 1e3).toFixed(1).replace(/\.?0+$/, '') + ' kHz';
+    }
+    return Math.round(hz) + ' Hz';
+}
+
+function formatBandRange(lo, hi) {
+    return `${formatBandFreq(lo)} – ${formatBandFreq(hi)}`;
+}
+
+/** Narrowest allocation containing ``freq`` (more specific wins). */
+function findBandPlan(freq) {
+    let best = null;
+    for (const band of BAND_PLAN_DATA) {
+        if (freq < band.lo || freq > band.hi) continue;
+        if (!best || (band.hi - band.lo) < (best.hi - best.lo)) best = band;
+    }
+    return best;
+}
+
+/** Draw the band plan as a translucent overlay behind the frequency scale. */
+function drawBandPlanOverlay(w, h) {
+    const span = actualSpan;
+    if (!span) return;
+    const start = centerFreq - span / 2;
+    const end = centerFreq + span / 2;
+    bandRibbonView = { start, span, width: w };
+
+    const visible = BAND_PLAN_DATA
+        .filter(b => b.hi >= start && b.lo <= end)
+        .sort((a, b) => (b.hi - b.lo) - (a.hi - a.lo) || a.lo - b.lo);
+
+    for (const band of visible) {
+        const x1 = Math.max(0, ((Math.max(band.lo, start) - start) / span) * w);
+        const x2 = Math.min(w, ((Math.min(band.hi, end) - start) / span) * w);
+        const bw = x2 - x1;
+        if (bw < 0.5) continue;
+        sctx.globalAlpha = 0.22;
+        sctx.fillStyle = bandColor(band.type);
+        sctx.fillRect(x1, 0, bw, h);
+        sctx.globalAlpha = 1;
+
+        // restore the allocation name, drawn inside the translucent band
+        if (bw > 18) {
+            sctx.save();
+            sctx.beginPath();
+            sctx.rect(x1, 0, bw, h);
+            sctx.clip();
+            sctx.font = '8px "JetBrains Mono", monospace';
+            sctx.textAlign = 'center';
+            sctx.textBaseline = 'alphabetic';
+            const metrics = sctx.measureText ? sctx.measureText(band.name) : null;
+            const tw = (metrics && typeof metrics.width === 'number') ? metrics.width : 0;
+            if (tw + 4 < bw) {
+                const cx = (x1 + x2) / 2;
+                sctx.lineWidth = 2.5;
+                sctx.strokeStyle = '#0b0f14';
+                sctx.strokeText(band.name, cx, 8);
+                sctx.fillStyle = '#e5e7eb';
+                sctx.fillText(band.name, cx, 8);
+            }
+            sctx.restore();
+        }
+    }
+    sctx.globalAlpha = 1;
+}
+
+function bandRibbonFreq(event) {
+    if (!bandRibbonView) return null;
+    const rect = scaleCanvas.getBoundingClientRect();
+    if (!rect.width) return null;
+    const x = event.clientX - rect.left;
+    return bandRibbonView.start + (x / rect.width) * bandRibbonView.span;
+}
+
+scaleCanvas.addEventListener('mousemove', (event) => {
+    const freq = bandRibbonFreq(event);
+    if (freq === null) return;
+    const band = findBandPlan(freq);
+    scaleCanvas.style.cursor = band ? 'pointer' : 'crosshair';
+    scaleCanvas.title = band
+        ? `${band.name} · ${band.type} · ${formatBandRange(band.lo, band.hi)}`
+        : '';
+});
+
+scaleCanvas.addEventListener('mouseleave', () => {
+    scaleCanvas.title = '';
+    scaleCanvas.style.cursor = '';
+});
+
+scaleCanvas.addEventListener('click', (event) => {
+    const freq = bandRibbonFreq(event);
+    if (freq !== null) setDemodFreq(snapTuneFreq(freq));
+});
+
+scaleCanvas.addEventListener('wheel', (event) => {
+    event.preventDefault();
+    setDemodFreq(demodFreq + (event.deltaY < 0 ? 1 : -1) * tuneStep);
+}, { passive: false });
 
 function renderSpectrum(fft) {
     const wLogical = spectrumCanvas.clientWidth;
@@ -973,12 +1116,16 @@ function renderSpectrum(fft) {
     }
     const x1 = ((dStart - startFreq) / span) * wLogical;
     const x2 = ((dEnd - startFreq) / span) * wLogical;
+
+    // USB/LSB are already one-sided in frequency (USB upper sideband, LSB
+    // lower sideband).  Draw that passband over the full canvas height; the
+    // tuner centre is the demodulator frequency and gets a distinct colour.
     tctx.fillStyle = 'rgba(255, 255, 255, 0.18)';
     tctx.fillRect(x1, 0, x2 - x1, hLogical);
 
-    const xMid = (x1 + x2) / 2;
-    tctx.fillStyle = '#38bdf8';
-    tctx.fillRect(xMid - 1, 0, 2, hLogical);
+    const cx = ((demodFreq - startFreq) / span) * wLogical;
+    tctx.fillStyle = '#f59e0b';
+    tctx.fillRect(cx - 1, 0, 2, hLogical);
 }
 
 function updateDisplay() {
@@ -1007,6 +1154,91 @@ const bwPresets = {
     'RAW': [24000, 48000, 96000, 192000]
 };
 
+/* ------------------------------------------------------- sticky tuning */
+
+//: remember the switch / manual step across reloads
+const STICKY_KEY = 'browSDR.stickyTuning';
+const TUNE_STEP_KEY = 'browSDR.tuneStep';
+let stickyTuning = true;
+try { stickyTuning = localStorage.getItem(STICKY_KEY) !== '0'; } catch (e) { /* ignore */ }
+if (stickyTuningCheckbox) stickyTuningCheckbox.checked = stickyTuning;
+
+/** Medium-wave broadcast band (Hz). */
+function isMwFreq(freq) {
+    return freq >= 530000 && freq <= 1710000;
+}
+
+/** Default tuning step for a mode, with the AM/SAM MW exception. */
+function stickyStep(mode, freq) {
+    if (mode === 'AM' || mode === 'SAM') return isMwFreq(freq) ? 9000 : 5000;
+    if (mode === 'USB' || mode === 'LSB' || mode === 'CW') return 1000;
+    if (mode === 'WFM') return 100000;
+    if (mode === 'NFM') return 12500;
+    return 1000;                    // RAW
+}
+
+let tuneStep = 1000;
+try {
+    const saved = parseInt(localStorage.getItem(TUNE_STEP_KEY), 10);
+    if (Number.isFinite(saved) && saved > 0) tuneStep = saved;
+} catch (e) { /* ignore */ }
+if (tuneStepSelect) {
+    tuneStepSelect.value = String(tuneStep);
+    if (tuneStepSelect.value !== String(tuneStep)) {
+        tuneStep = parseInt(tuneStepSelect.value, 10) || 1000;
+        tuneStepSelect.value = String(tuneStep);
+    }
+}
+
+function setTuneStep(step, save = false) {
+    tuneStep = Math.max(1, Math.round(Number(step) || 1));
+    if (tuneStepSelect) tuneStepSelect.value = String(tuneStep);
+    if (save) {
+        try {
+            localStorage.setItem(TUNE_STEP_KEY, String(tuneStep));
+        } catch (e) { /* ignore */ }
+    }
+}
+
+/** Apply the current mode/band step.  Returns true if the step changed. */
+function applyStickyStep(force = false) {
+    if (!stickyTuning) return false;
+    const def = stickyStep(demodModeSelect.value, demodFreq);
+    if (!force && def === tuneStep) return false;
+    setTuneStep(def, false);
+    return true;
+}
+
+/** Re-apply the AM/SAM step when tuning crosses the MW boundary. */
+function applyStickyStepBand(oldFreq) {
+    if (!stickyTuning) return false;
+    const mode = demodModeSelect.value;
+    if (mode !== 'AM' && mode !== 'SAM') return false;
+    if (isMwFreq(oldFreq) === isMwFreq(demodFreq)) return false;
+    return applyStickyStep(true);
+}
+
+function snapTuneFreq(freq) {
+    if (!(tuneStep > 0)) return Math.round(freq);
+    return Math.round(freq / tuneStep) * tuneStep;
+}
+
+if (tuneStepSelect) {
+    tuneStepSelect.onchange = () => {
+        setTuneStep(parseInt(tuneStepSelect.value, 10), true);
+    };
+}
+
+if (stickyTuningCheckbox) {
+    stickyTuningCheckbox.onchange = () => {
+        stickyTuning = stickyTuningCheckbox.checked;
+        try {
+            localStorage.setItem(STICKY_KEY, stickyTuning ? '1' : '0');
+        } catch (e) { /* ignore */ }
+        if (stickyTuning) applyStickyStep(true);
+    };
+}
+
 function updateBwOptions(mode, keep) {
     const list = bwPresets[mode] || [9000];
     demodBwSelect.innerHTML = '';
@@ -1024,6 +1256,7 @@ function updateBwOptions(mode, keep) {
 demodModeSelect.onchange = () => {
     const mode = demodModeSelect.value;
     updateBwOptions(mode, demodBw);
+    applyStickyStep(true);
     updateControl({ demod_mode: mode, demod_bw: demodBw });
     stereoIndicator.innerText = 'Stereo: -';
     updateDisplay();
@@ -1150,12 +1383,16 @@ function clamp01(v) {
 }
 
 //: must match MAX_FFT_INPUT in sdr_worker.py (IQ samples per FFT frame)
-const MAX_FFT_INPUT = 1 << 18;
+const MAX_FFT_INPUT = 1 << 21;
+//: target resolution at maximum zoom
+const TARGET_HZ_PER_BIN = 5;
 
 function maxZoom() {
-    const width = Math.max(64, canvas.width);
-    // the server never uses more than MAX_FFT_INPUT samples per frame
-    return Math.max(1, Math.min(sampleRate, MAX_FFT_INPUT) / width);
+    const width = Math.max(64, Math.min(canvas.width, 8192));
+    // zoom needed for TARGET_HZ_PER_BIN, bounded by the server sample budget
+    const target = sampleRate / (TARGET_HZ_PER_BIN * width);
+    const cap = MAX_FFT_INPUT / width;
+    return Math.max(1, Math.min(target, cap));
 }
 
 function freqFromX(clientX, rect) {
@@ -1282,9 +1519,12 @@ function applyPanDb(anchorDb, range, frac) {
 /* ------------------------------------------------------- gestures */
 
 function tuneAt(clientX, rect) {
-    demodFreq = Math.round(centerFreq + (clientX - rect.left) / Math.max(1, rect.width) * actualSpan
-        - actualSpan / 2);
+    const oldFreq = demodFreq;
+    const raw = centerFreq + (clientX - rect.left) / Math.max(1, rect.width) * actualSpan
+        - actualSpan / 2;
+    demodFreq = snapTuneFreq(raw);
     demodFreqInput.value = demodFreq;
+    applyStickyStepBand(oldFreq);
     scheduleControl({ demod_freq: demodFreq });
     requestRender();
 }
@@ -1439,11 +1679,13 @@ function attachGestures(el) {
 document.getElementById('set-center-btn').onclick = () => {
     const f = parseFloat(document.getElementById('center-freq-input').value);
     if (!isFinite(f)) return;
+    const oldFreq = demodFreq;
     hwCenterFreq = f;
     centerFreq = f;
     updateControl({ center_freq: f, view_center_freq: f });
     // retune the demodulator with the hardware so the channel is followed
     demodFreq = f;
+    applyStickyStepBand(oldFreq);
     updateControl({ demod_freq: f });
     updateDisplay();
 };
@@ -1451,7 +1693,9 @@ document.getElementById('set-center-btn').onclick = () => {
 document.getElementById('set-demod-btn').onclick = () => {
     const f = parseFloat(document.getElementById('demod-freq-input').value);
     if (!isFinite(f)) return;
+    const oldFreq = demodFreq;
     demodFreq = f;
+    applyStickyStepBand(oldFreq);
     updateControl({ demod_freq: f });
     updateDisplay();
 };
@@ -1461,6 +1705,10 @@ attachGestures(spectrumCanvas);
 
 document.getElementById('fft-enable-checkbox').onchange = (e) => {
     updateControl({ fft_enabled: e.target.checked });
+};
+
+fftFpsSelect.onchange = () => {
+    updateControl({ fft_fps: Number(fftFpsSelect.value) });
 };
 
 /* ---------------------------------------------------------------- audio */
@@ -1474,6 +1722,48 @@ let audioObjectUrl = null;
 let audioReader = null;
 let audioStreaming = false;
 let audioStopped = false;
+let audioBuffering = false;
+
+/* server-side Wiener denoise */
+const denoiseEnable = document.getElementById('denoise-enable');
+const denoiseStrengthInput = document.getElementById('denoise-strength');
+const denoiseStrengthValue = document.getElementById('denoise-strength-value');
+const denoiseStrengthGroup = document.getElementById('denoise-strength-group');
+let denoiseStrength = 1.0;
+let denoiseTouchTs = 0;
+
+function updateDenoiseUi() {
+    if (!denoiseEnable || !denoiseStrengthInput || !denoiseStrengthValue) return;
+    const on = denoiseEnable.checked;
+    denoiseStrengthInput.disabled = !on;
+    denoiseStrengthValue.innerText = Math.round(denoiseStrength * 100) + '%';
+    if (denoiseStrengthGroup) {
+        denoiseStrengthGroup.classList.toggle('muted', !on);
+    }
+}
+
+function sendDenoise() {
+    denoiseTouchTs = Date.now();
+    updateControl({
+        denoise: denoiseEnable.checked,
+        denoise_strength: denoiseStrength,
+    });
+}
+
+if (denoiseEnable && denoiseStrengthInput) {
+    denoiseEnable.onchange = () => {
+        denoiseTouchTs = Date.now();
+        updateDenoiseUi();
+        sendDenoise();
+    };
+    denoiseStrengthInput.oninput = () => {
+        denoiseStrength = parseFloat(denoiseStrengthInput.value);
+        denoiseTouchTs = Date.now();
+        updateDenoiseUi();
+    };
+    denoiseStrengthInput.onchange = () => sendDenoise();
+    updateDenoiseUi();
+}
 
 /* ------------------------------------------------------- screen wake lock */
 
@@ -1535,34 +1825,46 @@ function setAudioUi() {
     syncWakeLock();
 }
 
-const TARGET_BUFFER = 1;
-const P_GAIN = 0.5;
-const MIN_RATE = 0.5;
-const MAX_RATE = 1.5;
+// No speed changes, ever: playback is always 1x.  If the buffer drains below
+// BUFFER_DEAD, pause and wait for it to refill to BUFFER_RESUME before
+// resuming.  This keeps SSTV and other timing-sensitive decoders stable.
+const BUFFER_DEAD = 0.5;
+const BUFFER_RESUME = 1.0;
 
 setInterval(() => {
-    if (!audioPlayer || audioPlayer.paused || audioPlayer.buffered.length === 0) {
+    if (!audioPlayer || !audioStreaming || audioPlayer.buffered.length === 0) {
         updateBufferStatus(null);
         return;
     }
     const bufferedEnd = audioPlayer.buffered.end(audioPlayer.buffered.length - 1);
     const bufferLength = bufferedEnd - audioPlayer.currentTime;
-    const error = bufferLength - TARGET_BUFFER;
-    let targetRate = 1.0 + error * P_GAIN;
-    targetRate = Math.max(MIN_RATE, Math.min(MAX_RATE, targetRate));
-    if (Math.abs(audioPlayer.playbackRate - targetRate) > 0.005) {
-        audioPlayer.playbackRate = targetRate;
+
+    if (audioBuffering) {
+        if (bufferLength >= BUFFER_RESUME) {
+            audioBuffering = false;
+            audioPlayer.play().catch(err => console.error('resume failed', err));
+        }
+        updateBufferStatus(bufferLength, 'waiting', 1.0);
+        return;
     }
-    let state = 'optimal';
-    if (bufferLength < TARGET_BUFFER - 0.25) state = 'low';
-    else if (bufferLength > TARGET_BUFFER + 0.25) state = 'high';
-    updateBufferStatus(bufferLength, state, targetRate);
-}, 200);
+
+    if (bufferLength < BUFFER_DEAD) {
+        audioBuffering = true;
+        audioPlayer.pause();
+        updateBufferStatus(bufferLength, 'waiting', 1.0);
+        return;
+    }
+
+    if (audioPlayer.playbackRate !== 1.0) audioPlayer.playbackRate = 1.0;
+    updateBufferStatus(bufferLength, 'optimal', 1.0);
+}, 100);
 
 async function startAudioMSE() {
     if (audioStreaming) return;
     audioStopped = false;
+    audioBuffering = false;
     audioStreaming = true;
+    audioPlayer.playbackRate = 1.0;
     setAudioUi();
 
     mediaSource = new MediaSource();
@@ -1616,6 +1918,7 @@ async function startAudioMSE() {
 function stopAudioMSE() {
     audioStopped = true;
     audioStreaming = false;
+    audioBuffering = false;
     setAudioUi();
 
     if (audioReader) {
@@ -1652,12 +1955,12 @@ function updateBufferStatus(bufferLength, state = null, rate = 1.0) {
     }
     let color = '#10b981';
     let icon = '●';
-    if (state === 'low') { color = '#ef4444'; icon = '▼'; }
-    else if (state === 'high') { color = '#f59e0b'; icon = '▲'; }
+    if (state === 'waiting') { color = '#f59e0b'; icon = '⏸'; }
+    const rateText = state === 'waiting' ? 'waiting · 1x' : '1.00x';
     bufferStatusElement.innerHTML = `
         <div style="display: flex; flex-direction: column; align-items: flex-end; line-height: 1.2;">
             <span style="color: ${color}; font-weight: 600;">${icon} ${bufferLength.toFixed(2)}s</span>
-            <span style="color: #94a3b8; font-size: 0.7em;">${rate.toFixed(2)}x</span>
+            <span style="color: #94a3b8; font-size: 0.7em;">${rateText}</span>
         </div>`;
 }
 
@@ -1686,6 +1989,9 @@ if (overlay) overlay.onclick = closeSidebar;
 
 updateBwOptions('AM');
 buildDial();
+// show the sticky step immediately; register() re-applies it for the
+// actual hardware frequency once the session is known
+applyStickyStep(true);
 setAudioUi();
 updateBufferStatus(null);
 register().catch(e => console.error('register failed', e));
@@ -1706,10 +2012,30 @@ setInterval(async () => {
     if (!sessionId) return;
     try {
         const s = await api(`/api/session/${sessionId}`);
+        if (fftFpsSelect && typeof s.fft_fps === 'number') {
+            const v = String(Math.round(s.fft_fps));
+            if ([...fftFpsSelect.options].some(o => o.value === v)) {
+                fftFpsSelect.value = v;
+            }
+        }
         if (s.mode === 'WFM') {
             stereoIndicator.innerText = `Stereo: ${s.stereo ? 'locked' : 'mono'} (pilot ${s.pilot.toFixed(3)})`;
         } else {
             stereoIndicator.innerText = `Mode: ${s.mode} ${s.bw >= 1000 ? (s.bw / 1000) + 'k' : s.bw + 'Hz'}`;
+        }
+        // sync denoise from the server unless the user just changed it
+        if (denoiseEnable && Date.now() - denoiseTouchTs > 1500) {
+            if (typeof s.denoise === 'boolean'
+                && s.denoise !== denoiseEnable.checked) {
+                denoiseEnable.checked = s.denoise;
+                updateDenoiseUi();
+            }
+            if (typeof s.denoise_strength === 'number'
+                && Math.abs(s.denoise_strength - denoiseStrength) > 0.001) {
+                denoiseStrength = s.denoise_strength;
+                denoiseStrengthInput.value = String(denoiseStrength);
+                updateDenoiseUi();
+            }
         }
     } catch (e) {
         /* ignore */

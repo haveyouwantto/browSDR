@@ -31,11 +31,12 @@ from dsp import (
     AUDIO_FS,
     Demodulator,
     SpectrumAnalyzer,
+    WienerDenoiser,
     encode_spectrum_db,
 )
 
 #: upper bound for one FFT frame (samples pulled out of the ring buffer)
-MAX_FFT_INPUT = 1 << 18
+MAX_FFT_INPUT = 1 << 21
 #: audio block size in seconds (also the input burst per audio request)
 AUDIO_BLOCK_SECONDS = 0.02
 #: if a client falls further behind than this, jump to the live edge
@@ -409,6 +410,11 @@ class Client:
         self.demod_mode = "AM"
         self.demod_bw = 9000.0
         self.fft_enabled = True
+        self.fft_fps = 20.0
+        #: server-side audio post-processing
+        self.denoise = False
+        self.denoise_strength = 1.0
+        self.denoiser = WienerDenoiser(AUDIO_FS)
         self.audio_ptr = 0
         self.last_seen = time.time()
         self.audio_fs = AUDIO_FS
@@ -421,7 +427,16 @@ class Client:
             kwargs.setdefault("view_center_freq", kwargs["center_freq"])
         if "mode" in kwargs:
             kwargs.setdefault("demod_mode", kwargs["mode"])
+        if "denoise" in kwargs and bool(kwargs["denoise"]) != self.denoise:
+            # stale noise statistics must not leak into the new state
+            self.denoiser.reset()
         for key, value in kwargs.items():
+            if key == "denoise":
+                value = bool(value)
+            elif key == "denoise_strength":
+                value = float(np.clip(float(value), 0.0, 1.0))
+            elif key == "fft_fps":
+                value = float(np.clip(float(value), 1.0, 60.0))
             if hasattr(self, key):
                 setattr(self, key, value)
         self.last_seen = time.time()
@@ -580,12 +595,18 @@ class SDRWorker:
     def _rebind_client(self, client: Client) -> None:
         client.demod = Demodulator(self.sample_rate)
         client.spectrum = SpectrumAnalyzer(self.sample_rate)
+        client.denoiser.reset()
         client.audio_ptr = self.ring.total
 
     def update_client(self, session_id: str, **kwargs) -> Client:
         client = self.clients.get(session_id)
         if client is None:
             client = Client(session_id, self.sample_rate, self.center_freq)
+            client.denoise = bool(self.config.get("denoise", False))
+            client.denoise_strength = float(
+                self.config.get("denoise_strength", 1.0)
+            )
+            client.fft_fps = float(self.config.get("fft_fps", 20.0))
             client.audio_ptr = self.ring.total
             self.clients[session_id] = client
         client.update(**kwargs)
@@ -760,13 +781,19 @@ class SDRWorker:
 
         try:
             with client.lock:
-                client.demod.configure(
+                rebuilt = client.demod.configure(
                     client.demod_mode,
                     float(client.demod_bw),
                     float(client.demod_freq) - self.center_freq,
                     fs=self.sample_rate,
                 )
+                if rebuilt:
+                    client.denoiser.reset()
                 audio = client.demod.process(segment)
+                if client.denoise and client.demod.mode != "RAW":
+                    audio = client.denoiser.process(
+                        audio, strength=client.denoise_strength
+                    )
                 client.audio_fs = client.demod.audio_fs
                 agc = float(getattr(client.demod.audio_agc, "gain", 1.0) or 1.0)
                 stereo = bool(client.demod.stereo)

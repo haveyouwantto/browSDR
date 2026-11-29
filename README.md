@@ -135,6 +135,8 @@ To go back to OpenWebRX: disable/stop `browsdr`, then enable/start
     "frequency_correction": 0,          // ppm
     "buffer_seconds": 1.5,              // ring buffer depth
     "dsp_threads": 3,
+    "denoise": false,                   // server-side Wiener denoiser
+    "denoise_strength": 1.0,            // 0 = off, 1 = full
     "rtl_tcp_host": "127.0.0.1",        // only for source = "rtl_tcp"
     "rtl_tcp_port": 1234
 }
@@ -175,14 +177,16 @@ horizontal drives frequency, closer to vertical drives the dB axis.  The other
 axis is left untouched, so zooming and level adjustments never interfere.
 
 Because a pinch always applies both zoom and pan on its axis, you can zoom in
-on a signal and slide it into place without lifting your fingers.  Zoom is clamped so that
-each displayed bin is one IQ sample wide, and to
-262144 IQ samples per frame (`MAX_FFT_INPUT`) - a 1024-pixel canvas therefore
-zooms up to x256 (about 8 kHz span at 2.048 MSps).  The view centre is clamped
-inside the hardware passband.  The zoomed FFT decimates only half way to the
-display rate and crops the middle bins, so the anti-alias filter passband is
-twice the viewport wide and the spectrum stays flat right to the screen edges.  Gesture parameters are coalesced to at
-most 20 requests/s.
+on a signal and slide it into place without lifting your fingers.  Maximum zoom
+is calculated dynamically to target about **5 Hz per displayed bin** (bounded
+by the server's 2,097,152-sample FFT frame budget).  At 2.048 MSps and a
+1024-pixel canvas that is roughly x400 (about 5 kHz span).  The view centre is
+clamped inside the hardware passband.  The zoomed FFT decimates only half way
+to the display rate and crops the middle bins, so the anti-alias filter
+passband is twice the viewport wide and the spectrum stays flat right to the
+screen edges.  The **FFT FPS** selector in the Display section sets the frame
+rate from 5 to 60 fps.  Gesture parameters are coalesced to at most 20
+requests/s.
 
 Two details keep the picture readable while zooming:
 
@@ -224,15 +228,65 @@ without the sidebar:
   plain `http://` on the LAN.
 * the header shows the hardware centre frequency and the current span.
 
+## Audio denoise
+
+Demodulated audio can be cleaned with a streaming Wiener filter before it is
+encoded.  It uses a decision-directed a-priori SNR estimate and a minimum
+statistics noise floor (a rolling low percentile of the power spectrum plus a
+short median filter across frequency, so steady CW carriers and tones are not
+mistaken for noise).  Stereo uses one shared gain mask to preserve the stereo
+image; RAW IQ is never denoised.
+
+Enable it per session with the **Wiener denoise** checkbox and **Denoise
+strength** slider in the sidebar's Audio section, with
+`POST /control/{session}` `{"denoise": true, "denoise_strength": 0.8}`, or
+by setting the defaults in `config.json` (`denoise`, `denoise_strength`).
+Strength 0 is bypass, 1 is the full Wiener gain.  The strength is applied in
+the dB domain (`gain ** strength`), so the slider is useful over its whole
+range instead of only near 100 %.  The filter adds about 11 ms of latency
+(512 samples at 48 kHz).
+
+## Sticky tuning
+
+The sidebar's **Tuning step** selector sets the step used by tap-to-tune, the
+frequency scale wheel and the tune-dial background wheel.  **Sticky tuning**
+(on by default, remembered in the browser) changes that step automatically
+when the mode changes or when AM/SAM tuning crosses the medium-wave boundary:
+
+| mode | default tuning step |
+|---|---|
+| AM / SAM | 5 kHz (9 kHz inside 530-1710 kHz MW) |
+| USB / LSB / CW | 1 kHz |
+| WFM | 100 kHz |
+| NFM | 12.5 kHz |
+| RAW | 1 kHz |
+
+The filter bandwidth is a separate control and is never changed by sticky
+tuning.  Turn the checkbox off to keep a manually selected step.  A manual
+step change sticks within the current band; the default is re-applied on the
+next mode change or MW boundary crossing.
+
+## Band plan overlay
+
+The frequency scale is overlaid with the allocations that intersect the
+current view, coloured by allocation type and drawn semi-transparently behind
+the ticks and labels.  Allocation names are drawn inside the segments when
+they fit.  Hover anywhere on the scale for the allocation name, type and
+frequency range; click to tune to that frequency.
+
+The data lives in `static/bandplan.js`.  It deliberately includes allocations
+beyond the current SDR's tuning range - 2.4 GHz, 5/6 GHz, 10 GHz, 24/47/60 GHz
+and the 122/245 GHz ISM slots - so the plan also works with future hardware.
+
 ## HTTP API
 
 | endpoint | description |
 |---|---|
 | `GET /` | web UI |
 | `GET /register` | new session id + hardware centre/rate |
-| `POST /control/{session}` | demod settings: `demod_freq`, `demod_mode` (`AM SAM USB LSB CW NFM WFM RAW`), `demod_bw`, `view_center_freq`, `zoom`, `canvas_width`, `fft_enabled`, `center_freq` (retunes hardware), `gain`, `gain_mode`, `antenna`, `bandwidth`, `sample_rate` |
+| `POST /control/{session}` | demod settings: `demod_freq`, `demod_mode` (`AM SAM USB LSB CW NFM WFM RAW`), `demod_bw`, `denoise` (bool), `denoise_strength` (0..1), `view_center_freq`, `zoom`, `canvas_width`, `fft_enabled`, `fft_fps` (1..60), `center_freq` (retunes hardware), `gain`, `gain_mode`, `antenna`, `bandwidth`, `sample_rate` |
 | `GET /api/status` | device capabilities, current rate/gain/bandwidth, streaming state, error |
-| `GET /api/session/{session}` | demodulator state (mode, channel rate, stereo lock, pilot level, AGC) |
+| `GET /api/session/{session}` | demodulator state (mode, channel rate, stereo lock, pilot level, AGC, denoise, FFT fps) |
 | `GET /api/devices` | SoapySDR enumeration |
 | `GET /api/config` | current config.json |
 | `POST /api/settings` | hardware settings (same keys as above); `source`/`soapy_device` restart the device |
@@ -250,6 +304,7 @@ without the sidebar:
 | `sdr_worker.py` | ring buffer, hardware thread, per-session DSP, hardware command queue |
 | `main.py` | FastAPI app: streams, settings, status |
 | `static/` | UI (canvas waterfall/panadapter, MSE audio player) |
+| `static/bandplan.js` | band-plan allocations + type colours for the ribbon |
 | `deploy/browsdr.service` | systemd unit (runs after the SDRplay API daemon) |
 | `config.json` | source/device configuration |
 

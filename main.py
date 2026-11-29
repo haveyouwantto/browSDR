@@ -171,6 +171,9 @@ async def api_session(session_id: str) -> JSONResponse:
         "offset": client.demod_freq - sdr_worker.center_freq,
         "channel_rate": demod.ch_rate,
         "audio_fs": demod.audio_fs,
+        "fft_fps": float(getattr(client, "fft_fps", FFT_FPS)),
+        "denoise": bool(getattr(client, "denoise", False)),
+        "denoise_strength": float(getattr(client, "denoise_strength", 1.0)),
         "stereo": bool(getattr(demod, "stereo", False)),
         "pilot": float(getattr(demod, "_pilot_amp", 0.0)),
         "agc": float(getattr(demod.audio_agc, "gain", 1.0) or 1.0)
@@ -250,18 +253,21 @@ async def _stream_guard(source):
 
 
 async def fft_bin_stream(session_id: str):
-    """gzip + SLIP framed binary spectrum stream (20 fps)."""
+    """gzip + SLIP framed binary spectrum stream."""
     compressor = zlib.compressobj(level=1, wbits=31)  # gzip container
     yield compressor.compress(b"")
     yield compressor.flush(zlib.Z_SYNC_FLUSH)
 
-    period = 1.0 / FFT_FPS
     last_total = -1
     while True:
         started = time.monotonic()
         if sdr_worker is None:
             await asyncio.sleep(0.1)
             continue
+
+        client = sdr_worker.clients.get(session_id)
+        fps = float(getattr(client, "fft_fps", FFT_FPS)) if client else FFT_FPS
+        period = 1.0 / max(1.0, min(60.0, fps))
 
         res = await sdr_worker.get_fft(session_id)
         if res and res.get("data") and sdr_worker.ring.total != last_total:
@@ -296,15 +302,17 @@ async def get_fft_bin_stream(session_id: str) -> StreamingResponse:
 
 
 async def fft_stream(session_id: str):
-    """Legacy SSE spectrum stream (base64 payload, ~20 fps)."""
+    """Legacy SSE spectrum stream (base64 payload)."""
     import base64
 
-    period = 1.0 / FFT_FPS
     while True:
         started = time.monotonic()
         if sdr_worker is None:
             await asyncio.sleep(0.1)
             continue
+        client = sdr_worker.clients.get(session_id)
+        fps = float(getattr(client, "fft_fps", FFT_FPS)) if client else FFT_FPS
+        period = 1.0 / max(1.0, min(60.0, fps))
         res = await sdr_worker.get_fft(session_id)
         if res:
             payload = {
@@ -437,4 +445,4 @@ async def mp3_generator(session_id: str):
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=8001)
+    uvicorn.run(app, host="0.0.0.0", port=8073)

@@ -349,6 +349,176 @@ class LinearResampler:
         return y.astype(np.float32, copy=False)
 
 
+class WienerDenoiser:
+    """Streaming Wiener (spectral) denoiser for demodulated audio.
+
+    Decision-directed a-priori SNR estimation plus a minimum-statistics noise
+    floor (a rolling low percentile of the power spectrum).  The transform is
+    a 50 % overlap-add STFT, so it works on whatever block size the
+    demodulator produces and adds only ``frame - hop`` samples of latency.
+
+    Stereo input uses a single gain mask for both channels, which keeps the
+    stereo image intact (independent masks would shift the L/R balance).
+    """
+
+    def __init__(self, fs: float = AUDIO_FS, frame: int = 1024,
+                 hop: Optional[int] = None, strength: float = 1.0,
+                 noise_window: float = 1.0, percentile: float = 25.0):
+        self.fs = float(fs)
+        self.frame = int(max(64, frame))
+        self.hop = int(hop if hop is not None else self.frame // 2)
+        if self.hop <= 0 or self.hop > self.frame:
+            self.hop = self.frame // 2
+        self.strength = float(np.clip(strength, 0.0, 1.0))
+        # sqrt-Hann analysis + sqrt-Hann synthesis -> Hann OLA, which sums to
+        # one at 50 % overlap (no extra scaling needed).
+        self.window = np.sqrt(
+            signal.windows.hann(self.frame, sym=False)
+        ).astype(np.float32)
+        self.noise_frames = int(np.clip(
+            round(float(noise_window) * self.fs / self.hop), 8, 256
+        ))
+        self.noise_percentile = float(np.clip(percentile, 1.0, 50.0))
+        self.noise_update_every = max(1, self.noise_frames // 8)
+        self.dd_alpha = 0.98
+        self.gain_smooth = 0.5
+        self.gain_floor = 0.10       # -20 dB residual, avoids musical noise
+        self.reset()
+
+    def reset(self, channels: Optional[int] = None) -> None:
+        self._channels = channels
+        self._in = None
+        self._out = None
+        self._noise = None
+        self._hist = None
+        self._hist_pos = 0
+        self._hist_count = 0
+        self._since_noise = 0
+        self._gain_prev = None
+        self._gamma_prev = None
+
+    def _prepare(self, channels: int, bins: int) -> None:
+        self._channels = channels
+        self._in = np.zeros((channels, self.frame - self.hop), dtype=np.float32)
+        self._out = np.zeros((channels, self.frame), dtype=np.float32)
+        self._gain_prev = np.ones(bins, dtype=np.float32)
+        self._gamma_prev = np.ones(bins, dtype=np.float32)
+        self._hist = None
+        self._noise = None
+
+    def _median_noise(self, est: np.ndarray) -> np.ndarray:
+        """Remove narrow tonal peaks from the noise estimate.
+
+        A CW note or a steady carrier occupies only a few FFT bins, so a
+        temporal minimum/percentile would otherwise learn it as "noise" and
+        suppress it.  A short median filter across frequency keeps the
+        broadband noise floor while dropping isolated tones.
+        """
+        if est.size < 9:
+            return est
+        pad = 4
+        padded = np.pad(est, (pad, pad), mode="edge")
+        view = np.lib.stride_tricks.sliding_window_view(padded, 9)
+        return np.median(view, axis=-1).astype(np.float32)
+
+    def _gain(self, power: np.ndarray, strength: float) -> np.ndarray:
+        bins = power.size
+        if self._hist is None:
+            self._hist = np.empty((self.noise_frames, bins), dtype=np.float32)
+            self._hist[:] = power
+            self._hist_count = self.noise_frames
+            self._noise = self._median_noise(power.copy())
+        else:
+            self._hist[self._hist_pos] = power
+            self._hist_pos = (self._hist_pos + 1) % self.noise_frames
+            self._hist_count = min(self._hist_count + 1, self.noise_frames)
+            self._since_noise += 1
+            if self._since_noise >= self.noise_update_every:
+                self._since_noise = 0
+                est = np.percentile(
+                    self._hist[: self._hist_count], self.noise_percentile,
+                    axis=0,
+                ).astype(np.float32)
+                est = self._median_noise(est)
+                self._noise = 0.8 * self._noise + 0.2 * est
+
+        noise = self._noise + 1e-12
+        gamma = power / noise
+        # decision-directed a-priori SNR: smooth the previous clean power and
+        # add the current excess over the noise floor
+        xi = (self.dd_alpha * self._gain_prev * self._gain_prev * self._gamma_prev
+              + (1.0 - self.dd_alpha) * np.maximum(gamma - 1.0, 0.0))
+        gain = xi / (1.0 + xi)
+
+        # 3-bin smoothing damps isolated "musical noise" spikes; keep the
+        # centre weight high so a narrow CW note is not pulled down by its
+        # neighbours
+        if bins > 2:
+            smoothed = gain.copy()
+            smoothed[1:-1] = (0.15 * gain[:-2] + 0.7 * gain[1:-1]
+                              + 0.15 * gain[2:])
+            gain = smoothed
+        gain = (self.gain_smooth * gain
+                + (1.0 - self.gain_smooth) * self._gain_prev)
+        gain = np.maximum(gain, self.gain_floor)
+
+        # strength is applied in the dB domain: gain**s.  A linear blend
+        # (1 - s*(1-gain)) makes the first 80 % of the slider almost
+        # indistinguishable and only the last steps audible; the power curve
+        # spreads the attenuation evenly in dB.
+        s = float(np.clip(strength, 0.0, 1.0))
+        if s <= 0.0:
+            out_gain = np.ones_like(gain)
+        elif s >= 1.0:
+            out_gain = gain
+        else:
+            out_gain = np.power(gain, np.float32(s))
+        self._gain_prev = gain.astype(np.float32)
+        self._gamma_prev = gamma.astype(np.float32)
+        return out_gain.astype(np.float32)
+
+    def process(self, x: np.ndarray, strength: Optional[float] = None) -> np.ndarray:
+        x = np.asarray(x, dtype=np.float32)
+        if x.size == 0:
+            return x
+        mono = x.ndim == 1
+        if mono:
+            data = x[None, :]
+        elif x.ndim == 2:
+            data = x.T
+        else:
+            return x
+
+        channels = data.shape[0]
+        bins = self.frame // 2 + 1
+        if self._channels != channels or self._in is None:
+            self._prepare(channels, bins)
+
+        buf = np.concatenate((self._in, data), axis=1)
+        n_frames = (buf.shape[1] - self.frame) // self.hop + 1
+        if n_frames <= 0:
+            self._in = buf
+            return np.zeros((0,) if mono else (0, channels), dtype=np.float32)
+
+        s = self.strength if strength is None else float(np.clip(strength, 0.0, 1.0))
+        pieces = []
+        for i in range(n_frames):
+            start = i * self.hop
+            frame = buf[:, start:start + self.frame] * self.window
+            spec = np.fft.rfft(frame, axis=-1)
+            power = np.mean(spec.real * spec.real + spec.imag * spec.imag, axis=0)
+            gain = self._gain(power, s)
+            y = np.fft.irfft(spec * gain, n=self.frame, axis=-1) * self.window
+            self._out += y
+            pieces.append(self._out[:, : self.hop].copy())
+            self._out[:, : self.frame - self.hop] = self._out[:, self.hop:]
+            self._out[:, self.frame - self.hop:] = 0.0
+
+        self._in = buf[:, n_frames * self.hop:].copy()
+        out = np.concatenate(pieces, axis=1)
+        return out[0] if mono else out.T.copy()
+
+
 class AudioAgc:
     """Peak AGC with attack/release, driven by block statistics."""
 
