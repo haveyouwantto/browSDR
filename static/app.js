@@ -27,17 +27,18 @@ const BAND_PLAN_DATA = (typeof BAND_PLAN !== 'undefined') ? BAND_PLAN : [];
 const BAND_COLORS = (typeof BAND_TYPE_COLORS !== 'undefined') ? BAND_TYPE_COLORS : {};
 let bandRibbonView = null;
 //: one frequency label (and grid line) per this many CSS pixels
-const TICK_PX = 100;
+const TICK_PX = 120;
 //: scale canvas = band ribbon (lanes) on top, ticks and labels below
 const RIBBON_LANES = 2;
-const LANE_H = 11;
+const LANE_H = 16;
 const RIBBON_H = RIBBON_LANES * (LANE_H + 1) - 1;
-const SCALE_H = RIBBON_H + 24;
+const SCALE_H = RIBBON_H + 28;
+const CANVAS_FONT_MONO = '"JetBrains Mono", "Cascadia Mono", "Consolas", "Roboto Mono", ui-monospace, monospace';
 function isMobileViewport() {
     return typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth <= 768;
 }
 function scaleHeight() {
-    return RIBBON_H + (isMobileViewport() ? 28 : 24);
+    return RIBBON_H + (isMobileViewport() ? 30 : 28);
 }
 const BAND_AUTO_MODE_KEY = 'browSDR.bandAutoMode';
 let bandAutoMode = true;
@@ -411,6 +412,14 @@ function formatFreq(hz) {
     if (Math.abs(hz) >= 1e6) return (hz / 1e6).toFixed(6).replace(/\.?0+$/, "") + " MHz";
     if (Math.abs(hz) >= 1e3) return (hz / 1e3).toFixed(3).replace(/\.?0+$/, "") + " kHz";
     return Math.round(hz) + " Hz";
+}
+
+function formatScaleFreq(hz) {
+    hz = Number(hz) || 0;
+    if (Math.abs(hz) >= 1e9) return (hz / 1e9).toFixed(6).replace(/\.?0+$/, "") + " G";
+    if (Math.abs(hz) >= 1e6) return (hz / 1e6).toFixed(6).replace(/\.?0+$/, "") + " M";
+    if (Math.abs(hz) >= 1e3) return (hz / 1e3).toFixed(3).replace(/\.?0+$/, "") + " k";
+    return String(Math.round(hz));
 }
 
 function formatSpan(hz) {
@@ -1122,15 +1131,15 @@ function drawFrequencyScale() {
 
     // ticks and frequency labels below the ribbon
     const y0 = RIBBON_H + 4;
-    sctx.strokeStyle = '#4b5563';
-    sctx.fillStyle = '#94a3b8';
-    sctx.font = (mobile ? '12.5px' : '10px') + ' "JetBrains Mono", monospace';
+    sctx.strokeStyle = '#64748b';
+    sctx.fillStyle = '#cbd5e1';
+    sctx.font = `500 ${mobile ? '13.5px' : '12.5px'} ${CANVAS_FONT_MONO}`;
     sctx.textAlign = 'center';
 
     const span = actualSpan;
     const startFreq = centerFreq - span / 2;
     const endFreq = centerFreq + span / 2;
-    const targetTicks = Math.max(3, Math.floor(wLogical / (mobile ? 115 : TICK_PX)));
+    const targetTicks = Math.max(3, Math.floor(wLogical / (mobile ? 130 : TICK_PX)));
     const interval = getNiceInterval(span, targetTicks);
     const firstTick = Math.ceil(startFreq / interval) * interval;
 
@@ -1145,9 +1154,9 @@ function drawFrequencyScale() {
         if (x < -10 || x > wLogical + 10) continue;
         sctx.beginPath();
         sctx.moveTo(x, y0);
-        sctx.lineTo(x, y0 + 4);
+        sctx.lineTo(x, y0 + 5);
         sctx.stroke();
-        sctx.fillText(formatFreq(f), x, y0 + (mobile ? 19 : 16));
+        sctx.fillText(formatScaleFreq(f), x, y0 + (mobile ? 21 : 19));
     }
 }
 
@@ -1171,7 +1180,8 @@ function drawBandRibbon(w) {
     bandRibbonView = { start, span, width: w };
     ribbonLayout = layoutBandLanes(start, start + span, w, RIBBON_LANES, BAND_PLAN_DATA);
 
-    sctx.font = '9px "JetBrains Mono", monospace';
+    const mobile = isMobileViewport();
+    sctx.font = `500 ${mobile ? '11.5px' : '11px'} ${CANVAS_FONT_MONO}`;
     sctx.textAlign = 'center';
     sctx.textBaseline = 'middle';
     const measure = (t) => (sctx.measureText ? sctx.measureText(t).width : 0) || 0;
@@ -1179,17 +1189,17 @@ function drawBandRibbon(w) {
         const y = it.lane * (LANE_H + 1);
         const bw = it.x2 - it.x1;
         const col = bandColor(it.band.type);
-        sctx.globalAlpha = 0.28;
+        sctx.globalAlpha = 0.30;
         sctx.fillStyle = col;
         sctx.fillRect(it.x1, y, bw, LANE_H);
         sctx.globalAlpha = 1;
         // solid edge caps: where a bar is cut off by the view they are left out
         if (!it.clippedL) sctx.fillRect(it.x1, y, 2, LANE_H);
         if (!it.clippedR) sctx.fillRect(it.x2 - 2, y, 2, LANE_H);
-        if (bw > 22) {
+        if (bw > 24) {
             const label = fitBandLabel(it.band, bw - 8, measure);
             if (label) {
-                sctx.fillStyle = '#f1f5f9';
+                sctx.fillStyle = '#f8fafc';
                 sctx.fillText(label, (it.x1 + it.x2) / 2, y + LANE_H / 2 + 0.5);
             }
         }
@@ -1312,7 +1322,8 @@ function renderSpectrum(fft) {
     const endFreq = centerFreq + span / 2;
 
     // frequency grid
-    const targetFTicks = Math.max(3, Math.floor(wLogical / TICK_PX));
+    const mobile = isMobileViewport();
+    const targetFTicks = Math.max(3, Math.floor(wLogical / (mobile ? 130 : TICK_PX)));
     const fInterval = getNiceInterval(span, targetFTicks);
     const firstFTick = Math.ceil(startFreq / fInterval) * fInterval;
     tctx.strokeStyle = 'rgba(107, 107, 107, 0.6)';
@@ -1327,12 +1338,11 @@ function renderSpectrum(fft) {
     }
 
     // dB grid
-    const mobile = isMobileViewport();
     const dBRange = Math.max(1, fftMax - fftMin);
-    const aInterval = getNiceInterval(dBRange, Math.max(4, Math.floor(hLogical / 40)));
+    const aInterval = getNiceInterval(dBRange, Math.max(4, Math.floor(hLogical / 42)));
     const firstATick = Math.ceil(fftMin / aInterval) * aInterval;
-    tctx.fillStyle = 'rgba(148, 163, 184, 0.75)';
-    tctx.font = (mobile ? '12px' : '10px') + ' "JetBrains Mono", monospace';
+    tctx.fillStyle = 'rgba(203, 213, 225, 0.88)';
+    tctx.font = `500 ${mobile ? '13px' : '12px'} ${CANVAS_FONT_MONO}`;
     tctx.textAlign = 'left';
     for (let db = firstATick; db <= fftMax; db += aInterval) {
         const y = hLogical - ((db - fftMin) / dBRange) * hLogical;
@@ -1404,17 +1414,17 @@ function drawSpectrumBookmarks(startFreq, endFreq, span, wLogical, hLogical) {
     if (!list.length) return;
 
     const mobile = isMobileViewport();
-    const fontSize = mobile ? 11.5 : 10;
-    const rowH = mobile ? 18 : 16;
+    const fontSize = mobile ? 13 : 12;
+    const rowH = mobile ? 22 : 20;
     const rowGap = 4;
     const rowEnds = [-Infinity, -Infinity, -Infinity];
     const measure = (txt) => {
         const m = tctx.measureText ? tctx.measureText(txt) : null;
-        return (m && typeof m.width === 'number') ? m.width : txt.length * 6.5;
+        return (m && typeof m.width === 'number') ? m.width : txt.length * 7.5;
     };
 
     tctx.save();
-    tctx.font = `${fontSize}px "JetBrains Mono", monospace`;
+    tctx.font = `500 ${fontSize}px ${CANVAS_FONT_MONO}`;
     tctx.textBaseline = 'middle';
     tctx.textAlign = 'left';
 
@@ -1429,7 +1439,7 @@ function drawSpectrumBookmarks(startFreq, endFreq, span, wLogical, hLogical) {
         tctx.stroke();
         if (tctx.setLineDash) tctx.setLineDash([]);
 
-        const rawName = String(bm.name || formatFreq(bm.freq));
+        const rawName = String(bm.name || formatScaleFreq(bm.freq));
         const label = '\u2605 ' + (rawName.length > 20 ? rawName.slice(0, 19) + '\u2026' : rawName);
         const tw = measure(label);
         const pw = tw + 10;
