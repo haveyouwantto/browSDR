@@ -2253,8 +2253,10 @@ function setAudioUi() {
 // No speed changes, ever: playback is always 1x.  If the buffer drains below
 // BUFFER_DEAD, pause and wait for it to refill to BUFFER_RESUME before
 // resuming.  This keeps SSTV and other timing-sensitive decoders stable.
-const BUFFER_DEAD = 0.5;
-const BUFFER_RESUME = 1.0;
+const BUFFER_DEAD = 0.45;
+const BUFFER_RESUME = 0.90;
+const BUFFER_MAX = 2.00;
+const BUFFER_TARGET = 1.00;
 
 setInterval(() => {
     if (!audioStreaming) {
@@ -2274,8 +2276,21 @@ setInterval(() => {
         updateBufferStatus(null);
         return;
     }
+    const bufferedStart = audioPlayer.buffered.start(0);
     const bufferedEnd = audioPlayer.buffered.end(audioPlayer.buffered.length - 1);
-    const bufferLength = bufferedEnd - audioPlayer.currentTime;
+    let bufferLength = bufferedEnd - audioPlayer.currentTime;
+
+    if (bufferLength > BUFFER_MAX) {
+        try {
+            audioPlayer.currentTime = Math.max(bufferedStart, bufferedEnd - BUFFER_TARGET);
+            bufferLength = bufferedEnd - audioPlayer.currentTime;
+        } catch (e) { /* ignore */ }
+    }
+    if (sourceBuffer && !sourceBuffer.updating && audioPlayer.currentTime - bufferedStart > 12.0) {
+        try {
+            sourceBuffer.remove(bufferedStart, audioPlayer.currentTime - 4.0);
+        } catch (e) { /* ignore */ }
+    }
 
     if (audioBuffering) {
         if (bufferLength >= BUFFER_RESUME) {
@@ -2410,7 +2425,10 @@ async function startAudioPCM() {
                 }
             } else {
                 const lag = pcmNextTime - pcmCtx.currentTime;
-                if (lag > 2.0) pcmNextTime = pcmCtx.currentTime + 0.3;
+                if (lag > 1.8) {
+                    // drop incoming excess chunk instead of overlapping scheduled audio
+                    continue;
+                }
                 pendingBuffers.push(abuf);
                 flushPending();
             }

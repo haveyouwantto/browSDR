@@ -138,7 +138,7 @@ class Nco:
 
     def process(self, x: np.ndarray) -> np.ndarray:
         n = x.shape[-1]
-        if n == 0:
+        if n == 0 or abs(self._freq) < 1e-6:
             return x
         y = x * (self._table(n) * self.state)
         self.state = np.complex64(
@@ -287,6 +287,82 @@ class FirDecimator:
         self._start_abs += buf.size - keep
         self.in_count += x.size
         return y
+
+
+class MultiFirDecimator:
+    """Cascade of linear-phase :class:`FirDecimator` stages for high rates."""
+
+    def __init__(self, stages: List[FirDecimator]):
+        self.stages = stages
+        self.decim = 1
+        for s in stages:
+            self.decim *= s.decim
+        self.out_rate = stages[-1].out_rate
+
+    def reset(self) -> None:
+        for s in self.stages:
+            s.reset()
+
+    def process(self, x: np.ndarray, stateful: bool = True) -> np.ndarray:
+        y = x
+        for s in self.stages:
+            y = s.process(y, stateful=stateful)
+        return y
+
+
+def _smooth_wfm_decim(fs: float, min_rate: float = 320_000.0) -> int:
+    """Pick a composite decimation ratio keeping ``ch_rate >= min_rate``."""
+    d_max = max(1, int(fs // min_rate))
+    if d_max < 4:
+        return d_max
+    best = None
+    best_score = (999, 0)
+    for d in range(d_max, max(3, d_max - 5), -1):
+        rem = d
+        factors: List[int] = []
+        for f in (5, 4, 3, 2):
+            while rem % f == 0:
+                factors.append(f)
+                rem //= f
+        if rem != 1:
+            continue
+        # Prefer smaller final factor (cheaper high-taps last stage) and higher decim
+        score = (min(factors), -d)
+        if score < best_score:
+            best_score = score
+            best = d
+    return best if best is not None else d_max
+
+
+def _build_wfm_decimator(fs: float, decim: int, pb: float, sb: float,
+                         atten: float = 55.0):
+    factors: List[int] = []
+    d = int(decim)
+    cur_fs = float(fs)
+    while d >= 4:
+        picked = None
+        for f in (5, 4, 3, 2):
+            if d % f == 0 and (cur_fs / f) >= max(2.2 * sb, 450e3) and (d // f) >= 2:
+                picked = f
+                break
+        if picked is None:
+            break
+        factors.append(picked)
+        cur_fs /= picked
+        d //= picked
+    factors.append(d)
+
+    stages: List[FirDecimator] = []
+    f_in = float(fs)
+    for idx, f in enumerate(factors):
+        f_out = f_in / f
+        if idx < len(factors) - 1:
+            st_sb = max(pb * 1.1, f_out - sb)
+            stages.append(FirDecimator(f_in, f, passband=pb, stopband=st_sb, atten=atten))
+        else:
+            stages.append(FirDecimator(f_in, f, passband=pb, stopband=sb, atten=atten))
+        f_in = f_out
+    return MultiFirDecimator(stages) if len(stages) > 1 else stages[0]
 
 
 class LinearResampler:
@@ -655,7 +731,10 @@ class Demodulator:
         self.out_fs = self.output_rate(mode, bw, self.fs, self.audio_fs)
 
         # --- IQ decimation ------------------------------------------------
-        decim = max(1, int(self.fs // self._channel_target(mode, bw)))
+        if mode == "WFM":
+            decim = _smooth_wfm_decim(self.fs)
+        else:
+            decim = max(1, int(self.fs // self._channel_target(mode, bw)))
         self.decim = decim
         self.ch_rate = self.fs / decim
         passband = min(0.5 * bw, 0.42 * self.ch_rate)
@@ -673,12 +752,12 @@ class Demodulator:
         # output Nyquist (RAW) the FIR would need hundreds of taps, so fall
         # back to the cheap IIR cascade there.
         if mode == "WFM":
-            # linear-phase FIR: keep +-88 kHz flat for stereo MPX while
-            # strongly rejecting adjacent FM stations at +-200 kHz
+            # multi-stage linear-phase FIR: keep +-88 kHz flat for stereo MPX
+            # while strongly rejecting adjacent FM stations at +-200 kHz
             pb = min(passband, 88e3, 0.36 * self.ch_rate)
             sb = min(0.48 * self.ch_rate, max(pb + 35e3, min(140e3, 0.5 * bw + 40e3)))
-            self.decimator = FirDecimator(
-                self.fs, decim, passband=pb, stopband=sb, atten=55.0,
+            self.decimator = _build_wfm_decimator(
+                self.fs, decim, pb=pb, sb=sb, atten=55.0,
             )
         else:
             fir = FirDecimator(self.fs, decim, passband=passband, atten=45.0)
@@ -706,6 +785,9 @@ class Demodulator:
         self._zi_lpf = None
         self._zi_chan = None
         self._zi_deemph = None
+        self._audio_phase = 0
+        self._wfm_phase1 = 0
+        self._wfm_phase2 = 0
 
         if mode == "WFM":
             self._audio_cutoff = 15_000.0
@@ -837,11 +919,20 @@ class Demodulator:
         setattr(self, attr, zi)
         return y
 
+    def _decim_keep_phase(self, x: np.ndarray, factor: int, attr: str) -> np.ndarray:
+        if factor <= 1 or x.size == 0:
+            return x
+        ph = getattr(self, attr)
+        n = x.size
+        y = x[ph::factor]
+        setattr(self, attr, (ph - n) % factor)
+        return y
+
     def _audio_chain(self, audio: np.ndarray, apply_lpf: bool = True) -> np.ndarray:
         if apply_lpf and self.audio_lpf is not None and audio.size:
             audio = self._sos(self.audio_lpf, audio, "_zi_audio")
         if audio.size and self.audio_decim > 1:
-            audio = audio[:: self.audio_decim]
+            audio = self._decim_keep_phase(audio, self.audio_decim, "_audio_phase")
         if self.resampler is not None and audio.size:
             audio = self.resampler.process(audio)
         if self.audio_agc is not None and audio.size:
@@ -904,7 +995,7 @@ class Demodulator:
                 if self.audio_lpf is not None and audio.size:
                     audio = self._sos(self.audio_lpf, audio, "_zi_audio")
                 if audio.size and self.audio_decim > 1:
-                    audio = audio[:: self.audio_decim]
+                    audio = self._decim_keep_phase(audio, self.audio_decim, "_audio_phase")
                 if self.resampler is not None and audio.size:
                     audio = self.resampler.process(audio)
                 if getattr(self, "_zi_deemph_on", False) and audio.size:
@@ -1095,13 +1186,19 @@ class Demodulator:
         lmr = self._sos(self.lmr_lpf, lmr, "_zi_lmr")
 
         if self.ad1 > 1:
-            mono = mono[::self.ad1]
-            lmr = lmr[::self.ad1]
+            n_m = mono.size
+            ph1 = self._wfm_phase1
+            mono = mono[ph1::self.ad1]
+            lmr = lmr[ph1::self.ad1]
+            self._wfm_phase1 = (ph1 - n_m) % self.ad1
         mono = self._sos(self.deemph, mono, "_zi_mono_de")
         lmr = self._sos(self.deemph, lmr, "_zi_lmr_de")
         if self.ad2 > 1:
-            mono = mono[::self.ad2]
-            lmr = lmr[::self.ad2]
+            n_m2 = mono.size
+            ph2 = self._wfm_phase2
+            mono = mono[ph2::self.ad2]
+            lmr = lmr[ph2::self.ad2]
+            self._wfm_phase2 = (ph2 - n_m2) % self.ad2
         mono = self.rs_mono.process(mono)
         lmr = self.rs_lmr.process(lmr)
 

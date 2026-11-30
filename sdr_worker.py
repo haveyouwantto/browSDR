@@ -39,9 +39,9 @@ from dsp import (
 #: upper bound for one FFT frame (samples pulled out of the ring buffer)
 MAX_FFT_INPUT = 1 << 21
 #: audio block size in seconds (also the input burst per audio request)
-AUDIO_BLOCK_SECONDS = 0.02
+AUDIO_BLOCK_SECONDS = 0.04
 #: if a client falls further behind than this, jump to the live edge
-MAX_AUDIO_LAG_SECONDS = 0.35
+MAX_AUDIO_LAG_SECONDS = 1.0
 #: no samples for this long (or this many consecutive stream errors) means the
 #: device is gone: the supervisor closes it and polls until it comes back
 NO_DATA_TIMEOUT = 5.0
@@ -1121,6 +1121,11 @@ class SDRWorker:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._executor, self._compute_audio, client)
 
+    def snap_audio_live(self, session_id: str, lead_seconds: float = 0.08) -> None:
+        client = self.clients.get(session_id)
+        if client is not None:
+            client.audio_ptr = max(0, self.ring.total - int(self.sample_rate * lead_seconds))
+
     def _compute_audio(
         self, client: Client
     ) -> Optional[Tuple[np.ndarray, float, int]]:
@@ -1129,10 +1134,13 @@ class SDRWorker:
 
         if self.ring.total - client.audio_ptr > lag_limit:
             # client fell behind (or just tuned): jump to the live edge
-            client.audio_ptr = self.ring.total - int(self.sample_rate * 0.05)
+            client.audio_ptr = max(0, self.ring.total - int(self.sample_rate * 0.08))
+
+        if self.ring.total - client.audio_ptr < n_in:
+            return None
 
         segment, start = self.ring.read(client.audio_ptr, n_in)
-        if segment.size < n_in // 2:
+        if segment.size < n_in:
             return None
 
         try:

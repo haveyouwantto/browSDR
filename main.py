@@ -652,12 +652,16 @@ async def audio_wav_view(session_id: str) -> StreamingResponse:
 async def pcm_generator(session_id: str, wav_header: bool = False):
     header_sent = not wav_header
     stream_fs: int | None = None
+    snapped_dev: str | None = None
     try:
         while True:
             worker = _resolve_worker(session_id=session_id)
             if worker is None:
                 await asyncio.sleep(0.1)
                 continue
+            if snapped_dev != worker.device_id:
+                snapped_dev = worker.device_id
+                worker.snap_audio_live(session_id)
 
             res = await worker.demodulate_audio(session_id)
             if not res:
@@ -692,6 +696,7 @@ async def mp3_generator(session_id: str):
     sf_file = None
     channels = 2  # fixed for the lifetime of the stream (MP3 is not mid-stream
     # reconfigurable); mono blocks are simply duplicated
+    snapped_dev: str | None = None
 
     try:
         while True:
@@ -699,6 +704,9 @@ async def mp3_generator(session_id: str):
             if worker is None:
                 await asyncio.sleep(0.1)
                 continue
+            if snapped_dev != worker.device_id:
+                snapped_dev = worker.device_id
+                worker.snap_audio_live(session_id)
 
             res = await worker.demodulate_audio(session_id)
             if not res:
