@@ -399,10 +399,23 @@ async def api_settings(request: Request) -> JSONResponse:
     else:
         worker.set_hardware(**data)
         await asyncio.sleep(0.15)
+    hw_updates = {}
+    if "sample_rate" in data and data["sample_rate"]:
+        hw_updates["sample_rate"] = int(round(float(data["sample_rate"])))
+    if "gain" in data and data["gain"] not in (None, "", -1):
+        hw_updates["gain"] = float(data["gain"])
+        hw_updates["auto_gain"] = bool(data.get("auto_gain", False))
+    elif "auto_gain" in data and data["auto_gain"] is not None:
+        hw_updates["auto_gain"] = bool(data["auto_gain"])
+    if "antenna" in data and data["antenna"]:
+        hw_updates["antenna"] = str(data["antenna"])
+    if "bandwidth" in data and data["bandwidth"] is not None:
+        hw_updates["bandwidth"] = int(round(float(data["bandwidth"] or 0)))
     if "frequency_correction" in data and data["frequency_correction"] is not None:
         ppm = float(data["frequency_correction"])
-        save_config({"frequency_correction": int(ppm) if ppm.is_integer() else ppm},
-                    device_id=worker.device_id)
+        hw_updates["frequency_correction"] = int(ppm) if ppm.is_integer() else ppm
+    if hw_updates:
+        save_config(hw_updates, device_id=worker.device_id)
     return JSONResponse({"status": "ok", "status_detail": _status_payload(worker)})
 
 

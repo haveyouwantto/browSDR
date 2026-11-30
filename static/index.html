@@ -119,17 +119,65 @@
                 </div>
 
                 <div class="sidebar-content">
-                    <!-- readout -->
-                    <div class="status-panel">
-                        <div id="demod-freq-display" class="freq-box">Demod: 000.000 MHz</div>
-                        <div class="readout-row">
-                            <span id="center-freq-display" class="freq-box small">000.000.000</span>
-                            <span id="span-display" class="freq-box small">Span: -</span>
+                    <details class="panel" data-key="hardware">
+                        <summary>Hardware</summary>
+                        <div class="panel-body">
+                            <div class="control-group">
+                                <div class="label-row">
+                                    <label for="hw-device-select">Active radio</label>
+                                    <button id="hw-remove-btn" class="mini-btn" type="button" hidden>Remove</button>
+                                </div>
+                                <select id="hw-device-select" class="sidebar-select"></select>
+                            </div>
+                            <div class="control-group">
+                                <label>Device</label>
+                                <div id="device-label" class="freq-box small left">-</div>
+                            </div>
+                            <div class="control-group">
+                                <label for="sample-rate-select">Sample rate</label>
+                                <select id="sample-rate-select" class="sidebar-select"></select>
+                            </div>
+                            <div class="control-group">
+                                <label for="bandwidth-select">Analog bandwidth</label>
+                                <select id="bandwidth-select" class="sidebar-select"></select>
+                            </div>
+                            <div class="control-group">
+                                <label for="antenna-select">Antenna</label>
+                                <select id="antenna-select" class="sidebar-select"></select>
+                            </div>
+                            <div class="control-group">
+                                <label for="center-freq-input">Hardware centre (Hz)</label>
+                                <div class="input-row">
+                                    <input type="number" id="center-freq-input" value="100000000">
+                                    <button id="set-center-btn" type="button">Set</button>
+                                </div>
+                                <small class="hint">follows the tuned channel automatically when the filter
+                                    leaves the analog bandwidth</small>
+                            </div>
+                            <div class="control-group">
+                                <div class="label-row">
+                                    <label for="ppm-slider">Frequency correction</label>
+                                    <button id="ppm-zero-btn" class="mini-btn" type="button">Zero</button>
+                                </div>
+                                <div class="range-row">
+                                    <input type="range" id="ppm-slider" min="-1000" max="1000" step="1" value="0"
+                                           title="crystal error in ppm - fine near 0, coarse towards +-200; raise it until a known carrier sits on its nominal frequency">
+                                    <span id="ppm-display">0 ppm</span>
+                                </div>
+                            </div>
+                            <div class="control-group">
+                                <div class="label-row">
+                                    <label for="hw-found-select">Add local radio</label>
+                                    <button id="hw-scan-btn" class="mini-btn" type="button">Scan</button>
+                                </div>
+                                <div class="input-row">
+                                    <select id="hw-found-select" class="sidebar-select"></select>
+                                    <button id="hw-add-btn" class="mini-btn" type="button">Add</button>
+                                </div>
+                            </div>
                         </div>
-                        <div id="stereo-indicator" class="freq-box small">Stereo: -</div>
-                    </div>
+                    </details>
 
-                    <!-- ---- frequently used ---- -->
                     <details class="panel" data-key="tune" open>
                         <summary>Tune</summary>
                         <div class="panel-body">
@@ -184,6 +232,73 @@
                         </div>
                     </details>
 
+                    <details class="panel" data-key="audio">
+                        <summary>Audio</summary>
+                        <div class="panel-body">
+                            <button id="start-audio-btn" class="full-width-btn" type="button">START AUDIO</button>
+                            <div class="buffer-display">
+                                <span class="label">Audio buffer</span>
+                                <div id="buffer-status"><span class="muted-text">No audio</span></div>
+                            </div>
+                            <label class="checkbox-label" title="Server-side Wiener denoiser (adds ~11 ms latency)">
+                                <input type="checkbox" id="denoise-enable">
+                                <span>Wiener denoise</span>
+                            </label>
+                            <div class="control-group" id="denoise-strength-group">
+                                <label for="denoise-strength">Denoise strength</label>
+                                <div class="range-row">
+                                    <input type="range" id="denoise-strength" min="0" max="1" step="0.05" value="1">
+                                    <span id="denoise-strength-value">100%</span>
+                                </div>
+                            </div>
+                        </div>
+                    </details>
+
+                    <details class="panel" data-key="display">
+                        <summary>Display</summary>
+                        <div class="panel-body">
+                            <label class="checkbox-label">
+                                <input type="checkbox" id="fft-enable-checkbox" checked>
+                                <span>Enable FFT</span>
+                            </label>
+                            <div class="control-group">
+                                <label for="fft-fps-select">FFT rate</label>
+                                <select id="fft-fps-select" class="sidebar-select">
+                                    <option value="5">5 fps</option>
+                                    <option value="10">10 fps</option>
+                                    <option value="15">15 fps</option>
+                                    <option value="20" selected>20 fps</option>
+                                    <option value="30">30 fps</option>
+                                    <option value="60">60 fps</option>
+                                </select>
+                            </div>
+                            <div class="control-group">
+                                <div class="label-row">
+                                    <label>FFT range (dB)</label>
+                                    <button id="auto-range-btn" class="mini-btn" type="button">Auto</button>
+                                </div>
+                                <div class="range-inputs">
+                                    <input type="range" id="fft-min" min="-200" max="50" step="1" value="-80">
+                                    <input type="range" id="fft-max" min="-200" max="50" step="1" value="0">
+                                </div>
+                            </div>
+                            <div class="control-group">
+                                <label for="zoom-slider">Zoom</label>
+                                <div class="range-row">
+                                    <input type="range" id="zoom-slider" min="0" max="1" step="0.01" value="0">
+                                    <span id="zoom-display">Full</span>
+                                </div>
+                            </div>
+                        </div>
+                    </details>
+
+                    <details class="panel" data-key="bands" open>
+                        <summary>Quick bands</summary>
+                        <div class="panel-body">
+                            <div id="preset-list" class="chips"></div>
+                        </div>
+                    </details>
+
                     <details class="panel" data-key="memory" open>
                         <summary>Memory <span id="bm-count" class="count"></span></summary>
                         <div class="panel-body">
@@ -201,133 +316,6 @@
                                 <button id="bm-export" class="mini-btn" type="button">Export</button>
                                 <button id="bm-import" class="mini-btn" type="button">Import</button>
                                 <input id="bm-file" type="file" accept="application/json" hidden>
-                            </div>
-                        </div>
-                    </details>
-
-                    <details class="panel" data-key="bands" open>
-                        <summary>Quick bands</summary>
-                        <div class="panel-body">
-                            <div id="preset-list" class="chips"></div>
-                        </div>
-                    </details>
-
-                    <!-- ---- less used ---- -->
-                    <details class="panel" data-key="display">
-                        <summary>Display</summary>
-                        <div class="panel-body">
-                            <div class="control-group">
-                                <label for="zoom-slider">Zoom</label>
-                                <div class="range-row">
-                                    <input type="range" id="zoom-slider" min="0" max="1" step="0.01" value="0">
-                                    <span id="zoom-display">Full</span>
-                                </div>
-                            </div>
-                            <div class="control-group">
-                                <div class="label-row">
-                                    <label>FFT range (dB)</label>
-                                    <button id="auto-range-btn" class="mini-btn" type="button">Auto</button>
-                                </div>
-                                <div class="range-inputs">
-                                    <input type="range" id="fft-min" min="-200" max="50" step="1" value="-80">
-                                    <input type="range" id="fft-max" min="-200" max="50" step="1" value="0">
-                                </div>
-                            </div>
-                            <div class="control-group">
-                                <label for="fft-fps-select">FFT rate</label>
-                                <select id="fft-fps-select" class="sidebar-select">
-                                    <option value="5">5 fps</option>
-                                    <option value="10">10 fps</option>
-                                    <option value="15">15 fps</option>
-                                    <option value="20" selected>20 fps</option>
-                                    <option value="30">30 fps</option>
-                                    <option value="60">60 fps</option>
-                                </select>
-                            </div>
-                            <label class="checkbox-label">
-                                <input type="checkbox" id="fft-enable-checkbox" checked>
-                                <span>Enable FFT</span>
-                            </label>
-                        </div>
-                    </details>
-
-                    <details class="panel" data-key="audio">
-                        <summary>Audio</summary>
-                        <div class="panel-body">
-                            <div class="buffer-display">
-                                <span class="label">Audio buffer</span>
-                                <div id="buffer-status"><span class="muted-text">No audio</span></div>
-                            </div>
-                            <label class="checkbox-label" title="Server-side Wiener denoiser (adds ~11 ms latency)">
-                                <input type="checkbox" id="denoise-enable">
-                                <span>Wiener denoise</span>
-                            </label>
-                            <div class="control-group" id="denoise-strength-group">
-                                <label for="denoise-strength">Denoise strength</label>
-                                <div class="range-row">
-                                    <input type="range" id="denoise-strength" min="0" max="1" step="0.05" value="1">
-                                    <span id="denoise-strength-value">100%</span>
-                                </div>
-                            </div>
-                            <button id="start-audio-btn" class="full-width-btn" type="button">START AUDIO</button>
-                        </div>
-                    </details>
-
-                    <details class="panel" data-key="hardware">
-                        <summary>Hardware</summary>
-                        <div class="panel-body">
-                            <div class="control-group">
-                                <div class="label-row">
-                                    <label for="hw-device-select">Active radio</label>
-                                    <button id="hw-remove-btn" class="mini-btn" type="button" hidden>Remove</button>
-                                </div>
-                                <select id="hw-device-select" class="sidebar-select"></select>
-                            </div>
-                            <div class="control-group">
-                                <label>Device</label>
-                                <div id="device-label" class="freq-box small left">-</div>
-                            </div>
-                            <div class="control-group">
-                                <div class="label-row">
-                                    <label for="hw-found-select">Add local radio</label>
-                                    <button id="hw-scan-btn" class="mini-btn" type="button">Scan</button>
-                                </div>
-                                <div class="input-row">
-                                    <select id="hw-found-select" class="sidebar-select"></select>
-                                    <button id="hw-add-btn" class="mini-btn" type="button">Add</button>
-                                </div>
-                            </div>
-                            <div class="control-group">
-                                <label for="center-freq-input">Hardware centre (Hz)</label>
-                                <div class="input-row">
-                                    <input type="number" id="center-freq-input" value="100000000">
-                                    <button id="set-center-btn" type="button">Set</button>
-                                </div>
-                                <small class="hint">follows the tuned channel automatically when the filter
-                                    leaves the analog bandwidth</small>
-                            </div>
-                            <div class="control-group">
-                                <label for="sample-rate-select">Sample rate</label>
-                                <select id="sample-rate-select" class="sidebar-select"></select>
-                            </div>
-                            <div class="control-group">
-                                <label for="antenna-select">Antenna</label>
-                                <select id="antenna-select" class="sidebar-select"></select>
-                            </div>
-                            <div class="control-group">
-                                <label for="bandwidth-select">Analog bandwidth</label>
-                                <select id="bandwidth-select" class="sidebar-select"></select>
-                            </div>
-                            <div class="control-group">
-                                <div class="label-row">
-                                    <label for="ppm-slider">Frequency correction</label>
-                                    <button id="ppm-zero-btn" class="mini-btn" type="button">Zero</button>
-                                </div>
-                                <div class="range-row">
-                                    <input type="range" id="ppm-slider" min="-1000" max="1000" step="1" value="0"
-                                           title="crystal error in ppm - fine near 0, coarse towards +-200; raise it until a known carrier sits on its nominal frequency">
-                                    <span id="ppm-display">0 ppm</span>
-                                </div>
                             </div>
                         </div>
                     </details>

@@ -338,6 +338,7 @@ function setDemodFreq(freq) {
     // the server recentres the hardware when the filter no longer fits the
     // analog bandwidth; the new centre arrives with the spectrum header
     scheduleControl({ demod_freq: demodFreq });
+    scheduleSavePrefs();
     requestRender();
 }
 
@@ -562,6 +563,7 @@ function applyDevicesList(devices) {
 
 async function switchDevice(deviceId) {
     if (!sessionId || !deviceId || deviceId === currentDeviceId) return;
+    flushSavePrefs();
     try {
         const data = await api(`/api/session/${sessionId}/device`, {
             method: 'POST',
@@ -591,6 +593,8 @@ async function switchDevice(deviceId) {
         if (demodFreqInput) demodFreqInput.value = Math.round(demodFreq);
 
         if (data.status_detail) applyStatus(data.status_detail);
+        restoreDevicePrefs(currentDeviceId);
+        scheduleSavePrefs();
         updateDisplay();
         if (audioStreaming) {
             stopAudioMSE();
@@ -751,18 +755,149 @@ function applyStatus(st) {
     updateDisplay();
 }
 
+const PREFS_KEY = 'browSDR.prefs';
+const DEV_PREFS_KEY = 'browSDR.devPrefs';
+let prefsSaveReady = false;
+let prefsSaveTimer = null;
+
+function readStorageJson(key, fallback) {
+    try {
+        if (typeof localStorage === 'undefined') return fallback;
+        const raw = localStorage.getItem(key);
+        return raw ? JSON.parse(raw) : fallback;
+    } catch (e) {
+        return fallback;
+    }
+}
+
+function writeStorageJson(key, value) {
+    try {
+        if (typeof localStorage === 'undefined') return;
+        localStorage.setItem(key, JSON.stringify(value));
+    } catch (e) { /* ignore */ }
+}
+
+function flushSavePrefs() {
+    if (!prefsSaveReady) return;
+    const fftEnableCb = document.getElementById('fft-enable-checkbox');
+    writeStorageJson(PREFS_KEY, {
+        deviceId: currentDeviceId,
+        fftMin,
+        fftMax,
+        fftFps: (fftFpsSelect && Number(fftFpsSelect.value) >= 1) ? Number(fftFpsSelect.value) : 20,
+        fftEnabled: fftEnableCb ? !!fftEnableCb.checked : true,
+        denoise: !!denoiseOn,
+        denoiseStrength,
+    });
+    if (currentDeviceId) {
+        const all = readStorageJson(DEV_PREFS_KEY, {});
+        all[currentDeviceId] = {
+            demodFreq: Math.round(demodFreq),
+            demodMode: demodModeSelect ? demodModeSelect.value : 'AM',
+            demodBw: Math.round(demodBw),
+            zoom,
+            viewCenterFreq: Math.round(centerFreq),
+        };
+        writeStorageJson(DEV_PREFS_KEY, all);
+    }
+}
+
+function scheduleSavePrefs() {
+    if (!prefsSaveReady) return;
+    if (prefsSaveTimer !== null) return;
+    prefsSaveTimer = setTimeout(() => {
+        prefsSaveTimer = null;
+        flushSavePrefs();
+    }, 150);
+}
+
+function restoreGlobalPrefs() {
+    const p = readStorageJson(PREFS_KEY, null);
+    if (!p || typeof p !== 'object') return;
+    if (isFinite(p.fftMin) && isFinite(p.fftMax) && p.fftMax - p.fftMin >= 5) {
+        fftMin = Number(p.fftMin);
+        fftMax = Number(p.fftMax);
+        if (fftMinInput) fftMinInput.value = fftMin;
+        if (fftMaxInput) fftMaxInput.value = fftMax;
+        autoRangeDone = true;
+    }
+    if (fftFpsSelect && isFinite(p.fftFps) && Number(p.fftFps) >= 1) {
+        const v = String(Math.round(Number(p.fftFps)));
+        if ([...fftFpsSelect.options].some(o => o.value === v)) fftFpsSelect.value = v;
+    }
+    const fftEnableCb = document.getElementById('fft-enable-checkbox');
+    if (fftEnableCb && typeof p.fftEnabled === 'boolean') {
+        fftEnableCb.checked = p.fftEnabled;
+    }
+    if (typeof p.denoise === 'boolean') denoiseOn = p.denoise;
+    if (isFinite(p.denoiseStrength)) {
+        denoiseStrength = Math.min(1, Math.max(0, Number(p.denoiseStrength)));
+    }
+    denoiseTouchTs = Date.now();
+    updateDenoiseUi();
+}
+
+function restoreDevicePrefs(devId) {
+    const fftEnableCb = document.getElementById('fft-enable-checkbox');
+    const ctrl = {
+        fft_enabled: fftEnableCb ? !!fftEnableCb.checked : true,
+        fft_fps: (fftFpsSelect && Number(fftFpsSelect.value) >= 1) ? Number(fftFpsSelect.value) : 20,
+        denoise: !!denoiseOn,
+        denoise_strength: denoiseStrength,
+    };
+    const all = readStorageJson(DEV_PREFS_KEY, {});
+    const dp = devId ? all[devId] : null;
+    if (dp && typeof dp === 'object') {
+        if (dp.demodMode && bwPresets[dp.demodMode] && demodModeSelect) {
+            demodModeSelect.value = dp.demodMode;
+            updateBwOptions(dp.demodMode, Number(dp.demodBw) || undefined);
+            ctrl.demod_mode = demodModeSelect.value;
+            ctrl.demod_bw = demodBw;
+        }
+        if (isFinite(dp.demodFreq)) {
+            const lo = hwFreqRange ? hwFreqRange.minimum : 0;
+            const hi = hwFreqRange ? hwFreqRange.maximum : 999999999999;
+            demodFreq = Math.min(hi, Math.max(lo, Math.round(Number(dp.demodFreq))));
+            if (demodFreqInput) demodFreqInput.value = demodFreq;
+            ctrl.demod_freq = demodFreq;
+        }
+        applyStickyStep(true);
+        if (isFinite(dp.zoom) && Number(dp.zoom) >= 1 && sampleRate > 0) {
+            const z = Math.min(maxZoom(), Math.max(1, Number(dp.zoom)));
+            const span = clampSpan(sampleRate / z);
+            const lo = hwCenterFreq - sampleRate / 2 + span / 2;
+            const hi = hwCenterFreq + sampleRate / 2 - span / 2;
+            const targetC = isFinite(dp.viewCenterFreq) ? Number(dp.viewCenterFreq) : demodFreq;
+            centerFreq = lo <= hi ? Math.round(Math.min(hi, Math.max(lo, targetC))) : hwCenterFreq;
+            zoom = sampleRate / span;
+            actualSpan = span;
+            if (zoomSlider) zoomSlider.value = maxZoom() > 1 ? Math.log(zoom) / Math.log(maxZoom()) : 0;
+            if (zoomDisplay) zoomDisplay.innerText = `x${zoom.toFixed(1)}`;
+            ctrl.zoom = zoom;
+            ctrl.view_center_freq = centerFreq;
+        }
+    }
+    updateControl(ctrl);
+}
+
 async function register() {
-    const data = await api('/register');
+    const saved = readStorageJson(PREFS_KEY, {});
+    const qs = saved && saved.deviceId ? `?device_id=${encodeURIComponent(saved.deviceId)}` : '';
+    const data = await api(`/register${qs}`);
     sessionId = data.session_id;
     if (data.device_id) currentDeviceId = data.device_id;
     hwCenterFreq = data.center_freq;
     centerFreq = data.center_freq;
     demodFreq = data.demod_freq !== undefined ? data.demod_freq : data.center_freq;
     sampleRate = data.sample_rate;
+    actualSpan = sampleRate;
     if (data.devices) applyDevicesList(data.devices);
     if (data.status) applyStatus(data.status);
 
     applyStickyStep(true);
+    restoreDevicePrefs(currentDeviceId);
+    prefsSaveReady = true;
+    scheduleSavePrefs();
 
     updateDisplay();
     startFFTStream();
@@ -957,6 +1092,7 @@ function triggerAutoRange(fft) {
     fftMax = Math.round(max + 3);
     fftMinInput.value = fftMin;
     fftMaxInput.value = fftMax;
+    scheduleSavePrefs();
 }
 
 /* ------------------------------------------------------------- rendering */
@@ -1475,9 +1611,11 @@ function drawSpectrumBookmarks(startFreq, endFreq, span, wLogical, hLogical) {
 
 function updateDisplay() {
     redrawWaterfall();
-    document.getElementById('center-freq-display').innerText = formatFreq(centerFreq);
-    document.getElementById('demod-freq-display').innerText = `Demod: ${formatFreq(demodFreq)}`;
-    spanDisplay.innerText = `Span: ${formatSpan(actualSpan)}`;
+    const centerEl = document.getElementById('center-freq-display');
+    if (centerEl) centerEl.innerText = formatFreq(centerFreq);
+    const demodEl = document.getElementById('demod-freq-display');
+    if (demodEl) demodEl.innerText = `Demod: ${formatFreq(demodFreq)}`;
+    if (spanDisplay) spanDisplay.innerText = `Span: ${formatSpan(actualSpan)}`;
     const mobileStatus = document.getElementById('mobile-status');
     if (mobileStatus) mobileStatus.innerText = formatFreq(demodFreq);
 
@@ -1621,7 +1759,8 @@ demodModeSelect.onchange = () => {
     updateBwOptions(mode, demodBw);
     applyStickyStep(true);
     const ctrlPromise = updateControl({ demod_mode: mode, demod_bw: demodBw });
-    stereoIndicator.innerText = 'Stereo: -';
+    if (stereoIndicator) stereoIndicator.innerText = 'Stereo: -';
+    scheduleSavePrefs();
     updateDisplay();
     if (audioStreaming && (mode === 'RAW') !== activeAudioRaw) {
         ctrlPromise.then(() => {
@@ -1635,6 +1774,7 @@ demodModeSelect.onchange = () => {
 demodBwSelect.onchange = () => {
     demodBw = parseInt(demodBwSelect.value, 10);
     const ctrlPromise = updateControl({ demod_bw: demodBw });
+    scheduleSavePrefs();
     updateDisplay();
     if (audioStreaming && demodModeSelect.value === 'RAW') {
         ctrlPromise.then(() => {
@@ -1731,11 +1871,13 @@ document.getElementById('ppm-zero-btn').onclick = () => setPpm(0, true);
 fftMinInput.oninput = () => {
     fftMin = Math.min(parseFloat(fftMinInput.value), fftMax - 5);
     fftMinInput.value = fftMin;
+    scheduleSavePrefs();
     renderSpectrum(lastFFT);
 };
 fftMaxInput.oninput = () => {
     fftMax = Math.max(parseFloat(fftMaxInput.value), fftMin + 5);
     fftMaxInput.value = fftMax;
+    scheduleSavePrefs();
     renderSpectrum(lastFFT);
 };
 
@@ -1825,6 +1967,7 @@ function applyView(span, centre) {
 
     markGesture();
     scheduleControl({ zoom: zoom, view_center_freq: centerFreq });
+    scheduleSavePrefs();
     requestRender();
 }
 
@@ -1868,6 +2011,7 @@ function setDbWindow(topDb, range) {
     fftMinInput.value = fftMin;
     fftMaxInput.value = fftMax;
     markGesture();
+    scheduleSavePrefs();
     renderSpectrum(lastFFT);
 }
 
@@ -1903,6 +2047,7 @@ function tuneAt(clientX, rect) {
     demodFreqInput.value = demodFreq;
     applyStickyStepBand(oldFreq);
     scheduleControl({ demod_freq: demodFreq });
+    scheduleSavePrefs();
     requestRender();
 }
 
@@ -2087,6 +2232,7 @@ document.getElementById('set-demod-btn').onclick = () => {
     demodFreq = f;
     applyStickyStepBand(oldFreq);
     updateControl({ demod_freq: f });
+    scheduleSavePrefs();
     updateDisplay();
 };
 
@@ -2095,10 +2241,12 @@ attachGestures(spectrumCanvas);
 
 document.getElementById('fft-enable-checkbox').onchange = (e) => {
     updateControl({ fft_enabled: e.target.checked });
+    scheduleSavePrefs();
 };
 
 fftFpsSelect.onchange = () => {
     updateControl({ fft_fps: Number(fftFpsSelect.value) });
+    scheduleSavePrefs();
 };
 
 /* ---------------------------------------------------------------- audio */
@@ -2166,6 +2314,7 @@ function sendDenoise() {
         denoise: denoiseOn,
         denoise_strength: denoiseStrength,
     });
+    scheduleSavePrefs();
 }
 
 function bindDenoisePair(chk, slider) {
@@ -2586,6 +2735,10 @@ if (overlay) overlay.onclick = closeSidebar;
 
 updateBwOptions('AM');
 buildDial();
+restoreGlobalPrefs();
+if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('beforeunload', flushSavePrefs);
+}
 // show the sticky step immediately; register() re-applies it for the
 // actual hardware frequency once the session is known
 applyStickyStep(true);
@@ -2618,13 +2771,15 @@ setInterval(async () => {
                 fftFpsSelect.value = v;
             }
         }
-        if (s.mode === 'WFM') {
-            stereoIndicator.innerText = `Stereo: ${s.stereo ? 'locked' : 'mono'} (pilot ${s.pilot.toFixed(3)})`;
-        } else if (s.mode === 'RAW') {
-            const fsK = Math.round((s.audio_fs || 48000) / 1000);
-            stereoIndicator.innerText = `Mode: RAW ${fsK} kS/s s16`;
-        } else {
-            stereoIndicator.innerText = `Mode: ${s.mode} ${s.bw >= 1000 ? (s.bw / 1000) + 'k' : s.bw + 'Hz'}`;
+        if (stereoIndicator) {
+            if (s.mode === 'WFM') {
+                stereoIndicator.innerText = `Stereo: ${s.stereo ? 'locked' : 'mono'} (pilot ${s.pilot.toFixed(3)})`;
+            } else if (s.mode === 'RAW') {
+                const fsK = Math.round((s.audio_fs || 48000) / 1000);
+                stereoIndicator.innerText = `Mode: RAW ${fsK} kS/s s16`;
+            } else {
+                stereoIndicator.innerText = `Mode: ${s.mode} ${s.bw >= 1000 ? (s.bw / 1000) + 'k' : s.bw + 'Hz'}`;
+            }
         }
         // sync denoise from the server unless the user just changed it
         if (Date.now() - denoiseTouchTs > 1500) {

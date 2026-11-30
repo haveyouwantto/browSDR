@@ -973,7 +973,12 @@ class SDRWorker:
             self.gain = gain
             self.auto_gain = False
             self._queue(self._hw_set_gain, gain)
-        if "gain_mode" in kwargs:
+        if "auto_gain" in kwargs and kwargs["auto_gain"] is not None:
+            self.auto_gain = bool(kwargs["auto_gain"])
+            self._queue(self._hw_set_gain_mode, self.auto_gain)
+            if not self.auto_gain and self.gain not in (None, "", -1):
+                self._queue(self._hw_set_gain, float(self.gain))
+        elif "gain_mode" in kwargs:
             self.auto_gain = str(kwargs["gain_mode"]).lower() in ("auto", "true", "1")
             self._queue(self._hw_set_gain_mode, self.auto_gain)
         if "antenna" in kwargs and kwargs["antenna"]:
