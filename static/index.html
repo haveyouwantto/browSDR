@@ -12,66 +12,55 @@
 <body>
     <div id="app">
         <!-- ============================================== receiver bar
-             one line at every width: essentials here, the rest in the menu -->
+             one line at every width: essentials here, quick controls in bottom-right panel -->
         <header id="topbar">
             <div class="brand-block">
                 <button id="sidebar-toggle" class="icon-btn" type="button" title="Panels (S)" aria-label="Panels">
                     <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z" /></svg>
                 </button>
                 <h1 class="brand">browSDR</h1>
+                <select id="device-select" class="device-select" title="Select SDR device" aria-label="SDR device" hidden></select>
                 <span id="conn-chip" class="chip chip-off" title="connection to the server and the radio">connecting</span>
                 <div id="mobile-status" class="mobile-status"></div>
             </div>
 
-            <!-- quick tune: docked in the bar on desktop, popup sheet on phones -->
-            <div id="fab-wrap" class="fab-wrap">
-                <div id="fab-panel" class="fab-panel" hidden>
-                    <div class="fab-head">
-                        <span class="fab-label">Tune</span>
-                        <span id="fab-info" class="fab-info">-</span>
-                    </div>
+            <div id="slot-dial" class="bar-slot" hidden></div>
+            <div id="slot-modes" class="bar-slot" hidden></div>
 
-                    <div class="tune-dial-row">
+            <div class="tools-block">
+                <button id="fab-audio" class="filled-btn" type="button" title="start / stop audio (Space)">AUDIO</button>
+            </div>
+        </header>
+
+        <!-- single unified bottom-right quick controls panel -->
+        <div id="fab-wrap" class="fab-wrap">
+            <div id="fab-panel" class="fab-panel" hidden role="dialog" aria-label="Quick controls">
+                <div class="fab-head">
+                    <span class="fab-label">Controls</span>
+                    <span id="fab-info" class="fab-info">-</span>
+                </div>
+
+                <div id="fab-dial-slot">
+                    <div id="tune-dial-row" class="tune-dial-row">
                         <div id="tune-dial" class="tune-dial"
                              title="click above a digit for +, below for - (hold to repeat)"></div>
                         <span class="tune-unit">Hz</span>
                     </div>
+                </div>
 
-                    <!-- ui.js moves these between the bar, this sheet and the menu -->
-                    <div id="fab-controls" class="fab-controls">
-                        <div id="fab-modes" class="fab-buttons modes segmented"></div>
-                        <div id="fab-bw" class="fab-buttons bw segmented">
-                            <button id="fab-bw-down" type="button" title="narrower filter ( [ )">&minus;</button>
-                            <span id="fab-bw-value" class="fab-value" title="filter bandwidth">9k</span>
-                            <button id="fab-bw-up" type="button" title="wider filter ( ] )">+</button>
-                        </div>
-                        <button id="fab-auto" class="text-btn" type="button" title="auto scale the spectrum (A)">Auto scale</button>
+                <div id="fab-modes-slot">
+                    <div id="fab-modes" class="fab-buttons modes segmented"></div>
+                </div>
+
+                <div class="fab-controls">
+                    <div id="fab-bw" class="fab-buttons bw segmented">
+                        <button id="fab-bw-down" type="button" title="narrower filter ( [ )">&minus;</button>
+                        <span id="fab-bw-value" class="fab-value" title="filter bandwidth">9k</span>
+                        <button id="fab-bw-up" type="button" title="wider filter ( ] )">+</button>
                     </div>
+                    <button id="fab-auto" class="text-btn" type="button" title="auto scale the spectrum (A)">Auto scale</button>
                 </div>
 
-                <button id="fab-toggle" class="fab" aria-label="Quick tune" aria-expanded="false">
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
-                        <path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z" />
-                    </svg>
-                </button>
-            </div>
-
-            <div class="tools-block">
-                <button id="fab-audio" class="filled-btn" type="button" title="start / stop audio (Space)">AUDIO</button>
-                <button id="menu-btn" class="icon-btn" type="button" title="Quick settings" aria-label="Quick settings"
-                        aria-haspopup="true" aria-expanded="false" aria-controls="menu-pop">
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z" /></svg>
-                </button>
-            </div>
-
-            <!-- right-hand popup: everything that is not needed all the time -->
-            <div id="menu-pop" class="menu-pop" hidden role="dialog" aria-label="Quick settings">
-                <div id="slot-modes" class="menu-row menu-slot" hidden>
-                    <span class="menu-label">Mode</span>
-                </div>
-                <div id="slot-filter" class="menu-row menu-slot" hidden>
-                    <span class="menu-label">Filter</span>
-                </div>
                 <div class="menu-row gain-tool" title="RF gain">
                     <span class="menu-label">Gain</span>
                     <input type="range" id="gain-slider" min="0" max="42" step="0.1" value="21" aria-label="Gain">
@@ -90,6 +79,14 @@
                         </svg>
                     </button>
                 </div>
+                <div class="menu-row denoise-tool" title="Server-side Wiener noise reduction">
+                    <span class="menu-label">Denoise</span>
+                    <label class="mini-check" title="Enable Wiener noise reduction">
+                        <input type="checkbox" id="fab-denoise-enable"><span>On</span>
+                    </label>
+                    <input type="range" id="fab-denoise-strength" min="0" max="1" step="0.05" value="1" aria-label="Noise reduction strength">
+                    <span id="fab-denoise-value" class="denoise-val">100%</span>
+                </div>
                 <div class="menu-row level-tool" title="peak level inside the filter (relative dB)">
                     <span class="menu-label">Level</span>
                     <div class="level"><div id="level-bar" class="level-bar"></div></div>
@@ -100,7 +97,13 @@
                     <button id="help-btn" class="text-btn" type="button" title="Keyboard shortcuts (?)">Shortcuts</button>
                 </div>
             </div>
-        </header>
+
+            <button id="fab-toggle" class="fab" type="button" aria-label="Quick controls" aria-expanded="false" aria-controls="fab-panel">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
+                    <path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z" />
+                </svg>
+            </button>
+        </div>
 
         <div id="sidebar-overlay"></div>
 
@@ -274,8 +277,25 @@
                         <summary>Hardware</summary>
                         <div class="panel-body">
                             <div class="control-group">
+                                <div class="label-row">
+                                    <label for="hw-device-select">Active radio</label>
+                                    <button id="hw-remove-btn" class="mini-btn" type="button" hidden>Remove</button>
+                                </div>
+                                <select id="hw-device-select" class="sidebar-select"></select>
+                            </div>
+                            <div class="control-group">
                                 <label>Device</label>
                                 <div id="device-label" class="freq-box small left">-</div>
+                            </div>
+                            <div class="control-group">
+                                <div class="label-row">
+                                    <label for="hw-found-select">Add local radio</label>
+                                    <button id="hw-scan-btn" class="mini-btn" type="button">Scan</button>
+                                </div>
+                                <div class="input-row">
+                                    <select id="hw-found-select" class="sidebar-select"></select>
+                                    <button id="hw-add-btn" class="mini-btn" type="button">Add</button>
+                                </div>
                             </div>
                             <div class="control-group">
                                 <label for="center-freq-input">Hardware centre (Hz)</label>
@@ -342,7 +362,7 @@
                 <tr><td><kbd>&uarr;</kbd> <kbd>&darr;</kbd></td><td>step size up / down</td></tr>
                 <tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>narrower / wider filter</td></tr>
                 <tr><td><kbd>M</kbd></td><td>mute / unmute</td></tr>
-                <tr><td><kbd>1</kbd>..<kbd>6</kbd></td><td>AM, USB, LSB, CW, NFM, WFM</td></tr>
+                <tr><td><kbd>1</kbd>..<kbd>7</kbd></td><td>AM, USB, LSB, CW, NFM, WFM, RAW</td></tr>
                 <tr><td><kbd>Space</kbd></td><td>start / stop audio</td></tr>
                 <tr><td><kbd>A</kbd></td><td>auto-scale the spectrum</td></tr>
                 <tr><td><kbd>B</kbd></td><td>bookmark this frequency</td></tr>

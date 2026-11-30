@@ -19,10 +19,11 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 import dsp
-from sdr_worker import SDRWorker, list_devices
+from sdr_worker import SDRWorker, WorkerManager, list_devices
 
 app = FastAPI(title="browSDR")
-sdr_worker: SDRWorker | None = None
+manager: WorkerManager | None = None
+sdr_worker: SDRWorker | None = None  # default worker (compat)
 
 
 class QuietShutdown:
@@ -64,15 +65,7 @@ def load_config() -> dict:
     return {}
 
 
-def save_config(updates: dict) -> None:
-    """Persist the given keys in config.json (the file is read at startup)."""
-    if not updates:
-        return
-    config = load_config()
-    changed = {k: v for k, v in updates.items() if config.get(k) != v}
-    if not changed:
-        return
-    config.update(changed)
+def _write_config(config: dict) -> None:
     tmp = "config.json.tmp"
     try:
         mode = os.stat("config.json").st_mode if os.path.exists("config.json") else 0o644
@@ -85,20 +78,71 @@ def save_config(updates: dict) -> None:
         print(f"cannot write config.json: {exc}")
 
 
+def save_config(updates: dict, device_id: str | None = None) -> None:
+    """Persist the given keys in config.json (the file is read at startup)."""
+    if not updates:
+        return
+    config = load_config()
+    devices = config.get("devices")
+    if device_id and isinstance(devices, list):
+        for entry in devices:
+            if isinstance(entry, dict) and str(entry.get("id") or "") == device_id:
+                changed = {k: v for k, v in updates.items() if entry.get(k) != v}
+                if not changed:
+                    return
+                entry.update(changed)
+                _write_config(config)
+                return
+    changed = {k: v for k, v in updates.items() if config.get(k) != v}
+    if not changed:
+        return
+    config.update(changed)
+    _write_config(config)
+
+
+def _resolve_worker(device_id: str | None = None,
+                    session_id: str | None = None) -> SDRWorker | None:
+    if manager is None:
+        return sdr_worker
+    if device_id:
+        return manager.workers.get(device_id) or manager.get_worker(None)
+    if session_id:
+        return manager.worker_for(session_id) or manager.get_worker(None)
+    return manager.get_worker(None)
+
+
+def _status_payload(worker: SDRWorker) -> dict:
+    st = worker.status()
+    st["devices"] = manager.summaries() if manager is not None else [
+        {
+            "id": worker.device_id,
+            "name": worker.name or worker.device_id,
+            "source": st.get("source"),
+            "state": st.get("state"),
+            "connected": st.get("connected"),
+            "streaming": st.get("streaming"),
+            "center_freq": st.get("center_freq"),
+            "sample_rate": st.get("sample_rate"),
+            "clients": st.get("clients"),
+            "error": st.get("error"),
+        }
+    ]
+    return st
+
+
 @app.on_event("startup")
 async def startup_event() -> None:
-    global sdr_worker
-    sdr_worker = SDRWorker(config=load_config())
-    ok = await sdr_worker.start()
-    if not ok:
-        print("SDRWorker started without a device: waiting for it to be plugged in")
-    # hot plug: reopen the device whenever it (re)appears
-    sdr_worker.start_supervisor()
+    global manager, sdr_worker
+    manager = WorkerManager(config=load_config())
+    await manager.start_all()
+    sdr_worker = manager.get_worker()
 
 
 @app.on_event("shutdown")
 async def shutdown_event() -> None:
-    if sdr_worker is not None:
+    if manager is not None:
+        await manager.shutdown_all()
+    elif sdr_worker is not None:
         await sdr_worker.shutdown()
 
 
@@ -136,25 +180,34 @@ async def get_index() -> Response:
 
 
 @app.get("/register")
-async def register() -> dict:
+async def register(device_id: str | None = None) -> dict:
     session_id = str(uuid.uuid4())
-    if sdr_worker is None:
-        return {"session_id": session_id, "center_freq": 100e6,
-                "sample_rate": 2.048e6, "status": {}}
-    client = sdr_worker.update_client(session_id)
-    client.audio_ptr = sdr_worker.ring.total
+    if manager is None and sdr_worker is None:
+        return {"session_id": session_id, "device_id": "default", "center_freq": 100e6,
+                "sample_rate": 2.048e6, "status": {}, "devices": []}
+    if manager is not None:
+        worker, client = manager.register(session_id, device_id=device_id)
+    else:
+        worker = sdr_worker
+        assert worker is not None
+        client = worker.update_client(session_id)
+        client.audio_ptr = worker.ring.total
+    st = _status_payload(worker)
     return {
         "session_id": session_id,
-        "center_freq": sdr_worker.center_freq,
-        "sample_rate": sdr_worker.sample_rate,
+        "device_id": worker.device_id,
+        "center_freq": worker.center_freq,
+        "sample_rate": worker.sample_rate,
         "demod_freq": client.demod_freq,
-        "status": sdr_worker.status(),
+        "status": st,
+        "devices": st.get("devices", []),
     }
 
 
 @app.post("/control/{session_id}")
 async def control(session_id: str, request: Request):
-    if sdr_worker is None:
+    worker = _resolve_worker(session_id=session_id)
+    if worker is None:
         return {"status": "error", "detail": "worker not ready"}
     try:
         data = await request.json()
@@ -162,13 +215,46 @@ async def control(session_id: str, request: Request):
         return JSONResponse({"status": "error", "detail": "invalid JSON"}, 400)
     if not isinstance(data, dict):
         return JSONResponse({"status": "error", "detail": "expected an object"}, 400)
+    if "device_id" in data and manager is not None:
+        target_id = str(data.pop("device_id") or "")
+        if target_id and target_id != worker.device_id:
+            try:
+                worker, _ = manager.switch_device(session_id, target_id)
+            except KeyError as exc:
+                return JSONResponse({"status": "error", "detail": str(exc)}, 404)
     # "center_freq" retunes the *hardware*, the frontend sends view_center_freq
     # for the display and demod_freq for the channel.
     try:
-        sdr_worker.update_client(session_id, **data)
+        if data or session_id not in worker.clients:
+            worker.update_client(session_id, **data)
     except (TypeError, ValueError) as exc:
         return JSONResponse({"status": "error", "detail": str(exc)}, 400)
-    return {"status": "ok"}
+    return {"status": "ok", "device_id": worker.device_id}
+
+
+@app.post("/api/session/{session_id}/device")
+async def api_switch_device(session_id: str, request: Request) -> JSONResponse:
+    if manager is None:
+        return JSONResponse({"status": "error", "detail": "worker not ready"}, 503)
+    try:
+        data = await request.json()
+    except ValueError:
+        return JSONResponse({"status": "error", "detail": "invalid JSON"}, 400)
+    device_id = str((data or {}).get("device_id") or "")
+    if not device_id:
+        return JSONResponse({"status": "error", "detail": "device_id required"}, 400)
+    try:
+        worker, client = manager.switch_device(session_id, device_id)
+    except KeyError as exc:
+        return JSONResponse({"status": "error", "detail": str(exc)}, 404)
+    return JSONResponse({
+        "status": "ok",
+        "device_id": worker.device_id,
+        "center_freq": worker.center_freq,
+        "sample_rate": worker.sample_rate,
+        "demod_freq": client.demod_freq,
+        "status_detail": _status_payload(worker),
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -177,31 +263,85 @@ async def control(session_id: str, request: Request):
 
 
 @app.get("/api/status")
-async def api_status() -> dict:
-    if sdr_worker is None:
-        return {"source": None, "error": "worker not ready"}
-    sdr_worker.drop_idle_clients()
-    return sdr_worker.status()
+async def api_status(device_id: str | None = None,
+                     session_id: str | None = None) -> dict:
+    if manager is not None:
+        manager.drop_idle_clients()
+    elif sdr_worker is not None:
+        sdr_worker.drop_idle_clients()
+    worker = _resolve_worker(device_id=device_id, session_id=session_id)
+    if worker is None:
+        return {"source": None, "error": "worker not ready", "devices": []}
+    return _status_payload(worker)
 
 
 @app.get("/api/devices")
 async def api_devices() -> dict:
-    return {"devices": list_devices()}
+    return {
+        "devices": list_devices(),
+        "workers": manager.summaries() if manager is not None else [],
+    }
+
+
+@app.post("/api/devices/add")
+async def api_add_device(request: Request) -> JSONResponse:
+    if manager is None:
+        return JSONResponse({"status": "error", "detail": "worker not ready"}, 503)
+    try:
+        data = await request.json()
+    except ValueError:
+        return JSONResponse({"status": "error", "detail": "invalid JSON"}, 400)
+    if not isinstance(data, dict):
+        return JSONResponse({"status": "error", "detail": "expected an object"}, 400)
+    persist = bool(data.pop("persist", False))
+    worker = await manager.add_worker(data)
+    if persist:
+        cfg = load_config()
+        if not isinstance(cfg.get("devices"), list):
+            first = {k: v for k, v in cfg.items() if k not in ("devices", "default_device")}
+            first["id"] = manager.default_id
+            first["name"] = manager.get_worker(manager.default_id).name or manager.default_id
+            cfg["devices"] = [first]
+        entry = dict(data)
+        entry["id"] = worker.device_id
+        entry["name"] = worker.name
+        cfg["devices"].append(entry)
+        _write_config(cfg)
+    return JSONResponse({
+        "status": "ok",
+        "device_id": worker.device_id,
+        "workers": manager.summaries(),
+    })
+
+
+@app.delete("/api/devices/{device_id}")
+async def api_remove_device(device_id: str) -> JSONResponse:
+    if manager is None:
+        return JSONResponse({"status": "error", "detail": "worker not ready"}, 503)
+    try:
+        await manager.remove_worker(device_id)
+    except KeyError as exc:
+        return JSONResponse({"status": "error", "detail": str(exc)}, 404)
+    except ValueError as exc:
+        return JSONResponse({"status": "error", "detail": str(exc)}, 400)
+    return JSONResponse({"status": "ok", "workers": manager.summaries()})
 
 
 @app.get("/api/session/{session_id}")
 async def api_session(session_id: str) -> JSONResponse:
-    if sdr_worker is None:
+    worker = _resolve_worker(session_id=session_id)
+    if worker is None:
         return JSONResponse({"detail": "worker not ready"}, 503)
-    client = sdr_worker.clients.get(session_id)
+    client = worker.clients.get(session_id)
     if client is None:
         return JSONResponse({"detail": "unknown session"}, 404)
     demod = client.demod
     return JSONResponse({
+        "device_id": worker.device_id,
         "mode": demod.mode,
         "bw": demod.bw,
         "demod_freq": client.demod_freq,
-        "offset": client.demod_freq - sdr_worker.center_freq,
+        "offset": client.demod_freq - worker.center_freq,
         "channel_rate": demod.ch_rate,
         "audio_fs": demod.audio_fs,
         "fft_fps": float(getattr(client, "fft_fps", FFT_FPS)),
@@ -211,7 +351,7 @@ async def api_session(session_id: str) -> JSONResponse:
         "pilot": float(getattr(demod, "_pilot_amp", 0.0)),
         "agc": float(getattr(demod.audio_agc, "gain", 1.0) or 1.0)
         if getattr(demod, "audio_agc", None) else 1.0,
-        "audio_ptr_lag": sdr_worker.ring.total - client.audio_ptr,
+        "audio_ptr_lag": worker.ring.total - client.audio_ptr,
     })
 
 
@@ -223,21 +363,24 @@ async def api_config() -> dict:
 @app.post("/api/settings")
 async def api_settings(request: Request) -> JSONResponse:
     """Apply hardware settings (gain, antenna, bandwidth, sample rate, ...)."""
-    if sdr_worker is None:
-        return JSONResponse({"status": "error", "detail": "worker not ready"}, 503)
     data = await request.json()
+    device_id = data.pop("device_id", None) if isinstance(data, dict) else None
+    session_id = data.pop("session_id", None) if isinstance(data, dict) else None
+    worker = _resolve_worker(device_id=device_id, session_id=session_id)
+    if worker is None:
+        return JSONResponse({"status": "error", "detail": "worker not ready"}, 503)
 
     restart_keys = ("source", "soapy_device", "soapy_settings", "stream_format",
                     "rtl_tcp_host", "rtl_tcp_port")
     if any(k in data for k in restart_keys):
-        config = dict(sdr_worker.config)
+        config = dict(worker.config)
         config.update({k: v for k, v in data.items() if k in restart_keys})
         config.update({k: v for k, v in data.items()
                        if k in ("sample_rate", "center_freq", "gain", "auto_gain",
                                 "antenna", "bandwidth", "frequency_correction")})
-        ok = await sdr_worker.restart(config)
+        ok = await worker.restart(config)
         return JSONResponse(
-            {"status": "ok" if ok else "error", "status_detail": sdr_worker.status()},
+            {"status": "ok" if ok else "error", "status_detail": _status_payload(worker)},
             200 if ok else 500,
         )
 
@@ -246,20 +389,21 @@ async def api_settings(request: Request) -> JSONResponse:
                    if k in ("center_freq", "gain", "auto_gain", "antenna",
                             "bandwidth", "frequency_correction")}
         payload["sample_rate"] = float(data["sample_rate"])
-        sdr_worker.set_hardware(**payload)
+        worker.set_hardware(**payload)
         # poll briefly so the reply reflects the new rate (a driver may need to
         # tear down and recreate the stream, which can take a moment)
         for _ in range(60):
             await asyncio.sleep(0.05)
-            if abs(sdr_worker.sample_rate - float(data["sample_rate"])) < 1:
+            if abs(worker.sample_rate - float(data["sample_rate"])) < 1:
                 break
     else:
-        sdr_worker.set_hardware(**data)
+        worker.set_hardware(**data)
         await asyncio.sleep(0.15)
     if "frequency_correction" in data and data["frequency_correction"] is not None:
         ppm = float(data["frequency_correction"])
-        save_config({"frequency_correction": int(ppm) if ppm.is_integer() else ppm})
-    return JSONResponse({"status": "ok", "status_detail": sdr_worker.status()})
+        save_config({"frequency_correction": int(ppm) if ppm.is_integer() else ppm},
+                    device_id=worker.device_id)
+    return JSONResponse({"status": "ok", "status_detail": _status_payload(worker)})
 
 
 # ---------------------------------------------------------------------------
@@ -292,19 +436,24 @@ async def fft_bin_stream(session_id: str):
     yield compressor.flush(zlib.Z_SYNC_FLUSH)
 
     last_total = -1
+    last_dev = None
     while True:
         started = time.monotonic()
-        if sdr_worker is None:
+        worker = _resolve_worker(session_id=session_id)
+        if worker is None:
             await asyncio.sleep(0.1)
             continue
+        if worker.device_id != last_dev:
+            last_dev = worker.device_id
+            last_total = -1
 
-        client = sdr_worker.clients.get(session_id)
+        client = worker.clients.get(session_id)
         fps = float(getattr(client, "fft_fps", FFT_FPS)) if client else FFT_FPS
         period = 1.0 / max(1.0, min(60.0, fps))
 
-        res = await sdr_worker.get_fft(session_id)
-        if res and res.get("data") and sdr_worker.ring.total != last_total:
-            last_total = sdr_worker.ring.total
+        res = await worker.get_fft(session_id)
+        if res and res.get("data") and worker.ring.total != last_total:
+            last_total = worker.ring.total
             header = struct.pack(
                 "<dddff",
                 float(res["hw_center"]),
@@ -340,13 +489,14 @@ async def fft_stream(session_id: str):
 
     while True:
         started = time.monotonic()
-        if sdr_worker is None:
+        worker = _resolve_worker(session_id=session_id)
+        if worker is None:
             await asyncio.sleep(0.1)
             continue
-        client = sdr_worker.clients.get(session_id)
+        client = worker.clients.get(session_id)
         fps = float(getattr(client, "fft_fps", FFT_FPS)) if client else FFT_FPS
         period = 1.0 / max(1.0, min(60.0, fps))
-        res = await sdr_worker.get_fft(session_id)
+        res = await worker.get_fft(session_id)
         if res:
             payload = {
                 "data": base64.b64encode(res["data"]).decode("utf-8"),
@@ -410,6 +560,43 @@ class _ByteStream:
         return 0
 
 
+def _to_stereo_f32(samples: np.ndarray, clip: bool = False) -> np.ndarray:
+    channels = 2
+    arr = np.asarray(samples, dtype=np.float32)
+    if clip:
+        np.clip(arr, -1.0, 1.0, out=arr)
+    if arr.ndim == 1:
+        return np.repeat(arr[:, None], channels, axis=1)
+    if arr.shape[1] != channels:
+        if arr.shape[1] > channels:
+            return arr[:, :channels]
+        return np.repeat(arr[:, :1], channels, axis=1)
+    return arr
+
+
+def _wav_stream_header(sample_rate: int, channels: int = 2) -> bytes:
+    """44-byte streaming IEEE float32 WAV header (unknown length = 0xFFFFFFFF)."""
+    bits = 32
+    byte_rate = sample_rate * channels * (bits // 8)
+    block_align = channels * (bits // 8)
+    return struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        0xFFFFFFFF,
+        b"WAVE",
+        b"fmt ",
+        16,
+        3,              # WAVE_FORMAT_IEEE_FLOAT
+        channels,
+        sample_rate,
+        byte_rate,
+        block_align,
+        bits,
+        b"data",
+        0xFFFFFFFF,
+    )
+
+
 @app.get("/audio/{session_id}.mp3")
 async def audio_mp3_view(session_id: str) -> StreamingResponse:
     return StreamingResponse(
@@ -417,6 +604,60 @@ async def audio_mp3_view(session_id: str) -> StreamingResponse:
         media_type="audio/mpeg",
         headers={"Cache-Control": "no-store"},
     )
+
+
+@app.get("/audio/{session_id}.pcm")
+async def audio_pcm_view(session_id: str) -> StreamingResponse:
+    """Lossless raw 48 kHz stereo float32le stream (I=L, Q=R in RAW mode)."""
+    return StreamingResponse(
+        _stream_guard(pcm_generator(session_id, wav_header=False)),
+        media_type="application/octet-stream",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Audio-Sample-Rate": str(dsp.AUDIO_FS),
+            "X-Audio-Channels": "2",
+            "X-Audio-Format": "f32le",
+        },
+    )
+
+
+@app.get("/audio/{session_id}.wav")
+async def audio_wav_view(session_id: str) -> StreamingResponse:
+    """Lossless streaming IEEE float32 WAV (48 kHz stereo, I=L, Q=R in RAW)."""
+    return StreamingResponse(
+        _stream_guard(pcm_generator(session_id, wav_header=True)),
+        media_type="audio/wav",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def pcm_generator(session_id: str, wav_header: bool = False):
+    header_sent = not wav_header
+    try:
+        while True:
+            worker = _resolve_worker(session_id=session_id)
+            if worker is None:
+                await asyncio.sleep(0.1)
+                continue
+
+            res = await worker.demodulate_audio(session_id)
+            if not res:
+                known = session_id in worker.clients
+                await asyncio.sleep(0.005 if known else 0.25)
+                continue
+
+            samples, _agc, audio_fs = res
+            arr = _to_stereo_f32(samples, clip=False)
+            if not arr.size:
+                continue
+            if not header_sent:
+                header_sent = True
+                yield _wav_stream_header(int(audio_fs), channels=2)
+            yield np.ascontiguousarray(arr, dtype="<f4").tobytes()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        print(f"PCM stream error: {type(exc).__name__}: {exc}")
 
 
 async def mp3_generator(session_id: str):
@@ -429,27 +670,20 @@ async def mp3_generator(session_id: str):
 
     try:
         while True:
-            if sdr_worker is None:
+            worker = _resolve_worker(session_id=session_id)
+            if worker is None:
                 await asyncio.sleep(0.1)
                 continue
 
-            res = await sdr_worker.demodulate_audio(session_id)
+            res = await worker.demodulate_audio(session_id)
             if not res:
                 # unknown session: do not spin; known session: wait for samples
-                known = session_id in sdr_worker.clients
+                known = session_id in worker.clients
                 await asyncio.sleep(0.005 if known else 0.25)
                 continue
 
             samples, _agc, audio_fs = res
-            samples = np.asarray(samples, dtype=np.float32)
-            np.clip(samples, -1.0, 1.0, out=samples)
-            if samples.ndim == 1:
-                samples = np.repeat(samples[:, None], channels, axis=1)
-            elif samples.shape[1] != channels:
-                if samples.shape[1] > channels:
-                    samples = samples[:, :channels]
-                else:
-                    samples = np.repeat(samples[:, :1], channels, axis=1)
+            samples = _to_stereo_f32(samples, clip=True)
 
             if sf_file is None:
                 sf_file = sf.SoundFile(

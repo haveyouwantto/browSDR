@@ -212,6 +212,7 @@
         const apply = () => {
             audioPlayer.volume = Math.min(1, Math.max(0, volume));
             audioPlayer.muted = muted;
+            if (typeof setOutputVolume === 'function') setOutputVolume(volume, muted);
             slider.value = String(volume);
             if (btn) btn.classList.toggle('muted', muted || volume === 0);
             if (waves) waves.style.display = (muted || volume === 0) ? 'none' : '';
@@ -510,7 +511,7 @@
 
     /* ----------------------------------------------------------- shortcuts */
 
-    const MODE_KEYS = { 1: 'AM', 2: 'USB', 3: 'LSB', 4: 'CW', 5: 'NFM', 6: 'WFM' };
+    const MODE_KEYS = { 1: 'AM', 2: 'USB', 3: 'LSB', 4: 'CW', 5: 'NFM', 6: 'WFM', 7: 'RAW' };
 
     function typing(target) {
         if (!target || !target.tagName) return false;
@@ -551,7 +552,7 @@
             const helpOpen = $('help-modal') && !$('help-modal').hidden;
             if (e.key === 'Escape') {
                 if (helpOpen) toggleHelp(false);
-                else if (menuOpen()) setMenu(false);
+                else if (typeof fabOpen !== 'undefined' && fabOpen && typeof setFabOpen === 'function') setFabOpen(false);
                 return;
             }
             if (typing(e.target)) return;
@@ -589,87 +590,77 @@
         if (modal) modal.addEventListener('click', (e) => { if (e.target === modal) toggleHelp(false); });
     }
 
-    /* ------------------------------------------------- popup menu + layout */
-
-    function menuOpen() {
-        const pop = $('menu-pop');
-        return !!pop && !pop.hidden;
-    }
-
-    function setMenu(open) {
-        const pop = $('menu-pop');
-        const btn = $('menu-btn');
-        if (!pop) return;
-        pop.hidden = !open;
-        if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
-    }
+    /* ------------------------------------------- unified panel + layout */
 
     /**
-     * The bar is one line at every width.  Wide desktop: mode buttons in the
-     * bar; narrower desktop: mode buttons in the menu; both: filter and
-     * auto-scale in the menu.  Phones keep them all in the tune sheet.
-     * Same DOM nodes everywhere, so app.js keeps working untouched.
+     * One popup panel (bottom-right).  Wide desktop keeps the tuning dial and
+     * modes in the top bar; narrower desktop keeps the dial in the top bar and
+     * moves modes into the bottom-right panel; phones keep everything in the
+     * bottom-right panel.  Overflow check guarantees the bar stays one line.
      */
     function relayout() {
-        const controls = $('fab-controls');
+        const topbar = $('topbar');
+        const dial = $('tune-dial-row');
         const modes = $('fab-modes');
-        const bw = $('fab-bw');
-        const auto = $('fab-auto');
+        const slotDial = $('slot-dial');
         const slotModes = $('slot-modes');
-        const slotFilter = $('slot-filter');
-        if (!controls || !modes || !bw || !auto || !slotModes || !slotFilter) return;
-        const put = (node, parent, first) => {
-            if (node.parentNode === parent) return;
-            if (first && parent.firstChild) parent.insertBefore(node, parent.firstChild);
-            else parent.appendChild(node);
+        const fabDialSlot = $('fab-dial-slot');
+        const fabModesSlot = $('fab-modes-slot');
+        if (!dial || !modes || !slotDial || !slotModes || !fabDialSlot || !fabModesSlot) return;
+
+        const put = (node, parent) => {
+            if (node.parentNode !== parent) parent.appendChild(node);
         };
         const w = window.innerWidth;
-        if (w < 769) {                       // phone: the tune sheet holds everything
-            put(modes, controls, true);
-            put(bw, controls);
-            put(auto, controls);
+        if (w < 769) {
+            put(dial, fabDialSlot);
+            fabDialSlot.hidden = false;
+            slotDial.hidden = true;
+            put(modes, fabModesSlot);
+            fabModesSlot.hidden = false;
             slotModes.hidden = true;
-            slotFilter.hidden = true;
         } else {
-            put(bw, slotFilter);
-            put(auto, slotFilter);
-            slotFilter.hidden = false;
-            if (w >= 1100) {
-                put(modes, controls, true);
-                slotModes.hidden = true;
-            } else {
+            put(dial, slotDial);
+            slotDial.hidden = false;
+            fabDialSlot.hidden = true;
+            if (w >= 1200) {
                 put(modes, slotModes);
                 slotModes.hidden = false;
+                fabModesSlot.hidden = true;
+                if (topbar && topbar.scrollWidth > topbar.clientWidth + 1) {
+                    put(modes, fabModesSlot);
+                    slotModes.hidden = true;
+                    fabModesSlot.hidden = false;
+                }
+            } else {
+                put(modes, fabModesSlot);
+                fabModesSlot.hidden = false;
+                slotModes.hidden = true;
             }
         }
     }
 
-    function initMenu() {
-        const pop = $('menu-pop');
-        const btn = $('menu-btn');
-        if (!pop || !btn) return;
-        btn.addEventListener('click', (e) => { e.stopPropagation(); setMenu(pop.hidden); });
-        document.addEventListener('pointerdown', (e) => {
-            if (pop.hidden) return;
-            if (pop.contains(e.target) || btn.contains(e.target)) return;
-            setMenu(false);
-        });
-        // actions that open something else close the menu first
-        pop.querySelectorAll('.menu-actions button').forEach((b) => {
-            b.addEventListener('click', () => setMenu(false));
-        });
+    function initPanel() {
+        const panel = $('fab-panel');
+        if (panel) {
+            panel.querySelectorAll('.menu-actions button').forEach((b) => {
+                b.addEventListener('click', () => {
+                    if (typeof setFabOpen === 'function') setFabOpen(false);
+                });
+            });
+        }
         relayout();
         window.addEventListener('resize', relayout);
     }
 
     /* -------------------------------------------------------------- start */
 
-    window.browsdrUi = { onStatus, tuneTo, parseFreq, toast, toggleMute: null, setMenu };
+    window.browsdrUi = { onStatus, tuneTo, parseFreq, toast, toggleMute: null, relayout };
 
     function init() {
         initSections();
         initSidebar();
-        initMenu();
+        initPanel();
         initVolume();
         initMemory();
         initKeys();

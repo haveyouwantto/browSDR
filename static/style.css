@@ -91,7 +91,27 @@ body {
     color: var(--on-surface);
 }
 
-.mobile-status { display: none; font-family: var(--font-mono); font-size: 0.8rem; color: var(--on-surface-variant); }
+.mobile-status { display: none; font-family: var(--font-mono); font-size: 1rem; font-weight: 600; color: var(--on-surface); font-variant-numeric: tabular-nums; }
+
+.device-select {
+    width: auto;
+    max-width: 150px;
+    height: 28px;
+    padding: 0 8px;
+    border-radius: 8px;
+    font-family: var(--font-sans);
+    font-size: 0.75rem;
+    font-weight: 500;
+    color: var(--on-surface);
+    background: var(--surface-3);
+    border: 1px solid var(--outline);
+    flex: 0 1 auto;
+    min-width: 0;
+}
+.device-select[hidden] { display: none; }
+
+.bar-slot { display: flex; align-items: center; min-width: 0; }
+.bar-slot[hidden] { display: none; }
 
 /* connection chip */
 .chip {
@@ -282,44 +302,56 @@ button:disabled { opacity: 0.38; cursor: default; }
 .level-bar { height: 100%; width: 0; background: var(--primary); border-radius: 3px; transition: width 0.08s linear; }
 .level-text { min-width: 5ch; font-family: var(--font-mono); font-size: 0.75rem; color: var(--on-surface-variant); font-variant-numeric: tabular-nums; }
 
-/* desktop: the tune panel lives in the bar */
+/* desktop: the dial and (when wide) mode buttons live in the top bar */
 @media (min-width: 769px) {
-    .fab-wrap.docked { flex: 1 1 auto; min-width: 0; display: flex; justify-content: center; }
-    .fab-wrap.docked .fab { display: none; }
-    .fab-wrap.docked .fab-head { display: none; }
-    .fab-wrap.docked .fab-panel { flex-direction: row; align-items: center; gap: 16px; min-width: 0; max-width: 100%; }
-    .fab-wrap.docked .tune-dial-row { flex: 0 1 25rem; min-width: 13rem; }
-    .fab-wrap.docked .fab-controls { flex-wrap: nowrap; flex: 0 0 auto; }
-    /* under 1100 px the mode buttons do not fit: ui.js moves them to the menu */
+    #slot-dial { flex: 1 1 auto; min-width: 0; justify-content: center; }
+    #slot-dial .tune-dial-row { flex: 0 1 25rem; min-width: 13rem; width: 100%; }
+    #slot-modes { flex: 0 0 auto; }
 }
 
-/* ---------------------------------------------------- right-hand popup menu */
+/* ------------------------------------------- unified bottom-right popup panel */
 
-.menu-pop {
-    position: absolute;
-    top: calc(100% + 4px);
-    right: 8px;
+.fab-wrap {
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
     z-index: 250;
-    width: min(360px, calc(100vw - 16px));
-    max-height: calc(100vh - 80px);
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 12px;
+    pointer-events: none;
+}
+.fab-wrap > * { pointer-events: auto; }
+
+.fab-panel {
+    width: min(24rem, calc(100vw - 24px));
+    max-height: calc(100dvh - 100px);
     overflow-y: auto;
-    padding: 8px 0;
+    padding: 12px 14px;
     background: var(--surface-3);
-    border-radius: 12px;
+    border-radius: 16px;
     box-shadow: var(--shadow-3);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
 }
 
-.menu-pop[hidden] { display: none; }
+.fab-panel[hidden] { display: none; }
+#fab-dial-slot[hidden], #fab-modes-slot[hidden] { display: none; }
+#fab-modes-slot .segmented { width: 100%; }
+#fab-modes-slot .segmented > button { flex: 1 1 0; padding: 0 4px; }
+.fab-panel .fab-controls { flex-wrap: nowrap; }
+.fab-panel .fab-controls .bw { flex: 1; }
+.fab-panel .fab-controls .text-btn { flex: 0 0 auto; }
 
-.menu-row { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 0 16px; }
+.menu-row { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 2px; }
 .menu-row[hidden] { display: none; }
-.menu-label { flex: 0 0 56px; font-size: 0.75rem; color: var(--on-surface-variant); }
+.menu-label { flex: 0 0 54px; font-size: 0.75rem; color: var(--on-surface-variant); }
 .menu-row input[type="range"] { flex: 1; min-width: 0; }
-.menu-row .segmented { flex: 1; }
-.menu-row .segmented > button, .menu-row .segmented > .fab-value { flex: 1 1 0; padding: 0 4px; }
-.menu-slot .fab-buttons { flex: 1; }
+.denoise-val { min-width: 4.5ch; text-align: right; font-family: var(--font-mono); font-size: 0.75rem; color: var(--on-surface-variant); font-variant-numeric: tabular-nums; }
 
-.menu-actions { display: flex; justify-content: space-between; padding: 4px 8px 0; margin-top: 4px; border-top: 1px solid var(--outline-variant); }
+.menu-actions { display: flex; justify-content: space-between; padding: 6px 0 0; margin-top: 2px; border-top: 1px solid var(--outline-variant); }
 #bm-add { color: var(--warn); }
 
 /* ============================================================== sidebar */
@@ -670,15 +702,15 @@ kbd {
 
 @media (max-width: 768px) {
     .mobile-only { display: block; }
-    .mobile-status { display: block; }
+    .mobile-status { display: block; font-size: 1.05rem; font-weight: 600; color: var(--on-surface); }
 
-    #topbar { padding: 0 4px 0 0; gap: 6px; }
+    #topbar { padding: 0 6px 0 0; gap: 6px; }
     .brand { display: none; }
-    .brand-block { flex: 1 1 auto; }
+    .brand-block { flex: 1 1 auto; gap: 6px; }
     .mobile-status { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .chip { max-width: 34vw; }
+    .device-select { max-width: 28vw; font-size: 0.72rem; padding: 0 4px; }
+    .chip { max-width: 28vw; }
     #fab-audio { padding: 0 14px; }
-    .menu-pop { right: 4px; }
 
     #sidebar {
         position: fixed;
@@ -695,31 +727,16 @@ kbd {
     .sidebar-header { display: flex; }
     .spectrum-wrapper { height: 26%; min-height: 120px; }
 
-    /* quick tune: floating button + bottom sheet */
-    .fab-wrap {
-        position: fixed;
-        right: 12px;
-        bottom: 12px;
-        z-index: 120;
-        display: flex;
-        flex-direction: column;
-        align-items: flex-end;
-        gap: 12px;
-    }
+    .freq-box { font-size: 1.45rem; }
+    .freq-box.small { font-size: 0.85rem; }
 
-    .fab-panel {
-        width: min(23rem, calc(100vw - 24px));
-        background: var(--surface-3);
-        border-radius: 16px;
-        padding: 12px;
-        box-shadow: var(--shadow-3);
-    }
-
-    .tune-digit { height: 36px; }
-    .tune-digit .digit-value { font-size: clamp(0.8rem, 3.6vw, 1.15rem); }
-    .fab-controls { flex-direction: column; align-items: stretch; }
-    .fab-controls .segmented { width: 100%; }
-    .fab-controls .text-btn { align-self: flex-end; }
+    /* single bottom-right popup panel */
+    .fab-wrap { right: 12px; bottom: 12px; }
+    .fab-panel { width: min(26rem, calc(100vw - 16px)); max-height: calc(100dvh - 88px); padding: 12px; }
+    .tune-dial { padding: 0 4px; }
+    .tune-digit { height: 46px; }
+    .tune-digit .digit-value { font-size: clamp(1.25rem, 5.4vw, 1.65rem); font-weight: 600; }
+    .digit-sep { font-size: 1.1rem; }
 }
 
 .fab {

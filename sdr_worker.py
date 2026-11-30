@@ -521,8 +521,11 @@ Client._SETTINGS = {
 
 
 class SDRWorker:
-    def __init__(self, config: Optional[Dict[str, object]] = None):
+    def __init__(self, config: Optional[Dict[str, object]] = None,
+                 device_id: str = "default", name: str = ""):
         self.config = dict(config or {})
+        self.device_id = str(device_id or "default")
+        self.name = str(name or self.config.get("name") or "")
         self.source: Optional[Source] = None
         self.error: Optional[str] = None
 
@@ -1045,6 +1048,8 @@ class SDRWorker:
             except Exception:  # noqa: BLE001
                 device = {"driver": self.source.kind}
         return {
+            "device_id": self.device_id,
+            "name": self.name or device.get("hardware") or device.get("driver") or self.device_id,
             "source": self.source.kind if self.source else None,
             "device": device,
             "sample_rate": self.sample_rate,
@@ -1171,3 +1176,183 @@ class SDRWorker:
         for sid in stale:
             del self.clients[sid]
         return len(stale)
+
+
+# ---------------------------------------------------------------------------
+# multi-device manager
+# ---------------------------------------------------------------------------
+
+
+_MANAGER_ONLY_KEYS = ("devices", "default_device")
+
+
+class WorkerManager:
+    """Run one or more ``SDRWorker`` instances simultaneously and route sessions."""
+
+    def __init__(self, config: Optional[Dict[str, object]] = None):
+        self.config = dict(config or {})
+        self.workers: Dict[str, SDRWorker] = {}
+        self.session_device: Dict[str, str] = {}
+
+        shared = {k: v for k, v in self.config.items() if k not in _MANAGER_ONLY_KEYS}
+        entries = self.config.get("devices")
+        if isinstance(entries, list) and len(entries) > 0:
+            for idx, raw in enumerate(entries):
+                if not isinstance(raw, dict):
+                    continue
+                merged = dict(shared)
+                merged.update(raw)
+                dev_id = self._unique_id(str(raw.get("id") or f"dev-{idx + 1}"))
+                name = str(
+                    raw.get("name")
+                    or raw.get("soapy_device")
+                    or (f"{raw.get('rtl_tcp_host')}:{raw.get('rtl_tcp_port', 1234)}"
+                        if raw.get("source") == "rtl_tcp" and raw.get("rtl_tcp_host") else "")
+                    or dev_id
+                )
+                self.workers[dev_id] = SDRWorker(merged, device_id=dev_id, name=name)
+        if not self.workers:
+            name = str(
+                self.config.get("name")
+                or self.config.get("soapy_device")
+                or "Default SDR"
+            )
+            dev_id = str(self.config.get("device_id") or "default")
+            self.workers[dev_id] = SDRWorker(shared, device_id=dev_id, name=name)
+
+        req_default = str(self.config.get("default_device") or "")
+        self.default_id = req_default if req_default in self.workers else next(iter(self.workers))
+
+    def _unique_id(self, base: str) -> str:
+        clean = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in base).strip("-") or "dev"
+        cand = clean
+        n = 2
+        while cand in self.workers:
+            cand = f"{clean}-{n}"
+            n += 1
+        return cand
+
+    async def start_all(self) -> List[bool]:
+        results = await asyncio.gather(*(w.start() for w in self.workers.values()))
+        for w, ok in zip(self.workers.values(), results):
+            if not ok:
+                print(f"SDRWorker[{w.device_id}] started without a device: waiting for it to be plugged in")
+            w.start_supervisor()
+        return list(results)
+
+    async def shutdown_all(self) -> None:
+        await asyncio.gather(*(w.shutdown() for w in self.workers.values()))
+
+    def get_worker(self, device_id: Optional[str] = None) -> SDRWorker:
+        if device_id and device_id in self.workers:
+            return self.workers[device_id]
+        return self.workers[self.default_id]
+
+    def worker_for(self, session_id: str) -> Optional[SDRWorker]:
+        dev_id = self.session_device.get(session_id)
+        if dev_id and dev_id in self.workers:
+            w = self.workers[dev_id]
+            if session_id in w.clients:
+                return w
+        for w in self.workers.values():
+            if session_id in w.clients:
+                self.session_device[session_id] = w.device_id
+                return w
+        return None
+
+    def register(self, session_id: str, device_id: Optional[str] = None) -> Tuple[SDRWorker, Client]:
+        w = self.get_worker(device_id)
+        self.session_device[session_id] = w.device_id
+        client = w.update_client(session_id)
+        client.audio_ptr = w.ring.total
+        return w, client
+
+    def switch_device(self, session_id: str, device_id: str) -> Tuple[SDRWorker, Client]:
+        if device_id not in self.workers:
+            raise KeyError(f"unknown device '{device_id}'")
+        new_w = self.workers[device_id]
+        old_w = self.worker_for(session_id)
+        if old_w is new_w and session_id in new_w.clients:
+            return new_w, new_w.clients[session_id]
+
+        prefs: Dict[str, object] = {}
+        if old_w is not None:
+            old_client = old_w.clients.pop(session_id, None)
+            if old_client is not None:
+                prefs = {
+                    "canvas_width": old_client.canvas_width,
+                    "fft_enabled": old_client.fft_enabled,
+                    "fft_fps": old_client.fft_fps,
+                    "denoise": old_client.denoise,
+                    "denoise_strength": old_client.denoise_strength,
+                    "demod_mode": old_client.demod_mode,
+                    "demod_bw": old_client.demod_bw,
+                }
+
+        self.session_device[session_id] = new_w.device_id
+        prefs["view_center_freq"] = new_w.center_freq
+        prefs["demod_freq"] = new_w.center_freq
+        prefs["zoom"] = 1.0
+        client = new_w.update_client(session_id, **prefs)
+        client.audio_ptr = new_w.ring.total
+        return new_w, client
+
+    def summaries(self) -> List[Dict[str, object]]:
+        out: List[Dict[str, object]] = []
+        for w in self.workers.values():
+            desc: Dict[str, object] = {}
+            if w.source is not None:
+                try:
+                    desc = w.source.describe()
+                except Exception:  # noqa: BLE001
+                    desc = {}
+            out.append({
+                "id": w.device_id,
+                "name": w.name or desc.get("hardware") or desc.get("driver") or w.device_id,
+                "source": w.source.kind if w.source else w.config.get("source", "soapy"),
+                "soapy_device": w.config.get("soapy_device", ""),
+                "driver": desc.get("driver", ""),
+                "hardware": desc.get("hardware", ""),
+                "state": w.state,
+                "connected": w.source is not None and not w._lost.is_set(),
+                "streaming": (time.time() - w.last_sample_time) < 1.0,
+                "center_freq": w.center_freq,
+                "sample_rate": w.sample_rate,
+                "clients": len(w.clients),
+                "error": w.error,
+            })
+        return out
+
+    async def add_worker(self, cfg: Dict[str, object]) -> SDRWorker:
+        shared = {k: v for k, v in self.config.items() if k not in _MANAGER_ONLY_KEYS}
+        merged = dict(shared)
+        merged.update(cfg)
+        dev_id = self._unique_id(str(cfg.get("id") or cfg.get("name") or cfg.get("soapy_device") or "dev"))
+        name = str(cfg.get("name") or cfg.get("soapy_device") or dev_id)
+        w = SDRWorker(merged, device_id=dev_id, name=name)
+        self.workers[dev_id] = w
+        await w.start()
+        w.start_supervisor()
+        return w
+
+    async def remove_worker(self, device_id: str) -> None:
+        if device_id not in self.workers:
+            raise KeyError(f"unknown device '{device_id}'")
+        if len(self.workers) <= 1:
+            raise ValueError("cannot remove the last device")
+        w = self.workers.pop(device_id)
+        if self.default_id == device_id:
+            self.default_id = next(iter(self.workers))
+        for sid in list(w.clients.keys()):
+            self.switch_device(sid, self.default_id)
+        await w.shutdown()
+
+    def drop_idle_clients(self, max_age: float = 900.0) -> int:
+        removed = 0
+        for w in self.workers.values():
+            removed += w.drop_idle_clients(max_age)
+        active = {sid for w in self.workers.values() for sid in w.clients}
+        for sid in [s for s in self.session_device if s not in active]:
+            del self.session_device[sid]
+        return removed
+

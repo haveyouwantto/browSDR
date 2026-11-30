@@ -33,6 +33,12 @@ const RIBBON_LANES = 2;
 const LANE_H = 11;
 const RIBBON_H = RIBBON_LANES * (LANE_H + 1) - 1;
 const SCALE_H = RIBBON_H + 24;
+function isMobileViewport() {
+    return typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth <= 768;
+}
+function scaleHeight() {
+    return RIBBON_H + (isMobileViewport() ? 28 : 24);
+}
 const BAND_AUTO_MODE_KEY = 'browSDR.bandAutoMode';
 let bandAutoMode = true;
 try { bandAutoMode = localStorage.getItem(BAND_AUTO_MODE_KEY) !== '0'; } catch (e) { /* ignore */ }
@@ -147,7 +153,7 @@ const spanDisplay = document.getElementById('span-display');
 
 let demodBw = 6000;
 
-// ---------------------------------------------------------- quick tune FAB
+// ---------------------------------------------------------- quick controls FAB
 const fabWrap = document.getElementById('fab-wrap');
 const fabToggle = document.getElementById('fab-toggle');
 const fabPanel = document.getElementById('fab-panel');
@@ -160,36 +166,36 @@ const fabAudioBtn = document.getElementById('fab-audio');
 const fabAutoBtn = document.getElementById('fab-auto');
 const tuneDial = document.getElementById('tune-dial');
 
-const FAB_MODES = ['AM', 'USB', 'LSB', 'CW', 'NFM', 'WFM'];
+const deviceSelect = document.getElementById('device-select');
+const hwDeviceSelect = document.getElementById('hw-device-select');
+const hwRemoveBtn = document.getElementById('hw-remove-btn');
+const hwFoundSelect = document.getElementById('hw-found-select');
+const hwScanBtn = document.getElementById('hw-scan-btn');
+const hwAddBtn = document.getElementById('hw-add-btn');
+let currentDeviceId = null;
+let devicesList = [];
+
+const FAB_MODES = ['AM', 'USB', 'LSB', 'CW', 'NFM', 'WFM', 'RAW'];
 let fabOpen = false;
-//: desktop: the panel lives in the top bar and is always open; mobile: popup
-let fabDocked = false;
-let fabDockInit = false;
 let fabDigits = '';
 let fabRepeatDelay = null;
 let fabRepeatTimer = null;
 let hwFreqRange = null;
 
 function setFabOpen(open) {
-    fabOpen = open;
-    fabPanel.hidden = !open;
-    fabToggle.classList.toggle('open', open);
-    fabToggle.setAttribute('aria-expanded', String(open));
-    if (open) renderFab(true);
+    fabOpen = !!open;
+    if (fabPanel) fabPanel.hidden = !fabOpen;
+    if (fabToggle) {
+        fabToggle.classList.toggle('open', fabOpen);
+        fabToggle.setAttribute('aria-expanded', String(fabOpen));
+    }
+    if (fabOpen) renderFab(true);
 }
 
-function syncFabDock() {
-    const mq = (typeof window.matchMedia === 'function')
-        ? window.matchMedia('(min-width: 769px)') : null;
-    const docked = mq ? mq.matches : true;
-    if (fabDockInit && docked === fabDocked) return;
-    fabDockInit = true;
-    fabDocked = docked;
-    fabWrap.classList.toggle('docked', docked);
-    setFabOpen(docked);
-}
-
-fabToggle.addEventListener('click', () => setFabOpen(!fabOpen));
+fabToggle.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setFabOpen(!fabOpen);
+});
 fabBwDown.addEventListener('click', () => stepBw(-1));
 fabBwUp.addEventListener('click', () => stepBw(+1));
 fabAutoBtn.addEventListener('click', () => autoScaleFft());
@@ -222,12 +228,12 @@ function stepBw(dir) {
 }
 
 document.addEventListener('pointerdown', (e) => {
-    if (!fabOpen || fabDocked) return;
+    if (!fabOpen) return;
     if (fabWrap && fabWrap.contains(e.target)) return;
     setFabOpen(false);
 });
 document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && fabOpen && !fabDocked) setFabOpen(false);
+    if (e.key === 'Escape' && fabOpen) setFabOpen(false);
 });
 
 /** 12 digit dial: one column per power of ten. */
@@ -353,9 +359,7 @@ function fabModeButton(mode) {
 }
 
 function renderFab(force) {
-    if (!fabOpen && !force) return;
-
-    // --- digits
+    // --- digits (always live because the dial is docked in the desktop top bar)
     const digits = String(Math.max(0, Math.round(demodFreq))).padStart(12, '0').slice(-12);
     if (digits !== fabDigits || force) {
         fabDigits = digits;
@@ -374,7 +378,9 @@ function renderFab(force) {
     }
 
     // --- centre / span info
-    fabInfo.textContent = `${formatFreq(hwCenterFreq)} · ${formatSpan(actualSpan)}`;
+    if (fabOpen || force) {
+        fabInfo.textContent = `${formatFreq(hwCenterFreq)} · ${formatSpan(actualSpan)}`;
+    }
 
     // --- modes
     if (force || !fabModesEl.childElementCount) {
@@ -427,8 +433,8 @@ function getNiceInterval(span, targetTicks) {
 /* ---------------------------------------------------------------- canvas */
 
 function resizeCanvas() {
-    syncFabDock();
     const dpi = window.devicePixelRatio || 1;
+    const sh = scaleHeight();
 
     const wfW = Math.max(1, Math.round(canvas.clientWidth * dpi));
     const wfH = Math.max(1, Math.round(canvas.clientHeight * dpi));
@@ -453,9 +459,9 @@ function resizeCanvas() {
         tctx.setTransform(dpi, 0, 0, dpi, 0, 0);
     }
 
-    scaleCanvas.style.height = SCALE_H + 'px';
+    scaleCanvas.style.height = sh + 'px';
     scaleCanvas.width = Math.max(1, Math.round(scaleCanvas.clientWidth * dpi));
-    scaleCanvas.height = Math.max(1, Math.round(SCALE_H * dpi));
+    scaleCanvas.height = Math.max(1, Math.round(sh * dpi));
     sctx.setTransform(dpi, 0, 0, dpi, 0, 0);
 
     if (sessionId) updateControl({ canvas_width: canvas.width });
@@ -473,8 +479,8 @@ async function api(path, options) {
 }
 
 function updateControl(params) {
-    if (!sessionId) return;
-    fetch(`/control/${sessionId}`, {
+    if (!sessionId) return Promise.resolve();
+    return fetch(`/control/${sessionId}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params)
@@ -497,16 +503,163 @@ function scheduleControl(params) {
 
 async function applySettings(params) {
     try {
+        const body = currentDeviceId ? { device_id: currentDeviceId, ...params } : params;
         const data = await api('/api/settings', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(params)
+            body: JSON.stringify(body)
         });
         if (data.status_detail) applyStatus(data.status_detail);
     } catch (e) {
         console.error('settings failed', e);
     }
 }
+
+function applyDevicesList(devices) {
+    if (!Array.isArray(devices)) return;
+    devicesList = devices;
+    const fillDevSelect = (sel) => {
+        if (!sel) return;
+        const prev = sel.value;
+        sel.innerHTML = '';
+        devices.forEach((d) => {
+            const opt = document.createElement('option');
+            opt.value = d.id;
+            const stateTag = d.connected === false ? ' (offline)' : '';
+            opt.textContent = `${d.name || d.id}${stateTag}`;
+            sel.appendChild(opt);
+        });
+        if (currentDeviceId && devices.some(d => d.id === currentDeviceId)) {
+            sel.value = currentDeviceId;
+        } else if (prev && devices.some(d => d.id === prev)) {
+            sel.value = prev;
+        }
+    };
+    fillDevSelect(deviceSelect);
+    fillDevSelect(hwDeviceSelect);
+    if (deviceSelect) {
+        const wasHidden = deviceSelect.hidden;
+        deviceSelect.hidden = devices.length <= 1;
+        if (wasHidden !== deviceSelect.hidden && typeof browsdrUi !== 'undefined' && browsdrUi.relayout) {
+            browsdrUi.relayout();
+        }
+    }
+    if (hwRemoveBtn) hwRemoveBtn.hidden = devices.length <= 1;
+}
+
+async function switchDevice(deviceId) {
+    if (!sessionId || !deviceId || deviceId === currentDeviceId) return;
+    try {
+        const data = await api(`/api/session/${sessionId}/device`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ device_id: deviceId })
+        });
+        currentDeviceId = data.device_id;
+        wfView = null;
+        wfSnapView = null;
+        wfRebuildKey = '';
+        lastRow = null;
+        specSmooth = null;
+        autoRangeDone = false;
+        firstFFTTime = null;
+        hwFreqRange = null;
+        wfCtx.fillStyle = '#000';
+        wfCtx.fillRect(0, 0, wfBuffer.width, wfBuffer.height);
+
+        hwCenterFreq = data.center_freq;
+        centerFreq = data.center_freq;
+        demodFreq = data.demod_freq !== undefined ? data.demod_freq : data.center_freq;
+        sampleRate = data.sample_rate;
+        zoom = 1;
+        actualSpan = sampleRate;
+        if (zoomSlider) zoomSlider.value = 0;
+        if (zoomDisplay) zoomDisplay.innerText = 'x1.0';
+        if (demodFreqInput) demodFreqInput.value = Math.round(demodFreq);
+
+        if (data.status_detail) applyStatus(data.status_detail);
+        updateDisplay();
+        if (audioStreaming) {
+            stopAudioMSE();
+            startAudioMSE();
+        }
+        const dev = devicesList.find(d => d.id === deviceId);
+        if (typeof browsdrUi !== 'undefined' && browsdrUi.toast) {
+            browsdrUi.toast(`Switched to ${dev ? dev.name : deviceId}`, 'ok');
+        }
+    } catch (e) {
+        console.error('switchDevice failed', e);
+        if (deviceSelect && currentDeviceId) deviceSelect.value = currentDeviceId;
+        if (hwDeviceSelect && currentDeviceId) hwDeviceSelect.value = currentDeviceId;
+    }
+}
+
+async function scanHardwareDevices() {
+    if (!hwFoundSelect) return;
+    try {
+        const data = await api('/api/devices');
+        const found = (data.devices || []).filter(d => d.driver !== 'audio');
+        hwFoundSelect.innerHTML = '';
+        if (!found.length) {
+            const opt = document.createElement('option');
+            opt.value = '';
+            opt.textContent = 'No extra devices found';
+            hwFoundSelect.appendChild(opt);
+            if (hwAddBtn) hwAddBtn.disabled = true;
+            return;
+        }
+        found.forEach((d) => {
+            const parts = [];
+            if (d.driver) parts.push(`driver=${d.driver}`);
+            if (d.serial) parts.push(`serial=${d.serial}`);
+            const markup = parts.join(',') || Object.entries(d).map(([k, v]) => `${k}=${v}`).join(',');
+            const opt = document.createElement('option');
+            opt.value = markup;
+            opt.textContent = d.label || `${d.driver || 'sdr'} ${d.serial || ''}`.trim() || markup;
+            hwFoundSelect.appendChild(opt);
+        });
+        if (hwAddBtn) hwAddBtn.disabled = false;
+    } catch (e) {
+        console.error('scanHardwareDevices failed', e);
+    }
+}
+
+async function addHardwareDevice() {
+    if (!hwFoundSelect || !hwFoundSelect.value) return;
+    try {
+        const markup = hwFoundSelect.value;
+        const label = hwFoundSelect.options[hwFoundSelect.selectedIndex]?.textContent || markup;
+        const data = await api('/api/devices/add', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ source: 'soapy', soapy_device: markup, name: label, persist: true })
+        });
+        if (data.workers) applyDevicesList(data.workers);
+        if (data.device_id) await switchDevice(data.device_id);
+    } catch (e) {
+        console.error('addHardwareDevice failed', e);
+    }
+}
+
+async function removeHardwareDevice() {
+    if (!currentDeviceId || devicesList.length <= 1) return;
+    try {
+        const removing = currentDeviceId;
+        const data = await api(`/api/devices/${encodeURIComponent(removing)}`, { method: 'DELETE' });
+        if (data.workers) applyDevicesList(data.workers);
+        const st = await api(`/api/status?session_id=${encodeURIComponent(sessionId || '')}`);
+        if (st.device_id) currentDeviceId = st.device_id;
+        applyStatus(st);
+    } catch (e) {
+        console.error('removeHardwareDevice failed', e);
+    }
+}
+
+if (deviceSelect) deviceSelect.onchange = () => switchDevice(deviceSelect.value);
+if (hwDeviceSelect) hwDeviceSelect.onchange = () => switchDevice(hwDeviceSelect.value);
+if (hwScanBtn) hwScanBtn.onclick = () => scanHardwareDevices();
+if (hwAddBtn) hwAddBtn.onclick = () => addHardwareDevice();
+if (hwRemoveBtn) hwRemoveBtn.onclick = () => removeHardwareDevice();
 
 function fillSelect(select, values, current, formatter) {
     select.innerHTML = '';
@@ -522,6 +675,8 @@ function fillSelect(select, values, current, formatter) {
 function applyStatus(st) {
     if (!st) return;
     status = st;
+    if (st.device_id) currentDeviceId = st.device_id;
+    if (st.devices) applyDevicesList(st.devices);
     const dev = st.device || {};
     if (dev.sample_rate) sampleRate = dev.sample_rate;
     if (st.center_freq !== undefined && Math.abs(st.center_freq - hwCenterFreq) > 1) {
@@ -586,10 +741,12 @@ function applyStatus(st) {
 async function register() {
     const data = await api('/register');
     sessionId = data.session_id;
+    if (data.device_id) currentDeviceId = data.device_id;
     hwCenterFreq = data.center_freq;
     centerFreq = data.center_freq;
     demodFreq = data.demod_freq !== undefined ? data.demod_freq : data.center_freq;
     sampleRate = data.sample_rate;
+    if (data.devices) applyDevicesList(data.devices);
     if (data.status) applyStatus(data.status);
 
     applyStickyStep(true);
@@ -598,6 +755,7 @@ async function register() {
     startFFTStream();
     resizeCanvas();
     requestAnimationFrame(resizeCanvas);
+    scanHardwareDevices();
 }
 
 /* --------------------------------------------------------- fft transport */
@@ -954,9 +1112,11 @@ function redrawWaterfall() {
 
 function drawFrequencyScale() {
     const wLogical = scaleCanvas.clientWidth;
-    sctx.clearRect(0, 0, wLogical, SCALE_H);
+    const mobile = isMobileViewport();
+    const sh = scaleHeight();
+    sctx.clearRect(0, 0, wLogical, sh);
     sctx.fillStyle = '#0f1115';
-    sctx.fillRect(0, 0, wLogical, SCALE_H);
+    sctx.fillRect(0, 0, wLogical, sh);
 
     drawBandRibbon(wLogical);
 
@@ -964,13 +1124,13 @@ function drawFrequencyScale() {
     const y0 = RIBBON_H + 4;
     sctx.strokeStyle = '#4b5563';
     sctx.fillStyle = '#94a3b8';
-    sctx.font = '10px "JetBrains Mono", monospace';
+    sctx.font = (mobile ? '12.5px' : '10px') + ' "JetBrains Mono", monospace';
     sctx.textAlign = 'center';
 
     const span = actualSpan;
     const startFreq = centerFreq - span / 2;
     const endFreq = centerFreq + span / 2;
-    const targetTicks = Math.max(3, Math.floor(wLogical / TICK_PX));
+    const targetTicks = Math.max(3, Math.floor(wLogical / (mobile ? 115 : TICK_PX)));
     const interval = getNiceInterval(span, targetTicks);
     const firstTick = Math.ceil(startFreq / interval) * interval;
 
@@ -987,7 +1147,7 @@ function drawFrequencyScale() {
         sctx.moveTo(x, y0);
         sctx.lineTo(x, y0 + 4);
         sctx.stroke();
-        sctx.fillText(formatFreq(f), x, y0 + 16);
+        sctx.fillText(formatFreq(f), x, y0 + (mobile ? 19 : 16));
     }
 }
 
@@ -1167,11 +1327,12 @@ function renderSpectrum(fft) {
     }
 
     // dB grid
+    const mobile = isMobileViewport();
     const dBRange = Math.max(1, fftMax - fftMin);
     const aInterval = getNiceInterval(dBRange, Math.max(4, Math.floor(hLogical / 40)));
     const firstATick = Math.ceil(fftMin / aInterval) * aInterval;
     tctx.fillStyle = 'rgba(148, 163, 184, 0.75)';
-    tctx.font = '10px "JetBrains Mono", monospace';
+    tctx.font = (mobile ? '12px' : '10px') + ' "JetBrains Mono", monospace';
     tctx.textAlign = 'left';
     for (let db = firstATick; db <= fftMax; db += aInterval) {
         const y = hLogical - ((db - fftMin) / dBRange) * hLogical;
@@ -1359,9 +1520,16 @@ demodModeSelect.onchange = () => {
     const mode = demodModeSelect.value;
     updateBwOptions(mode, demodBw);
     applyStickyStep(true);
-    updateControl({ demod_mode: mode, demod_bw: demodBw });
+    const ctrlPromise = updateControl({ demod_mode: mode, demod_bw: demodBw });
     stereoIndicator.innerText = 'Stereo: -';
     updateDisplay();
+    if (audioStreaming && (mode === 'RAW') !== activeAudioRaw) {
+        ctrlPromise.then(() => {
+            if (!audioStreaming) return;
+            stopAudioMSE();
+            startAudioMSE();
+        });
+    }
 };
 
 demodBwSelect.onchange = () => {
@@ -1825,47 +1993,82 @@ let audioReader = null;
 let audioStreaming = false;
 let audioStopped = false;
 let audioBuffering = false;
+let activeAudioRaw = false;
 
-/* server-side Wiener denoise */
+/* lossless PCM playback (Web Audio API) for RAW IQ mode */
+let pcmCtx = null;
+let pcmGain = null;
+let pcmNextTime = 0;
+let pcmSources = [];
+let outputVolume = 1.0;
+let outputMuted = false;
+
+function setOutputVolume(volume, muted) {
+    outputVolume = Math.min(1, Math.max(0, Number(volume) || 0));
+    outputMuted = !!muted;
+    if (pcmGain && pcmCtx) {
+        pcmGain.gain.setValueAtTime(outputMuted ? 0 : outputVolume, pcmCtx.currentTime);
+    }
+}
+
+/* server-side Wiener denoise (sidebar + bottom-right panel synced) */
 const denoiseEnable = document.getElementById('denoise-enable');
 const denoiseStrengthInput = document.getElementById('denoise-strength');
 const denoiseStrengthValue = document.getElementById('denoise-strength-value');
 const denoiseStrengthGroup = document.getElementById('denoise-strength-group');
+const fabDenoiseEnable = document.getElementById('fab-denoise-enable');
+const fabDenoiseStrengthInput = document.getElementById('fab-denoise-strength');
+const fabDenoiseValue = document.getElementById('fab-denoise-value');
+let denoiseOn = false;
 let denoiseStrength = 1.0;
 let denoiseTouchTs = 0;
 
 function updateDenoiseUi() {
-    if (!denoiseEnable || !denoiseStrengthInput || !denoiseStrengthValue) return;
-    const on = denoiseEnable.checked;
-    denoiseStrengthInput.disabled = !on;
-    denoiseStrengthValue.innerText = Math.round(denoiseStrength * 100) + '%';
-    if (denoiseStrengthGroup) {
-        denoiseStrengthGroup.classList.toggle('muted', !on);
+    if (denoiseEnable) denoiseEnable.checked = denoiseOn;
+    if (fabDenoiseEnable) fabDenoiseEnable.checked = denoiseOn;
+    if (denoiseStrengthInput) {
+        denoiseStrengthInput.disabled = !denoiseOn;
+        denoiseStrengthInput.value = String(denoiseStrength);
     }
+    if (fabDenoiseStrengthInput) {
+        fabDenoiseStrengthInput.disabled = !denoiseOn;
+        fabDenoiseStrengthInput.value = String(denoiseStrength);
+    }
+    const pct = Math.round(denoiseStrength * 100) + '%';
+    if (denoiseStrengthValue) denoiseStrengthValue.innerText = pct;
+    if (fabDenoiseValue) fabDenoiseValue.innerText = pct;
+    if (denoiseStrengthGroup) denoiseStrengthGroup.classList.toggle('muted', !denoiseOn);
 }
 
 function sendDenoise() {
     denoiseTouchTs = Date.now();
     updateControl({
-        denoise: denoiseEnable.checked,
+        denoise: denoiseOn,
         denoise_strength: denoiseStrength,
     });
 }
 
-if (denoiseEnable && denoiseStrengthInput) {
-    denoiseEnable.onchange = () => {
-        denoiseTouchTs = Date.now();
-        updateDenoiseUi();
-        sendDenoise();
-    };
-    denoiseStrengthInput.oninput = () => {
-        denoiseStrength = parseFloat(denoiseStrengthInput.value);
-        denoiseTouchTs = Date.now();
-        updateDenoiseUi();
-    };
-    denoiseStrengthInput.onchange = () => sendDenoise();
-    updateDenoiseUi();
+function bindDenoisePair(chk, slider) {
+    if (chk) {
+        chk.onchange = () => {
+            denoiseOn = chk.checked;
+            denoiseTouchTs = Date.now();
+            updateDenoiseUi();
+            sendDenoise();
+        };
+    }
+    if (slider) {
+        slider.oninput = () => {
+            denoiseStrength = parseFloat(slider.value);
+            denoiseTouchTs = Date.now();
+            updateDenoiseUi();
+        };
+        slider.onchange = () => sendDenoise();
+    }
 }
+bindDenoisePair(denoiseEnable, denoiseStrengthInput);
+bindDenoisePair(fabDenoiseEnable, fabDenoiseStrengthInput);
+updateDenoiseUi();
 
 /* ------------------------------------------------------- screen wake lock */
 
@@ -1934,7 +2137,20 @@ const BUFFER_DEAD = 0.5;
 const BUFFER_RESUME = 1.0;
 
 setInterval(() => {
-    if (!audioPlayer || !audioStreaming || audioPlayer.buffered.length === 0) {
+    if (!audioStreaming) {
+        updateBufferStatus(null);
+        return;
+    }
+    if (activeAudioRaw) {
+        if (!pcmCtx) {
+            updateBufferStatus(null);
+            return;
+        }
+        const bufferLength = Math.max(0, pcmNextTime - pcmCtx.currentTime);
+        updateBufferStatus(bufferLength, audioBuffering ? 'waiting' : 'optimal', 1.0);
+        return;
+    }
+    if (!audioPlayer || audioPlayer.buffered.length === 0) {
         updateBufferStatus(null);
         return;
     }
@@ -1961,13 +2177,110 @@ setInterval(() => {
     updateBufferStatus(bufferLength, 'optimal', 1.0);
 }, 100);
 
+async function startAudioPCM() {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+        console.error('Web Audio API not supported in this browser');
+        return;
+    }
+    try {
+        pcmCtx = new AudioCtx({ sampleRate: 48000 });
+    } catch (e) {
+        pcmCtx = new AudioCtx();
+    }
+    if (pcmCtx.state === 'suspended') {
+        await pcmCtx.resume().catch(() => {});
+    }
+    pcmGain = pcmCtx.createGain();
+    pcmGain.gain.setValueAtTime(outputMuted ? 0 : outputVolume, pcmCtx.currentTime);
+    pcmGain.connect(pcmCtx.destination);
+    pcmNextTime = pcmCtx.currentTime + 0.35;
+    audioBuffering = true;
+
+    const FRAME_BYTES = 8; // 2 channels * float32
+    let carry = new Uint8Array(0);
+    const pendingBuffers = [];
+    let queuedSec = 0;
+
+    const flushPending = () => {
+        if (!pcmCtx || audioStopped) return;
+        const now = pcmCtx.currentTime;
+        if (pcmNextTime < now) pcmNextTime = now + 0.15;
+        while (pendingBuffers.length > 0) {
+            const abuf = pendingBuffers.shift();
+            const src = pcmCtx.createBufferSource();
+            src.buffer = abuf;
+            src.connect(pcmGain);
+            src.start(pcmNextTime);
+            pcmNextTime += abuf.duration;
+            pcmSources.push(src);
+            src.onended = () => {
+                const idx = pcmSources.indexOf(src);
+                if (idx >= 0) pcmSources.splice(idx, 1);
+            };
+        }
+    };
+
+    try {
+        const response = await fetch(`/audio/${sessionId}.pcm`);
+        if (!response.ok || !response.body) throw new Error(`PCM stream ${response.status}`);
+        const reader = response.body.getReader();
+        audioReader = reader;
+        for (; ;) {
+            const { done, value } = await reader.read();
+            if (done || audioStopped) break;
+            const merged = new Uint8Array(carry.length + value.length);
+            merged.set(carry, 0);
+            merged.set(value, carry.length);
+            const usable = Math.floor(merged.length / FRAME_BYTES) * FRAME_BYTES;
+            carry = merged.subarray(usable);
+            if (usable === 0) continue;
+
+            const nFrames = usable / FRAME_BYTES;
+            const aligned = merged.slice(0, usable);
+            const f32 = new Float32Array(aligned.buffer);
+            const abuf = pcmCtx.createBuffer(2, nFrames, 48000);
+            const left = abuf.getChannelData(0);
+            const right = abuf.getChannelData(1);
+            for (let i = 0; i < nFrames; i++) {
+                left[i] = f32[2 * i];
+                right[i] = f32[2 * i + 1];
+            }
+
+            if (audioBuffering) {
+                pendingBuffers.push(abuf);
+                queuedSec += abuf.duration;
+                if (queuedSec >= 0.45) {
+                    audioBuffering = false;
+                    pcmNextTime = pcmCtx.currentTime + 0.05;
+                    flushPending();
+                }
+            } else {
+                const lag = pcmNextTime - pcmCtx.currentTime;
+                if (lag > 2.0) pcmNextTime = pcmCtx.currentTime + 0.3;
+                pendingBuffers.push(abuf);
+                flushPending();
+            }
+        }
+    } catch (e) {
+        if (!audioStopped) console.error('PCM fetch error:', e);
+    }
+}
+
 async function startAudioMSE() {
     if (audioStreaming) return;
     audioStopped = false;
     audioBuffering = false;
     audioStreaming = true;
-    audioPlayer.playbackRate = 1.0;
+    activeAudioRaw = demodModeSelect && demodModeSelect.value === 'RAW';
     setAudioUi();
+
+    if (activeAudioRaw) {
+        startAudioPCM();
+        return;
+    }
+
+    audioPlayer.playbackRate = 1.0;
 
     mediaSource = new MediaSource();
     audioObjectUrl = URL.createObjectURL(mediaSource);
@@ -2021,11 +2334,22 @@ function stopAudioMSE() {
     audioStopped = true;
     audioStreaming = false;
     audioBuffering = false;
+    activeAudioRaw = false;
     setAudioUi();
 
     if (audioReader) {
         try { audioReader.cancel(); } catch (e) { /* already closed */ }
         audioReader = null;
+    }
+    if (pcmSources.length) {
+        pcmSources.forEach((s) => { try { s.stop(); } catch (e) { /* ignore */ } });
+        pcmSources = [];
+    }
+    if (pcmCtx) {
+        try { pcmCtx.close(); } catch (e) { /* ignore */ }
+        pcmCtx = null;
+        pcmGain = null;
+        pcmNextTime = 0;
     }
     audioPlayer.pause();
     audioPlayer.removeAttribute('src');
@@ -2091,7 +2415,6 @@ if (overlay) overlay.onclick = closeSidebar;
 
 updateBwOptions('AM');
 buildDial();
-syncFabDock();
 // show the sticky step immediately; register() re-applies it for the
 // actual hardware frequency once the session is known
 applyStickyStep(true);
@@ -2102,8 +2425,10 @@ register().catch(e => console.error('register failed', e));
 // keep device/status in sync (rate changes, errors, ...)
 setInterval(async () => {
     try {
-        const st = await api('/api/status');
+        const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+        const st = await api(`/api/status${qs}`);
         if (st.error) console.warn('SDR error:', st.error);
+        if (st.devices) applyDevicesList(st.devices);
         if (st.sample_rate && Math.abs(st.sample_rate - sampleRate) > 1) applyStatus(st);
         if (typeof browsdrUi !== 'undefined') browsdrUi.onStatus(st);
     } catch (e) {
@@ -2128,18 +2453,18 @@ setInterval(async () => {
             stereoIndicator.innerText = `Mode: ${s.mode} ${s.bw >= 1000 ? (s.bw / 1000) + 'k' : s.bw + 'Hz'}`;
         }
         // sync denoise from the server unless the user just changed it
-        if (denoiseEnable && Date.now() - denoiseTouchTs > 1500) {
-            if (typeof s.denoise === 'boolean'
-                && s.denoise !== denoiseEnable.checked) {
-                denoiseEnable.checked = s.denoise;
-                updateDenoiseUi();
+        if (Date.now() - denoiseTouchTs > 1500) {
+            let changed = false;
+            if (typeof s.denoise === 'boolean' && s.denoise !== denoiseOn) {
+                denoiseOn = s.denoise;
+                changed = true;
             }
             if (typeof s.denoise_strength === 'number'
                 && Math.abs(s.denoise_strength - denoiseStrength) > 0.001) {
                 denoiseStrength = s.denoise_strength;
-                denoiseStrengthInput.value = String(denoiseStrength);
-                updateDenoiseUi();
+                changed = true;
             }
+            if (changed) updateDenoiseUi();
         }
     } catch (e) {
         /* ignore */
