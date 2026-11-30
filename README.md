@@ -5,7 +5,7 @@ A lightweight, self-hosted web SDR server designed for **low-bandwidth and remot
 Instead of forwarding megabytes per second of raw IQ to the browser, browSDR runs DSP on the server and sends only what your screen and ears need:
 
 - **Tiny spectrum stream**: server-side zoom FFT at your canvas width, delta-encoded and gzip-compressed. Lower the FFT frame rate (down to 5 fps) or pause it altogether on slow cellular/VPN links.
-- **Compressed audio by default, lossless IQ when needed**: demodulates AM, SAM, USB, LSB, CW, NFM, and stereo WFM on the server and streams 48 kHz MP3 (~128 kbps). Switch to **RAW** mode for an uncompressed lossless float32 stereo IQ stream (`/audio/{session}.pcm` or `.wav`).
+- **Compressed audio by default, lossless IQ when needed**: demodulates AM, SAM, USB, LSB, CW, NFM, and stereo WFM on the server and streams 48 kHz MP3 (~128 kbps). Switch to **RAW** mode for an uncompressed lossless `s16` stereo IQ stream (`/audio/{session}.pcm` or `.wav`, 48–384 kS/s).
 - **Multi-radio & multi-listener**: run multiple SoapySDR or `rtl_tcp` receivers simultaneously, switch radios from the UI, and let multiple listeners tune independently inside each receiver's passband.
 - **Built for remote boxes**: direct `libSoapySDR` access (full 12/14/16-bit dynamic range for SDRplay, Airspy, HackRF, RTL-SDR, etc.), automatic USB hot-plug recovery, server-side Wiener noise reduction, and automatic hardware recentring when tuning beyond the analog passband.
 
@@ -134,7 +134,7 @@ Add a `"devices"` array to run multiple receivers at the same time. Top-level ke
 
 - **Top bar**: sidebar toggle (`S`), active radio selector (when multiple radios are running), connection status chip, 12-digit tuning dial (on desktop), mode buttons (wide screens), and **AUDIO** (`Space`).
 - **Bottom-right control panel**: single unified quick-control sheet containing the tuning dial (mobile), mode buttons (`AM`/`SAM`, `USB`, `LSB`, `CW`, `NFM`, `WFM`, `RAW`), filter bandwidth stepper (`[` / `]`), **Auto scale** (`A`), **Gain**, **Volume** / mute (`M`), **Denoise** toggle & strength, passband **Level** meter, **Save frequency** (`B`), and **Shortcuts** (`?`).
-- **Side panel**: **Tune** (exact frequency, sticky tuning step, band-click auto-mode), **Memory** (bookmarks, most used, recent, JSON import/export), **Quick bands**, **Display** (zoom, dB range, **FFT rate** 5–60 fps, FFT enable/disable), **Audio** (buffer status, Wiener denoise), and **Hardware** (switch/add/remove radios, sample rate, antenna, analog bandwidth, fine-taper ppm calibration).
+- **Side panel**: **Tune** (exact frequency, sticky tuning step, band-click auto-mode), **Memory** (bookmarks—also shown as clickable markers on the spectrum—most used, recent, JSON import/export), **Quick bands**, **Display** (zoom, dB range, **FFT rate** 5–60 fps, FFT enable/disable), **Audio** (buffer status, Wiener denoise), and **Hardware** (switch/add/remove radios, sample rate, antenna, analog bandwidth, fine-taper ppm calibration).
 - **Band ribbon**: hover for overlapping allocations, click to tune (and optionally set the band's mode), double-click to zoom to the band.
 
 ### Keyboard shortcuts
@@ -181,8 +181,8 @@ Keep `--timeout-graceful-shutdown 5` in the service command so restarts do not w
 | `POST /api/settings` | Apply hardware settings (pass `device_id` to target a specific radio) |
 | `GET /stream/fft_bin/{session}` | Gzipped SLIP binary spectrum stream |
 | `GET /audio/{session}.mp3` | Live 48 kHz MP3 stream (demodulated modes) |
-| `GET /audio/{session}.pcm` | Lossless raw 48 kHz stereo `float32le` stream (I=L, Q=R in `RAW` mode) |
-| `GET /audio/{session}.wav` | Lossless streaming IEEE float32 WAV (48 kHz stereo) |
+| `GET /audio/{session}.pcm` | Lossless raw stereo `s16le` stream (I=L, Q=R in `RAW` mode, rate matches selected bandwidth) |
+| `GET /audio/{session}.wav` | Lossless streaming `s16le` WAV (stereo I=L, Q=R) |
 
 ## Tests
 

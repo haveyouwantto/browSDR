@@ -1389,6 +1389,74 @@ function renderSpectrum(fft) {
     const cx = ((demodFreq - startFreq) / span) * wLogical;
     tctx.fillStyle = '#f59e0b';
     tctx.fillRect(cx - 1, 0, 2, hLogical);
+
+    drawSpectrumBookmarks(startFreq, endFreq, span, wLogical, hLogical);
+}
+
+let bookmarkHits = [];
+
+function drawSpectrumBookmarks(startFreq, endFreq, span, wLogical, hLogical) {
+    bookmarkHits = [];
+    if (typeof browsdrUi === 'undefined' || !browsdrUi.getBookmarks || !(span > 0)) return;
+    const list = browsdrUi.getBookmarks()
+        .filter(b => b && isFinite(b.freq) && b.freq >= startFreq && b.freq <= endFreq)
+        .sort((a, b) => a.freq - b.freq);
+    if (!list.length) return;
+
+    const mobile = isMobileViewport();
+    const fontSize = mobile ? 11.5 : 10;
+    const rowH = mobile ? 18 : 16;
+    const rowGap = 4;
+    const rowEnds = [-Infinity, -Infinity, -Infinity];
+    const measure = (txt) => {
+        const m = tctx.measureText ? tctx.measureText(txt) : null;
+        return (m && typeof m.width === 'number') ? m.width : txt.length * 6.5;
+    };
+
+    tctx.save();
+    tctx.font = `${fontSize}px "JetBrains Mono", monospace`;
+    tctx.textBaseline = 'middle';
+    tctx.textAlign = 'left';
+
+    for (const bm of list) {
+        const bx = ((bm.freq - startFreq) / span) * wLogical;
+        tctx.strokeStyle = 'rgba(240, 195, 109, 0.55)';
+        tctx.lineWidth = 1;
+        if (tctx.setLineDash) tctx.setLineDash([4, 3]);
+        tctx.beginPath();
+        tctx.moveTo(bx, 0);
+        tctx.lineTo(bx, hLogical);
+        tctx.stroke();
+        if (tctx.setLineDash) tctx.setLineDash([]);
+
+        const rawName = String(bm.name || formatFreq(bm.freq));
+        const label = '\u2605 ' + (rawName.length > 20 ? rawName.slice(0, 19) + '\u2026' : rawName);
+        const tw = measure(label);
+        const pw = tw + 10;
+        const px = Math.min(Math.max(4, bx - pw / 2), Math.max(4, wLogical - pw - 4));
+
+        let row = -1;
+        for (let r = 0; r < rowEnds.length; r++) {
+            if (rowEnds[r] + 4 <= px) {
+                row = r;
+                break;
+            }
+        }
+        if (row < 0) continue;
+        rowEnds[row] = px + pw;
+        const py = 6 + row * (rowH + rowGap);
+
+        tctx.fillStyle = 'rgba(22, 24, 30, 0.88)';
+        tctx.fillRect(px, py, pw, rowH);
+        tctx.strokeStyle = 'rgba(240, 195, 109, 0.75)';
+        tctx.lineWidth = 1;
+        tctx.strokeRect(px + 0.5, py + 0.5, pw - 1, rowH - 1);
+        tctx.fillStyle = '#fde047';
+        tctx.fillText(label, px + 5, py + rowH / 2 + 0.5);
+
+        bookmarkHits.push({ x1: px, y1: py, x2: px + pw, y2: py + rowH, bm });
+    }
+    tctx.restore();
 }
 
 function updateDisplay() {
@@ -1414,7 +1482,7 @@ const bwPresets = {
     'CW': [250, 500, 1000],
     'NFM': [12500, 15000, 25000],
     'WFM': [180000, 200000, 250000],
-    'RAW': [24000, 48000, 96000, 192000]
+    'RAW': [24000, 48000, 96000, 192000, 384000]
 };
 
 /* ------------------------------------------------------- sticky tuning */
@@ -1534,8 +1602,15 @@ demodModeSelect.onchange = () => {
 
 demodBwSelect.onchange = () => {
     demodBw = parseInt(demodBwSelect.value, 10);
-    updateControl({ demod_bw: demodBw });
+    const ctrlPromise = updateControl({ demod_bw: demodBw });
     updateDisplay();
+    if (audioStreaming && demodModeSelect.value === 'RAW') {
+        ctrlPromise.then(() => {
+            if (!audioStreaming) return;
+            stopAudioMSE();
+            startAudioMSE();
+        });
+    }
 };
 
 gainSlider.oninput = () => {
@@ -1918,7 +1993,20 @@ function attachGestures(el) {
 
         if (points.size < 2) pinch0 = null;
         if (points.size === 0) {
-            if (wasTap && e.type === 'pointerup') tuneAt(e.clientX, rectOf());
+            if (wasTap && e.type === 'pointerup') {
+                const rect = rectOf();
+                let hitBm = null;
+                if (el === spectrumCanvas && bookmarkHits.length) {
+                    const lx = e.clientX - rect.left;
+                    const ly = e.clientY - rect.top;
+                    hitBm = bookmarkHits.find(h => lx >= h.x1 && lx <= h.x2 && ly >= h.y1 && ly <= h.y2);
+                }
+                if (hitBm && typeof browsdrUi !== 'undefined' && browsdrUi.tuneTo) {
+                    browsdrUi.tuneTo(hitBm.bm);
+                } else {
+                    tuneAt(e.clientX, rect);
+                }
+            }
             mode = null;
             tap = null;
             pan0 = null;
@@ -2183,47 +2271,62 @@ async function startAudioPCM() {
         console.error('Web Audio API not supported in this browser');
         return;
     }
-    try {
-        pcmCtx = new AudioCtx({ sampleRate: 48000 });
-    } catch (e) {
-        pcmCtx = new AudioCtx();
-    }
-    if (pcmCtx.state === 'suspended') {
-        await pcmCtx.resume().catch(() => {});
-    }
-    pcmGain = pcmCtx.createGain();
-    pcmGain.gain.setValueAtTime(outputMuted ? 0 : outputVolume, pcmCtx.currentTime);
-    pcmGain.connect(pcmCtx.destination);
-    pcmNextTime = pcmCtx.currentTime + 0.35;
-    audioBuffering = true;
-
-    const FRAME_BYTES = 8; // 2 channels * float32
-    let carry = new Uint8Array(0);
-    const pendingBuffers = [];
-    let queuedSec = 0;
-
-    const flushPending = () => {
-        if (!pcmCtx || audioStopped) return;
-        const now = pcmCtx.currentTime;
-        if (pcmNextTime < now) pcmNextTime = now + 0.15;
-        while (pendingBuffers.length > 0) {
-            const abuf = pendingBuffers.shift();
-            const src = pcmCtx.createBufferSource();
-            src.buffer = abuf;
-            src.connect(pcmGain);
-            src.start(pcmNextTime);
-            pcmNextTime += abuf.duration;
-            pcmSources.push(src);
-            src.onended = () => {
-                const idx = pcmSources.indexOf(src);
-                if (idx >= 0) pcmSources.splice(idx, 1);
-            };
-        }
-    };
 
     try {
         const response = await fetch(`/audio/${sessionId}.pcm`);
         if (!response.ok || !response.body) throw new Error(`PCM stream ${response.status}`);
+        if (audioStopped) return;
+
+        const streamRate = Math.max(8000, Number(response.headers.get('X-Audio-Sample-Rate')) || 48000);
+        const fmt = (response.headers.get('X-Audio-Format') || 's16le').toLowerCase();
+        const isS16 = fmt !== 'f32le';
+        const FRAME_BYTES = isS16 ? 4 : 8; // 2 channels * (int16 or float32)
+
+        try {
+            pcmCtx = new AudioCtx({ sampleRate: Math.min(streamRate, 192000) });
+        } catch (e) {
+            pcmCtx = new AudioCtx();
+        }
+        if (pcmCtx.state === 'suspended') {
+            await pcmCtx.resume().catch(() => {});
+        }
+        pcmGain = pcmCtx.createGain();
+        pcmGain.gain.setValueAtTime(outputMuted ? 0 : outputVolume, pcmCtx.currentTime);
+        pcmGain.connect(pcmCtx.destination);
+        pcmNextTime = pcmCtx.currentTime + 0.35;
+        audioBuffering = true;
+
+        let decimate = 1;
+        try {
+            pcmCtx.createBuffer(2, 16, streamRate);
+        } catch (e) {
+            // Some browsers cap AudioBuffer sampleRate (e.g. 192 kHz)
+            decimate = Math.max(2, Math.ceil(streamRate / 192000));
+        }
+
+        let carry = new Uint8Array(0);
+        const pendingBuffers = [];
+        let queuedSec = 0;
+
+        const flushPending = () => {
+            if (!pcmCtx || audioStopped) return;
+            const now = pcmCtx.currentTime;
+            if (pcmNextTime < now) pcmNextTime = now + 0.15;
+            while (pendingBuffers.length > 0) {
+                const abuf = pendingBuffers.shift();
+                const src = pcmCtx.createBufferSource();
+                src.buffer = abuf;
+                src.connect(pcmGain);
+                src.start(pcmNextTime);
+                pcmNextTime += abuf.duration;
+                pcmSources.push(src);
+                src.onended = () => {
+                    const idx = pcmSources.indexOf(src);
+                    if (idx >= 0) pcmSources.splice(idx, 1);
+                };
+            }
+        };
+
         const reader = response.body.getReader();
         audioReader = reader;
         for (; ;) {
@@ -2238,13 +2341,26 @@ async function startAudioPCM() {
 
             const nFrames = usable / FRAME_BYTES;
             const aligned = merged.slice(0, usable);
-            const f32 = new Float32Array(aligned.buffer);
-            const abuf = pcmCtx.createBuffer(2, nFrames, 48000);
+            const outFrames = decimate > 1 ? Math.floor(nFrames / decimate) : nFrames;
+            if (outFrames <= 0) continue;
+            const abuf = pcmCtx.createBuffer(2, outFrames, streamRate / decimate);
             const left = abuf.getChannelData(0);
             const right = abuf.getChannelData(1);
-            for (let i = 0; i < nFrames; i++) {
-                left[i] = f32[2 * i];
-                right[i] = f32[2 * i + 1];
+            if (isS16) {
+                const i16 = new Int16Array(aligned.buffer);
+                const scale = 1.0 / 32768.0;
+                for (let i = 0; i < outFrames; i++) {
+                    const j = i * decimate * 2;
+                    left[i] = i16[j] * scale;
+                    right[i] = i16[j + 1] * scale;
+                }
+            } else {
+                const f32 = new Float32Array(aligned.buffer);
+                for (let i = 0; i < outFrames; i++) {
+                    const j = i * decimate * 2;
+                    left[i] = f32[j];
+                    right[i] = f32[j + 1];
+                }
             }
 
             if (audioBuffering) {

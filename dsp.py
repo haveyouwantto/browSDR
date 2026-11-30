@@ -593,6 +593,7 @@ class Demodulator:
     def __init__(self, fs: float, audio_fs: int = AUDIO_FS):
         self.fs = float(fs)
         self.audio_fs = int(audio_fs)
+        self.out_fs = int(audio_fs)
         self._key: Optional[Tuple] = None
         self.mode = "AM"
         self.bw = 6000.0
@@ -622,6 +623,13 @@ class Demodulator:
         self._key = key
         return True
 
+    @staticmethod
+    def output_rate(mode: str, bw: float, fs: float,
+                    audio_fs: int = AUDIO_FS) -> int:
+        if str(mode).upper() == "RAW":
+            return int(min(max(float(audio_fs), round(float(bw))), float(fs)))
+        return int(audio_fs)
+
     def _channel_target(self, mode: str, bw: float) -> float:
         if mode == "WFM":
             # wide channel: keeps the whole 200 kHz FM signal far away from the
@@ -637,13 +645,14 @@ class Demodulator:
         elif mode == "CW":
             target = max(6.0 * bw, 12_000.0)
         else:  # RAW
-            target = bw
+            target = float(self.output_rate("RAW", bw, self.fs, self.audio_fs))
         return max(target, self.audio_fs)
 
     def _build(self, mode: str, bw: float, f_offset: float) -> None:
         self.mode = mode
         self.bw = bw
         self.f_offset = f_offset
+        self.out_fs = self.output_rate(mode, bw, self.fs, self.audio_fs)
 
         # --- IQ decimation ------------------------------------------------
         decim = max(1, int(self.fs // self._channel_target(mode, bw)))
@@ -769,12 +778,12 @@ class Demodulator:
             self.audio_agc = AudioAgc(target=0.5, attack=0.6, release=0.995)
             self.resampler = LinearResampler(audio_rate, self.audio_fs)
 
-        else:  # RAW: no demodulation, just rate-converted IQ as stereo floats
+        else:  # RAW: no demodulation, rate-converted IQ at out_fs as stereo floats
             self._audio_cutoff = 0.45 * self.ch_rate
             self.audio_lpf = None
             self.audio_agc = None
-            # complex rate conversion ch_rate -> audio_fs (exact, drift free)
-            self.resampler = LinearResampler(self.ch_rate, self.audio_fs)
+            # complex rate conversion ch_rate -> out_fs (exact, drift free)
+            self.resampler = LinearResampler(self.ch_rate, self.out_fs)
 
     def _channel_edges(self, mode: str, bw: float):
         """(passband, stopband) in Hz for the selectivity filter."""
@@ -793,9 +802,8 @@ class Demodulator:
             pb = 0.5 * bw
             sb = pb + max(0.3 * bw, 150.0)
         elif mode == "RAW":
-            # the bandwidth is a filter; the output rate is fixed at audio_fs
             pb = 0.5 * bw
-            sb = min(pb + max(0.12 * bw, 250.0), 0.47 * self.audio_fs)
+            sb = min(pb + max(0.12 * bw, 250.0), 0.47 * self.out_fs)
         else:
             return None
         sb = min(sb, 0.45 * self.ch_rate)

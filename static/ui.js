@@ -250,6 +250,7 @@
         store.set(KEY.bookmarks, bookmarks);
         store.set(KEY.recent, recent);
         store.set(KEY.usage, usage);
+        if (typeof requestRender === 'function') requestRender();
     }
 
     function addBookmark() {
@@ -655,7 +656,10 @@
 
     /* -------------------------------------------------------------- start */
 
-    window.browsdrUi = { onStatus, tuneTo, parseFreq, toast, toggleMute: null, relayout };
+    window.browsdrUi = {
+        onStatus, tuneTo, parseFreq, toast, toggleMute: null, relayout,
+        getBookmarks: () => bookmarks.slice(),
+    };
 
     function init() {
         initSections();

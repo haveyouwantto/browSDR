@@ -1150,7 +1150,7 @@ class SDRWorker:
                     audio = client.denoiser.process(
                         audio, strength=client.denoise_strength
                     )
-                client.audio_fs = client.demod.audio_fs
+                client.audio_fs = getattr(client.demod, "out_fs", client.demod.audio_fs)
                 agc = float(getattr(client.demod.audio_agc, "gain", 1.0) or 1.0)
                 stereo = bool(client.demod.stereo)
         except Exception as exc:  # noqa: BLE001

@@ -343,7 +343,7 @@ async def api_session(session_id: str) -> JSONResponse:
         "demod_freq": client.demod_freq,
         "offset": client.demod_freq - worker.center_freq,
         "channel_rate": demod.ch_rate,
-        "audio_fs": demod.audio_fs,
+        "audio_fs": getattr(demod, "out_fs", demod.audio_fs),
         "fft_fps": float(getattr(client, "fft_fps", FFT_FPS)),
         "denoise": bool(getattr(client, "denoise", False)),
         "denoise_strength": float(getattr(client, "denoise_strength", 1.0)),
@@ -575,8 +575,8 @@ def _to_stereo_f32(samples: np.ndarray, clip: bool = False) -> np.ndarray:
 
 
 def _wav_stream_header(sample_rate: int, channels: int = 2) -> bytes:
-    """44-byte streaming IEEE float32 WAV header (unknown length = 0xFFFFFFFF)."""
-    bits = 32
+    """44-byte streaming s16 (PCM_16) WAV header (unknown length = 0xFFFFFFFF)."""
+    bits = 16
     byte_rate = sample_rate * channels * (bits // 8)
     block_align = channels * (bits // 8)
     return struct.pack(
@@ -586,7 +586,7 @@ def _wav_stream_header(sample_rate: int, channels: int = 2) -> bytes:
         b"WAVE",
         b"fmt ",
         16,
-        3,              # WAVE_FORMAT_IEEE_FLOAT
+        1,              # WAVE_FORMAT_PCM (s16le)
         channels,
         sample_rate,
         byte_rate,
@@ -595,6 +595,17 @@ def _wav_stream_header(sample_rate: int, channels: int = 2) -> bytes:
         b"data",
         0xFFFFFFFF,
     )
+
+
+def _session_output_rate(session_id: str) -> int:
+    worker = _resolve_worker(session_id=session_id)
+    if worker is not None:
+        client = worker.clients.get(session_id)
+        if client is not None:
+            return dsp.Demodulator.output_rate(
+                client.demod_mode, client.demod_bw, worker.sample_rate
+            )
+    return dsp.AUDIO_FS
 
 
 @app.get("/audio/{session_id}.mp3")
@@ -608,31 +619,39 @@ async def audio_mp3_view(session_id: str) -> StreamingResponse:
 
 @app.get("/audio/{session_id}.pcm")
 async def audio_pcm_view(session_id: str) -> StreamingResponse:
-    """Lossless raw 48 kHz stereo float32le stream (I=L, Q=R in RAW mode)."""
+    """Lossless raw stereo s16le stream (I=L, Q=R in RAW mode)."""
+    rate = _session_output_rate(session_id)
     return StreamingResponse(
         _stream_guard(pcm_generator(session_id, wav_header=False)),
         media_type="application/octet-stream",
         headers={
             "Cache-Control": "no-store",
-            "X-Audio-Sample-Rate": str(dsp.AUDIO_FS),
+            "X-Audio-Sample-Rate": str(rate),
             "X-Audio-Channels": "2",
-            "X-Audio-Format": "f32le",
+            "X-Audio-Format": "s16le",
         },
     )
 
 
 @app.get("/audio/{session_id}.wav")
 async def audio_wav_view(session_id: str) -> StreamingResponse:
-    """Lossless streaming IEEE float32 WAV (48 kHz stereo, I=L, Q=R in RAW)."""
+    """Lossless streaming s16le WAV (stereo, I=L, Q=R in RAW)."""
+    rate = _session_output_rate(session_id)
     return StreamingResponse(
         _stream_guard(pcm_generator(session_id, wav_header=True)),
         media_type="audio/wav",
-        headers={"Cache-Control": "no-store"},
+        headers={
+            "Cache-Control": "no-store",
+            "X-Audio-Sample-Rate": str(rate),
+            "X-Audio-Channels": "2",
+            "X-Audio-Format": "s16le",
+        },
     )
 
 
 async def pcm_generator(session_id: str, wav_header: bool = False):
     header_sent = not wav_header
+    stream_fs: int | None = None
     try:
         while True:
             worker = _resolve_worker(session_id=session_id)
@@ -650,10 +669,16 @@ async def pcm_generator(session_id: str, wav_header: bool = False):
             arr = _to_stereo_f32(samples, clip=False)
             if not arr.size:
                 continue
+            fs_int = int(audio_fs)
+            if stream_fs is None:
+                stream_fs = fs_int
+            elif fs_int != stream_fs:
+                break
             if not header_sent:
                 header_sent = True
-                yield _wav_stream_header(int(audio_fs), channels=2)
-            yield np.ascontiguousarray(arr, dtype="<f4").tobytes()
+                yield _wav_stream_header(stream_fs, channels=2)
+            s16 = np.rint(np.clip(arr * 32768.0, -32768.0, 32767.0)).astype("<i2")
+            yield np.ascontiguousarray(s16).tobytes()
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001
