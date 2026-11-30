@@ -673,13 +673,12 @@ class Demodulator:
         # output Nyquist (RAW) the FIR would need hundreds of taps, so fall
         # back to the cheap IIR cascade there.
         if mode == "WFM":
-            # passband 95 kHz (deviation + audio), 40 dB by 200 kHz so the
-            # adjacent broadcast channel is rejected (kept at 40 dB because a
-            # longer linear phase FIR is the single most expensive thing in
-            # the WFM path)
+            # linear-phase FIR: keep +-88 kHz flat for stereo MPX while
+            # strongly rejecting adjacent FM stations at +-200 kHz
+            pb = min(passband, 88e3, 0.36 * self.ch_rate)
+            sb = min(0.48 * self.ch_rate, max(pb + 35e3, min(140e3, 0.5 * bw + 40e3)))
             self.decimator = FirDecimator(
-                self.fs, decim, passband=min(passband, 95e3),
-                stopband=min(0.5 * self.ch_rate, 200e3), atten=40.0,
+                self.fs, decim, passband=pb, stopband=sb, atten=55.0,
             )
         else:
             fir = FirDecimator(self.fs, decim, passband=passband, atten=45.0)
@@ -714,12 +713,14 @@ class Demodulator:
             self.mono_lpf = lowpass(self.ch_rate, 15_000.0, order=6)
             self.lmr_lpf = lowpass(self.ch_rate, 15_000.0, order=6)
             self.deemph = self._deemph_sos(self.ch_rate / self.ad1, 75e-6)
-            self.audio_agc = AudioAgc(target=0.45, attack=0.6, release=0.995)
+            self.dcblock = DcBlocker(self.ch_rate, 20.0)
+            self.audio_agc = AudioAgc(target=0.45, attack=0.6, release=0.995, max_gain=3.0)
             self._zi_mono = None
             self._zi_lmr = None
             self._zi_mono_de = None
             self._zi_lmr_de = None
             self._zi_pilot = None
+            self._zi_guard = None
             self.rs_mono = LinearResampler(audio_rate, self.audio_fs)
             self.rs_lmr = LinearResampler(audio_rate, self.audio_fs)
             # 19 kHz pilot -> analytic pilot -> squared -> 38 kHz subcarrier.
@@ -727,18 +728,22 @@ class Demodulator:
             # is drift free: any pilot frequency error is doubled coherently.
             self.nco_pilot = Nco(self.ch_rate, 19_000.0)
             self.nco_sub = Nco(self.ch_rate, -38_000.0)
-            self.pilot_lpf = lowpass(self.ch_rate, 300.0, order=2)
+            self.pilot_lpf = lowpass(self.ch_rate, 80.0, order=2)
+            self.nco_guard = Nco(self.ch_rate, 21_000.0)
+            self.guard_lpf = lowpass(self.ch_rate, 500.0, order=2)
             self._pilot_amp = 0.0
+            self._guard_power = 0.0
             self._last_sample = np.complex64(0.0)
             self._have_last = False
             self.stereo = False
 
         elif mode == "NFM":
-            self._audio_cutoff = min(0.42 * bw, 4500.0)
+            self._audio_cutoff = min(0.32 * bw, 3500.0)
             self.audio_lpf = lowpass(self.ch_rate, self._audio_cutoff, order=4)
             # NFM de-emphasis is applied at the audio rate (after resampling)
             self.deemph = self._deemph_sos(self.audio_fs, 300e-6)
-            self.audio_agc = AudioAgc(target=0.5, attack=0.6, release=0.995)
+            self.dcblock = DcBlocker(self.ch_rate, 20.0)
+            self.audio_agc = AudioAgc(target=0.5, attack=0.6, release=0.995, max_gain=4.0)
             self._zi_deemph_on = True
             self.resampler = LinearResampler(audio_rate, self.audio_fs)
             self._last_sample = np.complex64(0.0)
@@ -895,12 +900,21 @@ class Demodulator:
 
             if mode == "NFM":
                 audio = disc * (ch_rate / (2.0 * np.pi)) / max(0.6 * self.bw, 1000.0)
-                audio = self._audio_chain(audio)
-                if getattr(self, "_zi_deemph_on", False):
+                audio = self.dcblock.process(audio)
+                if self.audio_lpf is not None and audio.size:
+                    audio = self._sos(self.audio_lpf, audio, "_zi_audio")
+                if audio.size and self.audio_decim > 1:
+                    audio = audio[:: self.audio_decim]
+                if self.resampler is not None and audio.size:
+                    audio = self.resampler.process(audio)
+                if getattr(self, "_zi_deemph_on", False) and audio.size:
                     audio = self._sos(self.deemph, audio.astype(np.float32),
                                       "_zi_deemph")
+                if self.audio_agc is not None and audio.size:
+                    audio = self.audio_agc.process(audio)
             else:
                 mpx = disc * (ch_rate / (2.0 * np.pi)) / 75_000.0
+                mpx = self.dcblock.process(mpx)
                 audio = self._wfm(mpx.astype(np.float32))
 
         else:  # RAW: filtered IQ at audio_fs as an (n, 2) stereo block
@@ -1052,8 +1066,23 @@ class Demodulator:
         power = float(np.mean(np.square(probe.real) + np.square(probe.imag))) + 1e-12
         amp = float(np.sqrt(power))
         self._pilot_amp = 0.9 * self._pilot_amp + 0.1 * amp
-        stereo = self._pilot_amp > 0.006
+
+        # guard band at 21 kHz (between 19 kHz pilot and 23 kHz L-R): estimates
+        # the true FM noise floor so pure static never triggers stereo
+        g21 = self.nco_guard.process(mpx)
+        g_lp = self._sos(self.guard_lpf, g21, "_zi_guard", complex_zi=True)
+        g_probe = g_lp[::8]
+        g_power = float(np.mean(np.square(g_probe.real) + np.square(g_probe.imag))) * (80.0 / 500.0)
+        self._guard_power = (
+            g_power if self._guard_power <= 0.0
+            else 0.9 * self._guard_power + 0.1 * g_power
+        )
+        pilot_snr = (self._pilot_amp * self._pilot_amp) / max(self._guard_power, 1e-12)
+        stereo = (self._pilot_amp > 0.010) and (pilot_snr > 16.0)
         self.stereo = stereo
+        # smooth stereo blend: full separation when pilot SNR >= ~24 dB,
+        # gradually narrows L-R on noisy signals to keep 38 kHz hiss low
+        blend = float(np.clip((pilot_snr - 16.0) / 500.0, 0.0, 1.0)) ** 0.5
 
         # ---- L+R and L-R -------------------------------------------------
         mono = self._sos(self.mono_lpf, mpx, "_zi_mono")
@@ -1080,9 +1109,10 @@ class Demodulator:
             k = min(mono.size, lmr.size)
             if k == 0:
                 return np.zeros(0, dtype=np.float32)
+            lmr_s = lmr[:k] * np.float32(blend)
             out = np.empty((k, 2), dtype=np.float32)
-            out[:, 0] = 0.5 * (mono[:k] + lmr[:k])
-            out[:, 1] = 0.5 * (mono[:k] - lmr[:k])
+            out[:, 0] = 0.5 * (mono[:k] + lmr_s)
+            out[:, 1] = 0.5 * (mono[:k] - lmr_s)
         elif self.stereo_enabled:
             out = np.repeat(mono[:, None], 2, axis=1)
         else:
