@@ -99,7 +99,8 @@
             demodModeSelect.onchange();
         }
         const list = (typeof bwPresets !== 'undefined' && bwPresets[demodModeSelect.value]) || [];
-        if (p.bw && list.includes(p.bw) && Math.round(demodBw) !== p.bw) {
+        const opt = demodBwSelect.options && [...demodBwSelect.options].find(o => Number(o.value) === p.bw);
+        if (p.bw && list.includes(p.bw) && (!opt || !opt.disabled) && Math.round(demodBw) !== p.bw) {
             demodBwSelect.value = String(p.bw);
             demodBwSelect.onchange();
         }

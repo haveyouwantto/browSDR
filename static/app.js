@@ -210,9 +210,13 @@ function bwLabel(bw) {
     return (bw % 1000 ? k.toFixed(1) : k.toFixed(0)) + 'k';
 }
 
-/** Step the filter bandwidth through the presets of the current mode. */
+/** Step the filter bandwidth through the enabled presets of the current mode. */
 function stepBw(dir) {
-    const list = bwPresets[demodModeSelect.value] || [];
+    const mode = demodModeSelect.value;
+    const all = bwPresets[mode] || [];
+    const maxRate = mode === 'RAW' ? getBrowserAudioRate() : null;
+    const usable = maxRate ? all.filter(bw => bw <= maxRate) : all;
+    const list = usable.length ? usable : (all.length ? [all[0]] : []);
     if (!list.length) return;
     const cur = Math.round(demodBw);
     let i = list.indexOf(cur);
@@ -1580,16 +1584,34 @@ if (stickyTuningCheckbox) {
     };
 }
 
+let browserAudioRate = null;
+
+function getBrowserAudioRate() {
+    if (browserAudioRate) return browserAudioRate;
+    const AudioCtx = (typeof window !== 'undefined') && (window.AudioContext || window.webkitAudioContext);
+    if (!AudioCtx) return null;
+    try {
+        const tmp = new AudioCtx();
+        if (tmp && tmp.sampleRate > 0) browserAudioRate = tmp.sampleRate;
+        if (tmp && typeof tmp.close === 'function') tmp.close().catch(() => {});
+    } catch (e) { /* ignore */ }
+    return browserAudioRate;
+}
+
 function updateBwOptions(mode, keep) {
     const list = bwPresets[mode] || [9000];
+    const maxRate = mode === 'RAW' ? getBrowserAudioRate() : null;
+    const usable = maxRate ? list.filter(bw => bw <= maxRate) : list;
+    const allowed = usable.length ? usable : [list[0]];
     demodBwSelect.innerHTML = '';
     list.forEach(bw => {
         const opt = document.createElement('option');
         opt.value = bw;
         opt.innerText = bw >= 1000 ? (bw / 1000) + ' kHz' : bw + ' Hz';
+        if (maxRate && bw > maxRate) opt.disabled = true;
         demodBwSelect.appendChild(opt);
     });
-    const def = (keep && list.includes(keep)) ? keep : list[Math.floor(list.length / 2)];
+    const def = (keep && allowed.includes(keep)) ? keep : allowed[Math.floor(allowed.length / 2)];
     demodBwSelect.value = def;
     demodBw = def;
 }
@@ -2292,13 +2314,18 @@ async function startAudioPCM() {
         const isS16 = fmt !== 'f32le';
         const FRAME_BYTES = isS16 ? 4 : 8; // 2 channels * (int16 or float32)
 
-        try {
-            pcmCtx = new AudioCtx({ sampleRate: Math.min(streamRate, 192000) });
-        } catch (e) {
-            pcmCtx = new AudioCtx();
-        }
+        pcmCtx = new AudioCtx();
+        if (pcmCtx.sampleRate > 0) browserAudioRate = pcmCtx.sampleRate;
         if (pcmCtx.state === 'suspended') {
             await pcmCtx.resume().catch(() => {});
+        }
+        if (demodModeSelect && demodModeSelect.value === 'RAW') {
+            const prevBw = demodBw;
+            updateBwOptions('RAW', demodBw);
+            if (demodBw !== prevBw) {
+                updateControl({ demod_bw: demodBw });
+                updateDisplay();
+            }
         }
         pcmGain = pcmCtx.createGain();
         pcmGain.gain.setValueAtTime(outputMuted ? 0 : outputVolume, pcmCtx.currentTime);
@@ -2575,6 +2602,9 @@ setInterval(async () => {
         }
         if (s.mode === 'WFM') {
             stereoIndicator.innerText = `Stereo: ${s.stereo ? 'locked' : 'mono'} (pilot ${s.pilot.toFixed(3)})`;
+        } else if (s.mode === 'RAW') {
+            const fsK = Math.round((s.audio_fs || 48000) / 1000);
+            stereoIndicator.innerText = `Mode: RAW ${fsK} kS/s s16`;
         } else {
             stereoIndicator.innerText = `Mode: ${s.mode} ${s.bw >= 1000 ? (s.bw / 1000) + 'k' : s.bw + 'Hz'}`;
         }
