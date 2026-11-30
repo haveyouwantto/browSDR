@@ -26,6 +26,18 @@ const sctx = scaleCanvas.getContext('2d');
 const BAND_PLAN_DATA = (typeof BAND_PLAN !== 'undefined') ? BAND_PLAN : [];
 const BAND_COLORS = (typeof BAND_TYPE_COLORS !== 'undefined') ? BAND_TYPE_COLORS : {};
 let bandRibbonView = null;
+//: one frequency label (and grid line) per this many CSS pixels
+const TICK_PX = 100;
+//: scale canvas = band ribbon (lanes) on top, ticks and labels below
+const RIBBON_LANES = 2;
+const LANE_H = 11;
+const RIBBON_H = RIBBON_LANES * (LANE_H + 1) - 1;
+const SCALE_H = RIBBON_H + 24;
+const BAND_AUTO_MODE_KEY = 'browSDR.bandAutoMode';
+let bandAutoMode = true;
+try { bandAutoMode = localStorage.getItem(BAND_AUTO_MODE_KEY) !== '0'; } catch (e) { /* ignore */ }
+let ribbonLayout = [];
+const bandTip = document.getElementById('band-tip');
 
 // double buffered waterfall: blitting a canvas onto itself every frame is slow
 const wfBuffer = document.createElement('canvas');
@@ -150,6 +162,9 @@ const tuneDial = document.getElementById('tune-dial');
 
 const FAB_MODES = ['AM', 'USB', 'LSB', 'CW', 'NFM', 'WFM'];
 let fabOpen = false;
+//: desktop: the panel lives in the top bar and is always open; mobile: popup
+let fabDocked = false;
+let fabDockInit = false;
 let fabDigits = '';
 let fabRepeatDelay = null;
 let fabRepeatTimer = null;
@@ -161,6 +176,17 @@ function setFabOpen(open) {
     fabToggle.classList.toggle('open', open);
     fabToggle.setAttribute('aria-expanded', String(open));
     if (open) renderFab(true);
+}
+
+function syncFabDock() {
+    const mq = (typeof window.matchMedia === 'function')
+        ? window.matchMedia('(min-width: 769px)') : null;
+    const docked = mq ? mq.matches : true;
+    if (fabDockInit && docked === fabDocked) return;
+    fabDockInit = true;
+    fabDocked = docked;
+    fabWrap.classList.toggle('docked', docked);
+    setFabOpen(docked);
 }
 
 fabToggle.addEventListener('click', () => setFabOpen(!fabOpen));
@@ -196,12 +222,12 @@ function stepBw(dir) {
 }
 
 document.addEventListener('pointerdown', (e) => {
-    if (!fabOpen) return;
+    if (!fabOpen || fabDocked) return;
     if (fabWrap && fabWrap.contains(e.target)) return;
     setFabOpen(false);
 });
 document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && fabOpen) setFabOpen(false);
+    if (e.key === 'Escape' && fabOpen && !fabDocked) setFabOpen(false);
 });
 
 /** 12 digit dial: one column per power of ten. */
@@ -401,6 +427,7 @@ function getNiceInterval(span, targetTicks) {
 /* ---------------------------------------------------------------- canvas */
 
 function resizeCanvas() {
+    syncFabDock();
     const dpi = window.devicePixelRatio || 1;
 
     const wfW = Math.max(1, Math.round(canvas.clientWidth * dpi));
@@ -426,9 +453,9 @@ function resizeCanvas() {
         tctx.setTransform(dpi, 0, 0, dpi, 0, 0);
     }
 
-    scaleCanvas.style.height = '25px';
+    scaleCanvas.style.height = SCALE_H + 'px';
     scaleCanvas.width = Math.max(1, Math.round(scaleCanvas.clientWidth * dpi));
-    scaleCanvas.height = Math.max(1, Math.round(25 * dpi));
+    scaleCanvas.height = Math.max(1, Math.round(SCALE_H * dpi));
     sctx.setTransform(dpi, 0, 0, dpi, 0, 0);
 
     if (sessionId) updateControl({ canvas_width: canvas.width });
@@ -694,11 +721,55 @@ function handleFFTPacket(packet) {
     smoothSpectrum(lastFFT);
     renderSpectrum(lastFFT);
     renderWaterfall(lastFFT);
+    updateLevel(lastFFT);
 
     if (!firstFFTTime) firstFFTTime = Date.now();
     if (!autoRangeDone && Date.now() - firstFFTTime > 2000) {
         triggerAutoRange(specSmooth || lastFFT);
         autoRangeDone = true;
+    }
+}
+
+/* ------------------------------------------------------- level readout */
+
+const levelBar = document.getElementById('level-bar');
+const levelText = document.getElementById('level-text');
+let levelTs = 0;
+let levelDb = -200;
+
+/** RF edges (Hz) of the demodulator filter, as drawn on the spectrum. */
+function passbandEdges() {
+    const mode = demodModeSelect.value;
+    if (mode === 'USB') return [demodFreq, demodFreq + demodBw];
+    if (mode === 'LSB') return [demodFreq - demodBw, demodFreq];
+    return [demodFreq - demodBw / 2, demodFreq + demodBw / 2];
+}
+
+/** Peak level inside the passband (fast attack, slow decay), 10 updates/s. */
+function updateLevel(fft) {
+    const now = performance.now();
+    if (now - levelTs < 100) return;
+    levelTs = now;
+    if (!fft || !fft.length || !(actualSpan > 0)) return;
+    const n = fft.length;
+    const [lo, hi] = passbandEdges();
+    const start = centerFreq - actualSpan / 2;
+    let i0 = Math.floor((lo - start) / actualSpan * n);
+    let i1 = Math.ceil((hi - start) / actualSpan * n);
+    if (i1 < 0 || i0 > n - 1) {                 // passband not in the view
+        if (levelText) levelText.textContent = '--';
+        if (levelBar) levelBar.style.width = '0%';
+        return;
+    }
+    i0 = Math.max(0, i0);
+    i1 = Math.max(i0, Math.min(n - 1, i1));
+    let peak = -Infinity;
+    for (let i = i0; i <= i1; i++) if (fft[i] > peak) peak = fft[i];
+    levelDb = (peak > levelDb || levelDb < -150) ? peak : levelDb + (peak - levelDb) * 0.25;
+    if (levelText) levelText.textContent = `${levelDb.toFixed(0)} dB`;
+    if (levelBar) {
+        const frac = Math.min(1, Math.max(0, (levelDb - fftMin) / Math.max(1, fftMax - fftMin)));
+        levelBar.style.width = (frac * 100).toFixed(0) + '%';
     }
 }
 
@@ -883,15 +954,14 @@ function redrawWaterfall() {
 
 function drawFrequencyScale() {
     const wLogical = scaleCanvas.clientWidth;
-    const hLogical = scaleCanvas.clientHeight;
-    sctx.clearRect(0, 0, wLogical, hLogical);
+    sctx.clearRect(0, 0, wLogical, SCALE_H);
     sctx.fillStyle = '#0f1115';
-    sctx.fillRect(0, 0, wLogical, hLogical);
+    sctx.fillRect(0, 0, wLogical, SCALE_H);
 
-    drawBandPlanOverlay(wLogical, hLogical);
+    drawBandRibbon(wLogical);
 
-    // 25 px scale layout: band names (top), ticks, frequency labels
-    const y0 = 9;
+    // ticks and frequency labels below the ribbon
+    const y0 = RIBBON_H + 4;
     sctx.strokeStyle = '#4b5563';
     sctx.fillStyle = '#94a3b8';
     sctx.font = '10px "JetBrains Mono", monospace';
@@ -900,7 +970,7 @@ function drawFrequencyScale() {
     const span = actualSpan;
     const startFreq = centerFreq - span / 2;
     const endFreq = centerFreq + span / 2;
-    const targetTicks = Math.max(4, Math.floor(wLogical / 70));
+    const targetTicks = Math.max(3, Math.floor(wLogical / TICK_PX));
     const interval = getNiceInterval(span, targetTicks);
     const firstTick = Math.ceil(startFreq / interval) * interval;
 
@@ -910,97 +980,80 @@ function drawFrequencyScale() {
     sctx.stroke();
 
     for (let f = firstTick; f <= endFreq; f += interval) {
+        if (f < 0) continue;                       // below 0 Hz is only an alias
         const x = ((f - startFreq) / span) * wLogical;
         if (x < -10 || x > wLogical + 10) continue;
         sctx.beginPath();
         sctx.moveTo(x, y0);
         sctx.lineTo(x, y0 + 4);
         sctx.stroke();
-        sctx.fillText(formatFreq(f), x, 23);
+        sctx.fillText(formatFreq(f), x, y0 + 16);
     }
 }
 
 /* ---------------------------------------------------------- band plan */
 
+
 function bandColor(type) {
     return BAND_COLORS[type] || BAND_COLORS.other || '#64748b';
 }
 
-/** Compact frequency label for the band-plan tooltip (GHz/MHz/kHz). */
-function formatBandFreq(hz) {
-    if (hz >= 1e9) {
-        const g = hz / 1e9;
-        return (g >= 10 ? g.toFixed(1) : g.toFixed(3))
-            .replace(/\.?0+$/, '') + ' GHz';
-    }
-    if (hz >= 1e6) {
-        return (hz / 1e6).toFixed(3).replace(/\.?0+$/, '') + ' MHz';
-    }
-    if (hz >= 1e3) {
-        return (hz / 1e3).toFixed(1).replace(/\.?0+$/, '') + ' kHz';
-    }
-    return Math.round(hz) + ' Hz';
+function setBandAutoMode(on) {
+    bandAutoMode = !!on;
+    try { localStorage.setItem(BAND_AUTO_MODE_KEY, on ? '1' : '0'); } catch (e) { /* ignore */ }
 }
 
-function formatBandRange(lo, hi) {
-    return `${formatBandFreq(lo)} – ${formatBandFreq(hi)}`;
-}
-
-/** Narrowest allocation containing ``freq`` (more specific wins). */
-function findBandPlan(freq) {
-    let best = null;
-    for (const band of BAND_PLAN_DATA) {
-        if (freq < band.lo || freq > band.hi) continue;
-        if (!best || (band.hi - band.lo) < (best.hi - best.lo)) best = band;
-    }
-    return best;
-}
-
-/** Draw the band plan as a translucent overlay behind the frequency scale. */
-function drawBandPlanOverlay(w, h) {
+/** Draw the allocations as lanes: every bar has its own row, nothing overprints. */
+function drawBandRibbon(w) {
     const span = actualSpan;
-    if (!span) return;
+    if (!span || typeof layoutBandLanes !== 'function') { ribbonLayout = []; return; }
     const start = centerFreq - span / 2;
-    const end = centerFreq + span / 2;
     bandRibbonView = { start, span, width: w };
+    ribbonLayout = layoutBandLanes(start, start + span, w, RIBBON_LANES, BAND_PLAN_DATA);
 
-    const visible = BAND_PLAN_DATA
-        .filter(b => b.hi >= start && b.lo <= end)
-        .sort((a, b) => (b.hi - b.lo) - (a.hi - a.lo) || a.lo - b.lo);
-
-    for (const band of visible) {
-        const x1 = Math.max(0, ((Math.max(band.lo, start) - start) / span) * w);
-        const x2 = Math.min(w, ((Math.min(band.hi, end) - start) / span) * w);
-        const bw = x2 - x1;
-        if (bw < 0.5) continue;
-        sctx.globalAlpha = 0.22;
-        sctx.fillStyle = bandColor(band.type);
-        sctx.fillRect(x1, 0, bw, h);
+    sctx.font = '9px "JetBrains Mono", monospace';
+    sctx.textAlign = 'center';
+    sctx.textBaseline = 'middle';
+    const measure = (t) => (sctx.measureText ? sctx.measureText(t).width : 0) || 0;
+    for (const it of ribbonLayout) {
+        const y = it.lane * (LANE_H + 1);
+        const bw = it.x2 - it.x1;
+        const col = bandColor(it.band.type);
+        sctx.globalAlpha = 0.28;
+        sctx.fillStyle = col;
+        sctx.fillRect(it.x1, y, bw, LANE_H);
         sctx.globalAlpha = 1;
-
-        // restore the allocation name, drawn inside the translucent band
-        if (bw > 18) {
-            sctx.save();
-            sctx.beginPath();
-            sctx.rect(x1, 0, bw, h);
-            sctx.clip();
-            sctx.font = '8px "JetBrains Mono", monospace';
-            sctx.textAlign = 'center';
-            sctx.textBaseline = 'alphabetic';
-            const metrics = sctx.measureText ? sctx.measureText(band.name) : null;
-            const tw = (metrics && typeof metrics.width === 'number') ? metrics.width : 0;
-            if (tw + 4 < bw) {
-                const cx = (x1 + x2) / 2;
-                sctx.lineWidth = 2.5;
-                sctx.strokeStyle = '#0b0f14';
-                sctx.strokeText(band.name, cx, 8);
-                sctx.fillStyle = '#e5e7eb';
-                sctx.fillText(band.name, cx, 8);
+        // solid edge caps: where a bar is cut off by the view they are left out
+        if (!it.clippedL) sctx.fillRect(it.x1, y, 2, LANE_H);
+        if (!it.clippedR) sctx.fillRect(it.x2 - 2, y, 2, LANE_H);
+        if (bw > 22) {
+            const label = fitBandLabel(it.band, bw - 8, measure);
+            if (label) {
+                sctx.fillStyle = '#f1f5f9';
+                sctx.fillText(label, (it.x1 + it.x2) / 2, y + LANE_H / 2 + 0.5);
             }
-            sctx.restore();
         }
     }
-    sctx.globalAlpha = 1;
+    sctx.textBaseline = 'alphabetic';
+}
+
+/** Mode / filter suggested by the most specific allocation at ``freq``. */
+function bandHintAt(freq) {
+    if (typeof bandsAt !== 'function') return null;
+    return bandsAt(freq, BAND_PLAN_DATA).find(b => b.mode) || null;
+}
+
+function applyBandHint(band) {
+    if (!band || !band.mode) return;
+    if (demodModeSelect.value !== band.mode) {
+        demodModeSelect.value = band.mode;
+        demodModeSelect.onchange();
+    }
+    const list = bwPresets[band.mode] || [];
+    if (band.bw && list.includes(band.bw) && Math.round(demodBw) !== band.bw) {
+        demodBwSelect.value = String(band.bw);
+        demodBwSelect.onchange();
+    }
 }
 
 function bandRibbonFreq(event) {
@@ -1011,24 +1064,77 @@ function bandRibbonFreq(event) {
     return bandRibbonView.start + (x / rect.width) * bandRibbonView.span;
 }
 
+/** True when the pointer is in the band ribbon (above the tick marks). */
+function inRibbon(event) {
+    const rect = scaleCanvas.getBoundingClientRect();
+    return (event.clientY - rect.top) < RIBBON_H + 3;
+}
+
+function showBandTip(event, freq) {
+    if (!bandTip || typeof bandsAt !== 'function') return;
+    const list = bandsAt(freq, BAND_PLAN_DATA);
+    if (!list.length) { bandTip.hidden = true; return; }
+    bandTip.innerHTML = '';
+    const head = document.createElement('div');
+    head.className = 'tip-freq';
+    head.textContent = formatBandFreq(freq);
+    bandTip.appendChild(head);
+    for (const b of list.slice(0, 5)) {
+        const row = document.createElement('div');
+        row.className = 'tip-row';
+        const dot = document.createElement('span');
+        dot.className = 'tip-dot';
+        dot.style.background = bandColor(b.type);
+        const text = document.createElement('span');
+        text.textContent = `${b.name} · ${formatBandFreq(b.lo)} – ${formatBandFreq(b.hi)}`
+            + (b.mode ? ` · ${b.mode}` : '') + (b.note ? ` · ${b.note}` : '');
+        row.appendChild(dot);
+        row.appendChild(text);
+        bandTip.appendChild(row);
+    }
+    bandTip.hidden = false;
+    const x = Math.min(event.clientX + 14, (window.innerWidth || 1200) - 330);
+    bandTip.style.left = Math.max(4, x) + 'px';
+    bandTip.style.top = (event.clientY + 18) + 'px';
+}
+
+function hideBandTip() {
+    if (bandTip) bandTip.hidden = true;
+}
+
 scaleCanvas.addEventListener('mousemove', (event) => {
     const freq = bandRibbonFreq(event);
     if (freq === null) return;
-    const band = findBandPlan(freq);
-    scaleCanvas.style.cursor = band ? 'pointer' : 'crosshair';
-    scaleCanvas.title = band
-        ? `${band.name} · ${band.type} · ${formatBandRange(band.lo, band.hi)}`
-        : '';
+    if (inRibbon(event)) {
+        const hit = typeof bandsAt === 'function' && bandsAt(freq, BAND_PLAN_DATA).length > 0;
+        scaleCanvas.style.cursor = hit ? 'pointer' : 'crosshair';
+        showBandTip(event, freq);
+    } else {
+        scaleCanvas.style.cursor = 'crosshair';
+        hideBandTip();
+    }
 });
 
 scaleCanvas.addEventListener('mouseleave', () => {
-    scaleCanvas.title = '';
+    hideBandTip();
     scaleCanvas.style.cursor = '';
 });
 
 scaleCanvas.addEventListener('click', (event) => {
     const freq = bandRibbonFreq(event);
-    if (freq !== null) setDemodFreq(snapTuneFreq(freq));
+    if (freq === null) return;
+    if (bandAutoMode && inRibbon(event)) applyBandHint(bandHintAt(freq));
+    setDemodFreq(snapTuneFreq(freq));
+});
+
+/** Double click on a bar: zoom the view to that allocation. */
+scaleCanvas.addEventListener('dblclick', (event) => {
+    const freq = bandRibbonFreq(event);
+    if (freq === null || !inRibbon(event) || typeof bandsAt !== 'function') return;
+    const band = bandsAt(freq, BAND_PLAN_DATA)[0];
+    if (!band) return;
+    const span = Math.min(sampleRate, Math.max((band.hi - band.lo) * 1.1, 20000));
+    applyView(span, (band.lo + band.hi) / 2);
 });
 
 scaleCanvas.addEventListener('wheel', (event) => {
@@ -1046,12 +1152,13 @@ function renderSpectrum(fft) {
     const endFreq = centerFreq + span / 2;
 
     // frequency grid
-    const targetFTicks = Math.max(4, Math.floor(wLogical / 70));
+    const targetFTicks = Math.max(3, Math.floor(wLogical / TICK_PX));
     const fInterval = getNiceInterval(span, targetFTicks);
     const firstFTick = Math.ceil(startFreq / fInterval) * fInterval;
     tctx.strokeStyle = 'rgba(107, 107, 107, 0.6)';
     tctx.lineWidth = 1;
     for (let f = firstFTick; f <= endFreq; f += fInterval) {
+        if (f < 0) continue;
         const x = ((f - startFreq) / span) * wLogical;
         tctx.beginPath();
         tctx.moveTo(x, 0);
@@ -1984,6 +2091,7 @@ if (overlay) overlay.onclick = closeSidebar;
 
 updateBwOptions('AM');
 buildDial();
+syncFabDock();
 // show the sticky step immediately; register() re-applies it for the
 // actual hardware frequency once the session is known
 applyStickyStep(true);
@@ -1997,10 +2105,11 @@ setInterval(async () => {
         const st = await api('/api/status');
         if (st.error) console.warn('SDR error:', st.error);
         if (st.sample_rate && Math.abs(st.sample_rate - sampleRate) > 1) applyStatus(st);
+        if (typeof browsdrUi !== 'undefined') browsdrUi.onStatus(st);
     } catch (e) {
-        /* ignore */
+        if (typeof browsdrUi !== 'undefined') browsdrUi.onStatus(null);
     }
-}, 3000);
+}, 2000);
 
 // per-session status (demodulator state / stereo lock)
 setInterval(async () => {

@@ -5,6 +5,7 @@ int16 dB*10) but the encoding itself is now vectorised.
 """
 
 import asyncio
+import re
 import json
 import os
 import struct
@@ -106,10 +107,32 @@ async def shutdown_event() -> None:
 # ---------------------------------------------------------------------------
 
 
+_index_cache: dict = {"stamp": None, "html": ""}
+
+
+def _static_stamp() -> int:
+    """Newest modification time (ms) of anything under static/."""
+    newest = 0
+    for name in os.listdir("static"):
+        try:
+            newest = max(newest, int(os.stat(os.path.join("static", name)).st_mtime * 1000))
+        except OSError:
+            pass
+    return newest
+
+
 @app.get("/")
 async def get_index() -> Response:
-    with open("static/index.html", "r", encoding="utf-8") as fh:
-        return Response(content=fh.read(), media_type="text/html")
+    """index.html, cached; ``?v=...`` on assets follows the files' mtime so a
+    changed script or stylesheet is never served stale (no manual version bump)."""
+    stamp = _static_stamp()
+    if _index_cache["stamp"] != stamp:
+        with open("static/index.html", "r", encoding="utf-8") as fh:
+            html = fh.read()
+        _index_cache["html"] = re.sub(r"\?v=[\w.-]+", f"?v={stamp}", html)
+        _index_cache["stamp"] = stamp
+    return Response(content=_index_cache["html"], media_type="text/html",
+                    headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/register")

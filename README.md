@@ -134,7 +134,8 @@ To go back to OpenWebRX: disable/stop `browsdr`, then enable/start
     "bandwidth": 0,                     // 0 = driver default
     "frequency_correction": 0,          // ppm
     "buffer_seconds": 1.5,              // ring buffer depth
-    "dsp_threads": 3,
+    "dsp_threads": 3,                   // audio worker threads
+    "fft_threads": 2,                   // spectrum worker threads (separate pool)
     "auto_retune": true,                // recentre the hardware when the filter
                                         // no longer fits the analog bandwidth
     "auto_retune_offset": 0.125,        // where the channel lands after a retune,
@@ -282,6 +283,27 @@ The data lives in `static/bandplan.js`.  It deliberately includes allocations
 beyond the current SDR's tuning range - 2.4 GHz, 5/6 GHz, 10 GHz, 24/47/60 GHz
 and the 122/245 GHz ISM slots - so the plan also works with future hardware.
 
+## Interface
+
+* **Header** (one line at every width): panels button, connection chip, tuning
+  dial, mode buttons (from 1100 px up), the AUDIO button and a **⋮ menu** on the
+  right.  The menu holds filter bandwidth, auto-scale, gain, volume, the level
+  meter, "save frequency" and the shortcut list; below 1100 px it also holds the
+  mode buttons.  On phones the dial, modes and filter open from the floating
+  button instead.
+* **Side panel** (`S` hides it): *Tune*, *Memory* (bookmarks, most used, recent) and
+  *Quick bands* are open by default; *Display*, *Audio* and *Hardware* (rarely
+  changed) are collapsed.  Open/closed state is remembered.
+* **Memory**: `B` saves the current frequency with its mode and filter.  A
+  frequency you stay on for 3 s becomes *recent* and counts towards *most used*.
+  Bookmarks can be exported/imported as JSON.  Everything is stored in the browser.
+* **Band ribbon** above the frequency scale: allocations are packed into lanes
+  (nothing overprints), hover lists every allocation at the cursor, click tunes
+  (and, with "Band click sets mode", selects the mode the band normally uses),
+  double-click zooms to the band.  Data and layout code: `static/bandplan.js`.
+* **Keys**: arrows tune, `[` `]` filter, `1`-`6` mode, `Space` audio, `M` mute,
+  `A` auto-scale, `B` bookmark, `F` type a frequency, `?` help.
+
 ## Hot plug
 
 The device does not have to be present when the server starts, and it may
@@ -369,6 +391,12 @@ git (see `.gitignore`) - it is development material only.
 
 # worker: hot plug, session keep-alive, auto recentring (fake device)
 .venv/bin/python tests/test_worker.py
+
+# band plan data + ribbon layout
+node tests/test_bandplan.js
+
+# real browser against a synthetic radio (pip install playwright; playwright install chromium)
+.venv/bin/python tests/ui_e2e.py
 
 # headless check of the waterfall zoom/pinch/dB-range gesture math (needs node)
 node tests/test_gestures.js

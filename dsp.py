@@ -1134,21 +1134,40 @@ class SpectrumAnalyzer:
 
     def __init__(self, fs: float):
         self.fs = float(fs)
-        self._tables: Dict[Tuple[int, float], np.ndarray] = {}
         self._windows: Dict[int, np.ndarray] = {}
         self._decimators: Dict[int, Decimator] = {}
 
-    def _time_table(self, n: int, freq: float) -> np.ndarray:
-        key = (n, round(freq, 1))
-        table = self._tables.get(key)
-        if table is None:
-            if len(self._tables) > 12:
-                self._tables.clear()
-            table = np.exp(
-                -2j * np.pi * freq * np.arange(n, dtype=np.float64) / self.fs
+    def _mix(self, seg: np.ndarray, freq: float) -> np.ndarray:
+        """``seg * exp(-2j*pi*freq*k/fs)`` without building an n-point table.
+
+        Dragging the view changes ``freq`` on every frame, which made a cached
+        table useless: each frame evaluated up to 2M complex exponentials
+        (tens of ms) and parked 16 MB per entry.  The rotation factors split as
+        exp(-j w (a*B + b)) = exp(-j w a B) * exp(-j w b): two tables of about
+        sqrt(n) entries and two broadcast multiplies, no per-sample exp.
+        """
+        n = seg.size
+        if abs(freq) < 1e-3:
+            return seg
+        block = 1 << max(1, (n.bit_length() - 1) // 2)        # ~ sqrt(n)
+        rows = n // block
+        w = -2.0 * np.pi * freq / self.fs
+        fine = np.exp(1j * w * np.arange(block, dtype=np.float64)).astype(np.complex64)
+        out = np.empty(n, dtype=np.complex64)
+        if rows:
+            coarse = np.exp(
+                1j * w * block * np.arange(rows + 1, dtype=np.float64)
             ).astype(np.complex64)
-            self._tables[key] = table
-        return table
+            head = out[: rows * block].reshape(rows, block)
+            np.multiply(seg[: rows * block].reshape(rows, block), fine, out=head)
+            np.multiply(head, coarse[:rows, None], out=head)
+            tail_phase = coarse[rows]
+        else:
+            tail_phase = np.complex64(1.0)
+        rest = n - rows * block
+        if rest:
+            out[rows * block:] = seg[rows * block:] * (fine[:rest] * tail_phase)
+        return out
 
     def _window(self, n: int) -> np.ndarray:
         w = self._windows.get(n)
@@ -1213,7 +1232,7 @@ class SpectrumAnalyzer:
             n_fft = max(width, n_in // dec)
         n_in = dec * n_fft
 
-        mix = segment[-n_in:] * self._time_table(n_in, f_offset)
+        mix = self._mix(segment[-n_in:], f_offset)
         if dec > 1:
             y = self._decimator(dec).process(mix, stateful=False)
             if y.size < n_fft:

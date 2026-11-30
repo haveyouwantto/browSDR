@@ -1,5 +1,48 @@
 # Changes
 
+## Round 3c - strictly one-line header
+- The header never wraps: panels button, status chip, dial, modes, AUDIO and a
+  right-hand popup menu (⋮).  Filter, auto-scale, gain, volume, level, save and
+  shortcuts moved into the menu; below 1100 px the mode buttons move there too,
+  on phones everything tune-related stays in the floating sheet.  The same DOM
+  nodes are moved (ui.js `relayout`), nothing is duplicated.
+- Test: header height / overflow / wrapping checked at 10 widths from 390 to 2400 px.
+
+## Round 3b - flatter, lighter look
+- Header: from one tall dense block to a slim app bar (menu, name, status chip,
+  dial, audio, volume, bookmark, help) plus a thin control row (mode, filter,
+  auto-scale, gain, level); a single ~54 px row at 1760 px and wider.  The "TUNE"
+  label row is gone on desktop; audio and volume moved up next to the dial.
+- Material-style dark theme: tonal surfaces instead of gradients, no glows or
+  text shadows, segmented buttons for mode/filter, filled/tonal/text buttons,
+  outlined fields, divider-separated panels, assist chips, snackbar toasts,
+  rich tooltip, tonal FAB on phones.  Shadows only on things that float.
+- Icons are plain Material paths instead of stroked line art.
+
+## Round 3
+- **Frontend redesign** (`index.html`, `style.css`, new `ui.js`): receiver bar with
+  everything used constantly (dial, mode, filter, audio, gain, volume, level,
+  connection chip); rarely used settings (display, audio, hardware) are collapsed
+  panels with remembered state; phone layout with a floating tune sheet.
+  Bookmarks, most-used and recent frequencies, quick-band chips, keyboard
+  shortcuts, toasts for device loss/reconnect.
+- **Band plan fixed**: overlapping allocations are packed into lanes instead of
+  overprinting; labels fit or fall back to short names; tooltip lists every
+  allocation at the cursor; click can set the band's usual mode, double-click
+  zooms to the band.  Data corrected: marine VHF ended at 174 MHz (now 162.025),
+  airband split from VOR/ILS, 41 m/TV UHF/700 MHz ranges, NOAA weather, WX sats,
+  ADS-B, time signals, HF broadcast bands, GNSS L5, PMR446 and more.  No labels
+  or grid below 0 Hz.
+- **Performance**: spectrum mixer without a per-frame 2M-point `exp` table (about
+  5 ms instead of 60 ms, and no 16 MB cache entries); separate FFT and audio
+  thread pools so the waterfall cannot delay audio; Wiener denoiser created only
+  when used; idle sessions are collected every 30 s even if nobody polls status;
+  `index.html` is cached and `?v=` follows the files' mtime.
+- Fixed a NameError in the new index cache (found by the browser test).
+- Tests: `tests/test_bandplan.js`, `tests/ui_e2e.py` (real Chromium, synthetic radio,
+  hot plug, retune, keyboard, bookmarks, phone layout).
+
+
 ## Round 2
 - **Hot plug** (`sdr_worker.py`, `soapy.py`): works without a device at start, detects
   unplug (10 stream errors or 5 s without samples), closes the device safely,
@@ -52,3 +95,6 @@
 Auth for hardware/settings endpoints, session cap, SoapySDR memory frees,
 spectrum
 time-table cache, lifespan handlers, un-ignoring `tests/` in `.gitignore`.
+
+## Still open
+Auth for hardware/settings endpoints, session cap, SoapySDR memory frees (needs hardware to verify), lifespan handlers, un-ignoring `tests/` in `.gitignore`.

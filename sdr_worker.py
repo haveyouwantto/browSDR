@@ -441,12 +441,22 @@ class Client:
         #: server-side audio post-processing
         self.denoise = False
         self.denoise_strength = 1.0
-        self.denoiser = WienerDenoiser(AUDIO_FS)
+        self._denoiser: Optional[WienerDenoiser] = None   # built on first use
         self.audio_ptr = 0
         self.last_seen = time.time()
         self.audio_fs = AUDIO_FS
 
     _MODES = MODES
+
+    @property
+    def denoiser(self) -> WienerDenoiser:
+        if self._denoiser is None:
+            self._denoiser = WienerDenoiser(AUDIO_FS)
+        return self._denoiser
+
+    def reset_denoiser(self) -> None:
+        if self._denoiser is not None:
+            self._denoiser.reset()
 
     def update(self, **kwargs) -> None:
         """Apply session settings; unknown keys and bad values are ignored."""
@@ -459,7 +469,7 @@ class Client:
             kwargs.setdefault("demod_mode", kwargs["mode"])
         if "denoise" in kwargs and bool(kwargs["denoise"]) != self.denoise:
             # stale noise statistics must not leak into the new state
-            self.denoiser.reset()
+            self.reset_denoiser()
         for key, raw in kwargs.items():
             conv = self._SETTINGS.get(key)
             if conv is None:
@@ -532,10 +542,8 @@ class SDRWorker:
         self._cmd_lock = threading.Lock()
         self._stop = threading.Event()
         self._hw_thread: Optional[threading.Thread] = None
-        self._executor = ThreadPoolExecutor(
-            max_workers=int(self.config.get("dsp_threads", 3)),
-            thread_name_prefix="dsp",
-        )
+        self._executor = self._new_executor("dsp", "dsp_threads", 3)
+        self._fft_executor = self._new_executor("fft", "fft_threads", 2)
         self._hw_buf: Optional[np.ndarray] = None
         self.samples_seen = 0
         self.last_sample_time = 0.0
@@ -549,6 +557,7 @@ class SDRWorker:
         self._lost = threading.Event()   # set by the hardware thread
         self._sup_task: Optional[asyncio.Task] = None
         self._next_try = 0.0
+        self._next_gc = 0.0
         self._retry_delay = RECONNECT_MIN
         self._last_open_error: Optional[str] = None
 
@@ -559,6 +568,14 @@ class SDRWorker:
         self.retune_offset = float(self.config.get("auto_retune_offset", 0.125))
 
     # -- lifecycle --------------------------------------------------------
+    def _new_executor(self, name: str, key: str, default: int) -> ThreadPoolExecutor:
+        """Audio (real time) and spectrum frames get separate pools so a busy
+        waterfall can never delay the audio of any client."""
+        return ThreadPoolExecutor(
+            max_workers=max(1, int(self.config.get(key, default))),
+            thread_name_prefix=name,
+        )
+
     def _runtime_config(self) -> Dict[str, object]:
         """config.json merged with what the user changed at run time.
 
@@ -659,6 +676,7 @@ class SDRWorker:
     async def stop(self) -> None:
         await self._release_source()
         self._executor.shutdown(wait=False, cancel_futures=True)
+        self._fft_executor.shutdown(wait=False, cancel_futures=True)
 
     async def shutdown(self) -> None:
         """Final stop at application exit (also ends the reconnect poller)."""
@@ -680,10 +698,8 @@ class SDRWorker:
             await self.stop()
             if config is not None:
                 self.config = dict(config)
-            self._executor = ThreadPoolExecutor(
-                max_workers=int(self.config.get("dsp_threads", 3)),
-                thread_name_prefix="dsp",
-            )
+            self._executor = self._new_executor("dsp", "dsp_threads", 3)
+            self._fft_executor = self._new_executor("fft", "fft_threads", 2)
             self._lost.clear()
             ok = await self.start()
             if ok:
@@ -709,6 +725,10 @@ class SDRWorker:
         while not self._closing:
             try:
                 await asyncio.sleep(0.5)
+                now = time.monotonic()
+                if now >= self._next_gc:
+                    self._next_gc = now + 30.0
+                    self.drop_idle_clients()
                 if self._busy or self._closing:
                     continue
                 if self.source is not None and not self._lost.is_set():
@@ -822,7 +842,7 @@ class SDRWorker:
     def _rebind_client(self, client: Client) -> None:
         client.demod = Demodulator(self.sample_rate)
         client.spectrum = SpectrumAnalyzer(self.sample_rate)
-        client.denoiser.reset()
+        client.reset_denoiser()
         client.audio_ptr = self.ring.total
 
     def update_client(self, session_id: str, /, **kwargs) -> Client:
@@ -1055,7 +1075,7 @@ class SDRWorker:
         if not client.fft_enabled:
             return None
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._executor, self._compute_fft, client)
+        return await loop.run_in_executor(self._fft_executor, self._compute_fft, client)
 
     def _compute_fft(self, client: Client) -> Optional[Dict[str, object]]:
         width = int(max(64, min(client.canvas_width, 8192)))
@@ -1119,7 +1139,7 @@ class SDRWorker:
                     fs=self.sample_rate,
                 )
                 if rebuilt:
-                    client.denoiser.reset()
+                    client.reset_denoiser()
                 audio = client.demod.process(segment)
                 if client.denoise and client.demod.mode != "RAW":
                     audio = client.denoiser.process(
