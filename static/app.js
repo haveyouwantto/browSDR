@@ -1001,6 +1001,32 @@ async function startFFTStream() {
     connect();
 }
 
+function decodeSpectrumDb(binData, outBuf) {
+    if (!binData || binData.length < 2) return 0;
+    const view = new DataView(binData.buffer, binData.byteOffset, binData.byteLength);
+    const maxBins = outBuf.length;
+
+    let prev = view.getInt16(0, false);
+    outBuf[0] = prev / 10.0;
+    let count = 1;
+    let offset = 2;
+
+    while (offset < binData.length && count < maxBins) {
+        const b = binData[offset++];
+        let delta;
+        if (b < 128) {
+            delta = (b >= 64) ? b - 128 : b;
+        } else {
+            if (offset >= binData.length) break;
+            delta = ((b & 0x7F) << 8) | binData[offset++];
+            if (delta >= 0x4000) delta -= 0x8000;
+        }
+        prev += delta;
+        outBuf[count++] = prev / 10.0;
+    }
+    return count;
+}
+
 function handleFFTPacket(packet) {
     if (packet.length < 34) return;                 // header + at least one bin
 
@@ -1033,28 +1059,7 @@ function handleFFTPacket(packet) {
         }
     }
 
-    const binData = packet.subarray(32);
-    const view = new DataView(binData.buffer, binData.byteOffset, binData.byteLength);
-    const maxBins = spectrumBuffer.length;
-
-    let prev = view.getInt16(0, false);
-    spectrumBuffer[0] = prev / 10.0;
-    let count = 1;
-    let offset = 2;
-
-    while (offset < binData.length && count < maxBins) {
-        const b = binData[offset++];
-        let delta;
-        if (b < 128) {
-            delta = (b >= 64) ? b - 128 : b;
-        } else {
-            if (offset >= binData.length) break;
-            delta = ((b & 0x7F) << 8) | binData[offset++];
-            if (delta >= 0x4000) delta -= 0x8000;
-        }
-        prev += delta;
-        spectrumBuffer[count++] = prev / 10.0;
-    }
+    const count = decodeSpectrumDb(packet.subarray(32), spectrumBuffer);
 
     lastFFT = spectrumBuffer.subarray(0, count);
     smoothSpectrum(lastFFT);
@@ -3243,12 +3248,25 @@ const decoderModeTag = document.getElementById('decoder-mode-tag');
 const decoderOpenBtn = document.getElementById('decoder-open-btn');
 const fabDecoderBtn = document.getElementById('fab-decoder-btn');
 
-let decoderSource = null;
+let decoderAbort = null;
 let decoderRetryTimer = null;
+let decoderStreamGen = 0;
+let decoderActive = false;
 let decoderSig = '';
 let decoderSchema = null;
 let decoderUpdaters = [];
+let decoderSlotsById = {};
 let decoderLastPayload = null;
+const decoderSpecBuf = new Float32Array(512);
+const decoderTextDec = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
+const DECODER_TONES = ['neutral', 'ok', 'warn', 'bad', 'info'];
+
+function decodeUtf8(bytes) {
+    if (decoderTextDec) return decoderTextDec.decode(bytes);
+    let s = '';
+    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return s;
+}
 
 function updateDecoderModeTag(mode) {
     if (decoderModeTag && mode) decoderModeTag.textContent = String(mode);
@@ -3324,14 +3342,23 @@ function drawConstellationWidget(canvas, w) {
         }
     }
 
-    const pts = Array.isArray(w.points) ? w.points : [];
     c.fillStyle = 'rgba(56, 189, 248, 0.85)';
-    for (let i = 0; i < pts.length; i++) {
-        const pt = pts[i];
-        if (!Array.isArray(pt) || pt.length < 2) continue;
-        const px = cx + Math.max(-1.15, Math.min(1.15, pt[0] / scale)) * r;
-        const py = cy - Math.max(-1.15, Math.min(1.15, pt[1] / scale)) * r;
-        c.fillRect(px - 1.5, py - 1.5, 3, 3);
+    if (w.points_f32 && w.points_f32.length >= 2) {
+        const arr = w.points_f32;
+        for (let i = 0; i + 1 < arr.length; i += 2) {
+            const px = cx + Math.max(-1.15, Math.min(1.15, arr[i] / scale)) * r;
+            const py = cy - Math.max(-1.15, Math.min(1.15, arr[i + 1] / scale)) * r;
+            c.fillRect(px - 1.5, py - 1.5, 3, 3);
+        }
+    } else {
+        const pts = Array.isArray(w.points) ? w.points : [];
+        for (let i = 0; i < pts.length; i++) {
+            const pt = pts[i];
+            if (!Array.isArray(pt) || pt.length < 2) continue;
+            const px = cx + Math.max(-1.15, Math.min(1.15, pt[0] / scale)) * r;
+            const py = cy - Math.max(-1.15, Math.min(1.15, pt[1] / scale)) * r;
+            c.fillRect(px - 1.5, py - 1.5, 3, 3);
+        }
     }
 }
 
@@ -3400,8 +3427,8 @@ function drawSpectrumWidget(canvas, w) {
     }
 
     // spectrum trace
-    const data = Array.isArray(w.data) ? w.data : [];
-    if (data.length >= 2) {
+    const data = w.data && typeof w.data.length === 'number' ? w.data : null;
+    if (data && data.length >= 2) {
         c.beginPath();
         for (let i = 0; i < data.length; i++) {
             const x = padL + (i / (data.length - 1)) * plotW;
@@ -3568,6 +3595,7 @@ function applyDecoderSchema(schema) {
 
     decoderSig = sig;
     decoderUpdaters = [];
+    decoderSlotsById = {};
     decoderView.innerHTML = '';
 
     if (schema.title) {
@@ -3585,7 +3613,10 @@ function applyDecoderSchema(schema) {
     for (let i = 0; i < widgets.length; i++) {
         const w = widgets[i];
         const slot = createDecoderSlot(w);
-        decoderUpdaters.push({ schema: w, update: slot.update });
+        const entry = { schema: w, update: slot.update };
+        const slotId = typeof w.slot === 'number' ? w.slot : i;
+        decoderUpdaters.push(entry);
+        decoderSlotsById[slotId] = entry;
         if (w.type === 'badge') {
             metricGrid = null;
             if (!badgeRow) {
@@ -3632,72 +3663,156 @@ function renderDecoderTelemetry(payload) {
     }
 }
 
+function handleDecoderPacket(packet) {
+    if (!packet || packet.length < 1) return;
+    const pktType = packet[0];
+    if (pktType === 0x00) return;                 // keepalive
+    if (pktType === 0x03) {                       // session reset
+        stopDecoderStream();
+        return;
+    }
+    if (packet.length < 5) return;
+    const dv = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
+    const uid = dv.getUint32(1, true);
+
+    if (pktType === 0x01) {                       // schema JSON (once per change)
+        try {
+            const schema = JSON.parse(decodeUtf8(packet.subarray(5)));
+            if (schema.schema_uid === undefined) schema.schema_uid = uid;
+            applyDecoderSchema(schema);
+        } catch (e) {
+            console.error('Decoder binary schema error:', e);
+        }
+        return;
+    }
+
+    if (pktType !== 0x02 || !decoderSchema) return;
+    if (decoderSchema.schema_uid !== undefined && (decoderSchema.schema_uid >>> 0) !== uid) return;
+
+    decoderLastPayload = packet;
+    let pos = 5;
+    while (pos < packet.length) {
+        const slotId = packet[pos++];
+        const entry = decoderSlotsById[slotId];
+        if (!entry) break;
+        const wtype = entry.schema.type || 'text';
+        let delta = null;
+
+        if (wtype === 'badge' || wtype === 'metric') {
+            if (pos + 2 > packet.length) break;
+            const tone = DECODER_TONES[packet[pos++]] || 'neutral';
+            const slen = packet[pos++];
+            if (pos + slen > packet.length) break;
+            const val = decodeUtf8(packet.subarray(pos, pos + slen));
+            pos += slen;
+            delta = { value: val, tone };
+        } else if (wtype === 'meter') {
+            if (pos + 6 > packet.length) break;
+            const tone = DECODER_TONES[packet[pos++]] || 'info';
+            const fval = dv.getFloat32(pos, true);
+            pos += 4;
+            const dlen = packet[pos++];
+            if (pos + dlen > packet.length) break;
+            const disp = decodeUtf8(packet.subarray(pos, pos + dlen));
+            pos += dlen;
+            delta = { value: fval, display: disp, tone };
+        } else if (wtype === 'constellation') {
+            if (pos + 6 > packet.length) break;
+            const scale = dv.getFloat32(pos, true);
+            const nPts = dv.getUint16(pos + 4, true);
+            pos += 6;
+            if (pos + nPts * 2 > packet.length) break;
+            const f32 = new Float32Array(nPts * 2);
+            const step = (scale || 1.0) / 127.0;
+            for (let i = 0; i < nPts; i++) {
+                const qi = dv.getInt8(pos++);
+                const qq = dv.getInt8(pos++);
+                f32[i * 2] = qi * step;
+                f32[i * 2 + 1] = qq * step;
+            }
+            delta = { scale, points_f32: f32 };
+        } else if (wtype === 'spectrum') {
+            if (pos + 2 > packet.length) break;
+            const encLen = dv.getUint16(pos, true);
+            pos += 2;
+            if (pos + encLen > packet.length) break;
+            const count = decodeSpectrumDb(packet.subarray(pos, pos + encLen), decoderSpecBuf);
+            pos += encLen;
+            delta = { data: decoderSpecBuf.subarray(0, count) };
+        } else {
+            if (pos + 2 > packet.length) break;
+            const slen = dv.getUint16(pos, true);
+            pos += 2;
+            if (pos + slen > packet.length) break;
+            const val = decodeUtf8(packet.subarray(pos, pos + slen));
+            pos += slen;
+            delta = { value: val };
+        }
+
+        if (delta) entry.update(Object.assign({}, entry.schema, delta));
+    }
+}
+
 function stopDecoderStream() {
+    decoderStreamGen++;
+    decoderActive = false;
     if (decoderRetryTimer) {
         clearTimeout(decoderRetryTimer);
         decoderRetryTimer = null;
     }
-    if (decoderSource) {
-        try { decoderSource.close(); } catch (e) { /* ignore */ }
-        decoderSource = null;
+    if (decoderAbort) {
+        try { decoderAbort.abort(); } catch (e) { /* ignore */ }
+        decoderAbort = null;
     }
 }
 
-function startDecoderStream() {
-    if (!sessionId || typeof EventSource === 'undefined' || !decoderPanelVisible()) return;
+async function startDecoderStream() {
+    if (!sessionId || !decoderPanelVisible()) return;
     stopDecoderStream();
-    const es = new EventSource(`/stream/decoder/${encodeURIComponent(sessionId)}`);
-    decoderSource = es;
+    const gen = decoderStreamGen;
+    decoderActive = true;
+    let retry = 0;
 
-    es.addEventListener('schema', (ev) => {
-        if (decoderSource !== es) return;
+    const connect = async () => {
+        if (gen !== decoderStreamGen || !decoderPanelVisible()) return;
+        const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        decoderAbort = ac;
         try {
-            applyDecoderSchema(JSON.parse(ev.data));
+            const response = await fetch(
+                `/stream/decoder/${encodeURIComponent(sessionId)}`,
+                ac ? { signal: ac.signal } : undefined
+            );
+            if (!response.ok) throw new Error(`decoder stream ${response.status}`);
+            const reader = response.body.getReader();
+            const parser = new PacketParser(handleDecoderPacket);
+            retry = 0;
+            for (;;) {
+                const { done, value } = await reader.read();
+                if (done || gen !== decoderStreamGen) break;
+                parser.push(value);
+            }
         } catch (e) {
-            console.error('Decoder schema parse error:', e);
-        }
-    });
-
-    es.addEventListener('data', (ev) => {
-        if (decoderSource !== es) return;
-        try {
-            applyDecoderData(JSON.parse(ev.data));
-        } catch (e) {
-            console.error('Decoder data parse error:', e);
-        }
-    });
-
-    es.addEventListener('decoder', (ev) => {
-        if (decoderSource !== es) return;
-        try {
-            renderDecoderTelemetry(JSON.parse(ev.data));
-        } catch (e) {
-            console.error('Decoder stream parse error:', e);
-        }
-    });
-
-    es.addEventListener('reset', () => {
-        if (decoderSource !== es) return;
-        stopDecoderStream();
-    });
-
-    es.onerror = () => {
-        if (decoderSource !== es) return;
-        if (es.readyState === EventSource.CLOSED) {
-            decoderSource = null;
-            if (!decoderRetryTimer && decoderPanelVisible()) {
-                decoderRetryTimer = setTimeout(() => {
-                    decoderRetryTimer = null;
-                    startDecoderStream();
-                }, 2000);
+            if (gen !== decoderStreamGen || (e && e.name === 'AbortError')) return;
+            console.error('Decoder stream error:', e);
+        } finally {
+            if (gen === decoderStreamGen && decoderPanelVisible()) {
+                const delay = Math.min(5000, 500 * Math.pow(2, retry++));
+                decoderRetryTimer = setTimeout(connect, delay);
+            } else if (gen === decoderStreamGen) {
+                decoderActive = false;
             }
         }
     };
+    connect();
+}
+
+function isDecoderStreamActive() {
+    return decoderActive;
 }
 
 function syncDecoderStream() {
     if (decoderPanelVisible() && sessionId) {
-        if (!decoderSource) startDecoderStream();
+        if (!decoderActive) startDecoderStream();
     } else {
         stopDecoderStream();
     }

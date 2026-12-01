@@ -610,29 +610,42 @@ async def get_events_stream(session_id: str) -> StreamingResponse:
 
 
 async def decoder_stream(session_id: str):
-    """On-demand SSE stream of data-driven decoder telemetry widgets."""
+    """On-demand gzip + SLIP binary stream of decoder telemetry widgets."""
     while manager is None and sdr_worker is None:
         await asyncio.sleep(0.1)
 
+    compressor = zlib.compressobj(level=1, wbits=31)
+    yield compressor.compress(b"")
+    yield compressor.flush(zlib.Z_SYNC_FLUSH)
+
+    def send(raw: bytes) -> bytes:
+        c = compressor.compress(raw)
+        f = compressor.flush(zlib.Z_SYNC_FLUSH)
+        return c + f
+
     last_seq = -1
-    last_schema_id: str | None = None
+    last_schema_uid: int | None = None
     last_idle_key = None
     last_dev = None
     last_demod = None
+    prev_scalars: dict[int, dict] = {}
     last_emit = time.monotonic()
     try:
         while True:
             worker = _resolve_worker(session_id=session_id)
             client = worker.clients.get(session_id) if worker is not None else None
             if worker is None or client is None:
-                yield 'event: reset\ndata: {"reason":"unknown_session"}\n\n'
+                pkt = send(_frame(b"\x03"))
+                if pkt:
+                    yield pkt
                 return
 
             if worker.device_id != last_dev:
                 last_dev = worker.device_id
                 last_seq = -1
-                last_schema_id = None
+                last_schema_uid = None
                 last_idle_key = None
+                prev_scalars.clear()
 
             if last_demod is not None and last_demod is not client.demod:
                 last_demod.disable_diagnostics()
@@ -643,24 +656,35 @@ async def decoder_stream(session_id: str):
             if snap is not None:
                 seq = int(snap.get("seq", 0))
                 active = bool(snap.get("active", False))
-                schema_id = snap.get("schema_id")
-                idle_key = (snap.get("mode"), active, schema_id) if not active else None
-                schema_changed = schema_id != last_schema_id
-                data_changed = schema_changed or (active and seq != last_seq) or (not active and idle_key != last_idle_key)
+                schema_uid = int(snap.get("schema_uid", 0))
+                idle_key = (snap.get("mode"), active, schema_uid) if not active else None
+                schema_changed = schema_uid != last_schema_uid
+                data_changed = (
+                    schema_changed
+                    or (active and seq != last_seq)
+                    or (not active and idle_key != last_idle_key)
+                )
+
+                raw_chunk = bytearray()
                 if schema_changed and snap.get("schema") is not None:
-                    last_schema_id = schema_id
-                    last_emit = now
-                    s_json = json.dumps(snap["schema"], separators=(",", ":"))
-                    yield f"event: schema\ndata: {s_json}\n\n"
+                    last_schema_uid = schema_uid
+                    prev_scalars.clear()
+                    raw_chunk += _frame(dsp.encode_decoder_schema(snap))
                 if data_changed and snap.get("data") is not None:
                     last_seq = seq
                     last_idle_key = idle_key
+                    raw_chunk += _frame(dsp.encode_decoder_data(snap, prev_scalars))
+
+                if raw_chunk:
                     last_emit = now
-                    d_json = json.dumps(snap["data"], separators=(",", ":"))
-                    yield f"event: data\ndata: {d_json}\n\n"
-                elif not schema_changed and now - last_emit >= 15.0:
+                    pkt = send(bytes(raw_chunk))
+                    if pkt:
+                        yield pkt
+                elif now - last_emit >= 15.0:
                     last_emit = now
-                    yield ": keepalive\n\n"
+                    pkt = send(_frame(b"\x00"))
+                    if pkt:
+                        yield pkt
 
             await asyncio.sleep(0.1)
     finally:
@@ -672,8 +696,12 @@ async def decoder_stream(session_id: str):
 async def get_decoder_stream(session_id: str) -> StreamingResponse:
     return StreamingResponse(
         _stream_guard(decoder_stream(session_id)),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        media_type="application/octet-stream",
+        headers={
+            "Content-Encoding": "gzip",
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
@@ -691,7 +719,7 @@ async def api_decoder(session_id: str) -> JSONResponse:
         "title": snap["schema"]["title"],
         "active": snap["active"],
         "seq": snap["seq"],
-        "widgets": snap["widgets"],
+        "widgets": dsp.decoder_widgets_for_json(snap["widgets"]),
     })
 
 

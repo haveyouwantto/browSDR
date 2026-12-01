@@ -412,10 +412,11 @@ class Demodulator:
     ) -> Dict[str, object]:
         schema_widgets: List[Dict[str, object]] = []
         values: Dict[str, Dict[str, object]] = {}
-        for idx, w in enumerate(widgets):
+        for idx, w in enumerate(widgets[:256]):
             wid = str(w.get("id") or f"w{idx}")
             sw = {k: w[k] for k in cls._SCHEMA_KEYS if k in w}
             sw["id"] = wid
+            sw["slot"] = idx
             vw = {k: v for k, v in w.items() if k not in cls._SCHEMA_KEYS}
             schema_widgets.append(sw)
             values[wid] = vw
@@ -427,11 +428,13 @@ class Demodulator:
             "widgets": schema_widgets,
         }
         raw = json.dumps(schema_core, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        schema_id = f"{mode}:{int(active)}:{zlib.crc32(raw):08x}"
-        schema = dict(schema_core, schema_id=schema_id)
-        data = {"schema_id": schema_id, "values": values}
+        schema_uid = zlib.crc32(raw) & 0xFFFFFFFF
+        schema_id = f"{mode}:{int(active)}:{schema_uid:08x}"
+        schema = dict(schema_core, schema_id=schema_id, schema_uid=schema_uid)
+        data = {"schema_id": schema_id, "schema_uid": schema_uid, "values": values}
         return {
             "schema_id": schema_id,
+            "schema_uid": schema_uid,
             "mode": mode,
             "active": active,
             "seq": seq,
@@ -625,3 +628,101 @@ _ESC_7E = b"\x7d\x5e"
 
 def slip_frame(payload: bytes) -> bytes:
     return payload.replace(b"\x7d", _ESC_7D).replace(b"\x7e", _ESC_7E) + b"\x7e"
+
+
+# ---------------------------------------------------------------------------
+# binary decoder telemetry encoder (slot-indexed, zero JSON per frame)
+# ---------------------------------------------------------------------------
+
+_TONE_IDS = {"neutral": 0, "ok": 1, "warn": 2, "bad": 3, "info": 4}
+_SCALAR_TYPES = frozenset(("badge", "metric", "text", "meter"))
+
+
+def encode_decoder_schema(snap: Dict[str, object]) -> bytes:
+    """Frame 0x01: ``[0x01][schema_uid: u32 LE][schema JSON UTF-8]``."""
+    schema = snap["schema"]
+    uid = int(snap["schema_uid"]) & 0xFFFFFFFF
+    body = json.dumps(schema, separators=(",", ":")).encode("utf-8")
+    return struct.pack("<BI", 0x01, uid) + body
+
+
+def encode_decoder_data(
+    snap: Dict[str, object],
+    prev_scalars: Optional[Dict[int, Dict[str, object]]] = None,
+) -> bytes:
+    """Frame 0x02: ``[0x02][schema_uid: u32 LE]`` followed by sequential slot records."""
+    schema = snap["schema"]
+    values = snap["data"]["values"]
+    uid = int(snap["schema_uid"]) & 0xFFFFFFFF
+    out = bytearray(struct.pack("<BI", 0x02, uid))
+
+    for sw in schema["widgets"]:
+        slot = int(sw["slot"]) & 0xFF
+        wtype = sw.get("type", "text")
+        wid = sw["id"]
+        val = values.get(wid) or {}
+
+        if prev_scalars is not None and wtype in _SCALAR_TYPES:
+            if prev_scalars.get(slot) == val:
+                continue
+            prev_scalars[slot] = dict(val)
+
+        if wtype in ("badge", "metric"):
+            tone_id = _TONE_IDS.get(str(val.get("tone", "neutral")), 0)
+            raw_s = str(val.get("value", "")).encode("utf-8")[:255]
+            out += struct.pack("<BBB", slot, tone_id, len(raw_s))
+            out += raw_s
+        elif wtype == "meter":
+            tone_id = _TONE_IDS.get(str(val.get("tone", "info")), 4)
+            fval = float(val.get("value", 0.0))
+            disp = str(val.get("display", "")).encode("utf-8")[:255]
+            out += struct.pack("<BBfB", slot, tone_id, fval, len(disp))
+            out += disp
+        elif wtype == "constellation":
+            scale = float(val.get("scale", 1.0) or 1.0)
+            q_raw = val.get("q")
+            if q_raw is not None:
+                q = np.ascontiguousarray(q_raw, dtype=np.int8)
+            else:
+                pts = np.asarray(val.get("points") or [], dtype=np.float32)
+                if pts.ndim == 2 and pts.shape[0] > 0:
+                    q = np.rint(
+                        np.clip((pts[:, :2] / scale) * 127.0, -127.0, 127.0)
+                    ).astype(np.int8)
+                else:
+                    q = np.zeros((0, 2), dtype=np.int8)
+            if q.ndim == 2 and q.shape[0] > 0:
+                n_pts = min(int(q.shape[0]), 65535)
+                out += struct.pack("<BfH", slot, scale, n_pts)
+                out += np.ascontiguousarray(q[:n_pts, :2]).tobytes()
+            else:
+                out += struct.pack("<BfH", slot, scale, 0)
+        elif wtype == "spectrum":
+            raw_data = val.get("data")
+            arr = np.asarray(raw_data if raw_data is not None else (), dtype=np.float32)
+            enc = encode_spectrum_db(arr)
+            if len(enc) > 65535:
+                enc = enc[:65535]
+            out += struct.pack("<BH", slot, len(enc))
+            out += enc
+        else:  # text / fallback
+            raw_s = str(val.get("value", "")).encode("utf-8")[:65535]
+            out += struct.pack("<BH", slot, len(raw_s))
+            out += raw_s
+
+    return bytes(out)
+
+
+def decoder_widgets_for_json(widgets: List[Dict[str, object]]) -> List[Dict[str, object]]:
+    """Expand compact NumPy arrays in ``widgets`` only when JSON is requested."""
+    out: List[Dict[str, object]] = []
+    for w in widgets:
+        item = dict(w)
+        if "q" in item:
+            q = np.asarray(item.pop("q"), dtype=np.int8)
+            sc = float(item.get("scale", 1.0) or 1.0)
+            item["points"] = np.round(q.astype(np.float32) * (sc / 127.0), 6).tolist()
+        if "data" in item and isinstance(item["data"], np.ndarray):
+            item["data"] = [round(float(v), 1) for v in item["data"]]
+        out.append(item)
+    return out

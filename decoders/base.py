@@ -189,7 +189,7 @@ class BaseDecoder(ABC):
                 "id": "iq",
                 "type": "constellation",
                 "label": label,
-                "points": [],
+                "q": np.zeros((0, 2), dtype=np.int8),
                 "scale": 1.0,
                 "axes": ["I", "Q"],
             }
@@ -200,19 +200,22 @@ class BaseDecoder(ABC):
             pts = arr
         mags = np.abs(pts)
         peak = float(np.percentile(mags, 98)) if mags.size >= 8 else float(np.max(mags))
-        peak = max(peak, 1e-6)
+        peak = max(peak, 1e-9)
         if self._diag_iq_scale <= 0.0:
             self._diag_iq_scale = peak
         else:
             self._diag_iq_scale = 0.75 * self._diag_iq_scale + 0.25 * peak
-        scale = max(self._diag_iq_scale * 1.15, 1e-6)
-        coords = [[round(float(z.real), 3), round(float(z.imag), 3)] for z in pts]
+        scale = max(self._diag_iq_scale * 1.15, 1e-9)
+        inv = np.float32(127.0 / scale)
+        q = np.empty((pts.size, 2), dtype=np.int8)
+        q[:, 0] = np.rint(np.clip(pts.real * inv, -127.0, 127.0)).astype(np.int8)
+        q[:, 1] = np.rint(np.clip(pts.imag * inv, -127.0, 127.0)).astype(np.int8)
         return {
             "id": "iq",
             "type": "constellation",
             "label": label,
-            "points": coords,
-            "scale": round(float(scale), 4),
+            "q": q,
+            "scale": float(scale),
             "axes": ["I", "Q"],
         }
 
@@ -277,7 +280,7 @@ class BaseDecoder(ABC):
             "id": "spectrum",
             "type": "spectrum",
             "label": label,
-            "data": [round(float(v), 1) for v in vals],
+            "data": vals,
             "x_min": round(min_hz / x_scale, 2),
             "x_max": round(max_hz / x_scale, 2),
             "x_unit": x_unit,
