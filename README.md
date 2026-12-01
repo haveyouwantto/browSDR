@@ -168,6 +168,8 @@ Keep `--timeout-graceful-shutdown 5` in the service command so restarts do not w
 
 ## HTTP API
 
+See [PROTOCOL.md](PROTOCOL.md) for the complete wire-format specification (gzipped SLIP binary spectrum & decoder telemetry frames, SSE events, and audio/IQ streams).
+
 | endpoint | description |
 |---|---|
 | `GET /` | Web UI |
@@ -179,7 +181,10 @@ Keep `--timeout-graceful-shutdown 5` in the service command so restarts do not w
 | `POST /api/devices/add` | Open and start an additional radio worker |
 | `DELETE /api/devices/{id}` | Stop and remove a radio worker |
 | `POST /api/settings` | Apply hardware settings (pass `device_id` to target a specific radio) |
+| `GET /stream/events/{session}` | SSE push stream for hardware status and session state changes |
 | `GET /stream/fft_bin/{session}` | Gzipped SLIP binary spectrum stream |
+| `GET /stream/decoder/{session}` | On-demand gzipped SLIP binary decoder telemetry stream (`0x01` schema + `0x02` slot records) |
+| `GET /api/decoder/{session}` | One-shot JSON snapshot of the active decoder telemetry |
 | `GET /audio/{session}.mp3` | Live 48 kHz MP3 stream (demodulated modes) |
 | `GET /audio/{session}.pcm` | Lossless raw stereo `s16le` stream (I=L, Q=R in `RAW` mode, rate matches selected bandwidth) |
 | `GET /audio/{session}.wav` | Lossless streaming `s16le` WAV (stereo I=L, Q=R) |
