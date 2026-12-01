@@ -3511,6 +3511,7 @@ function drawSpectrumWidget(canvas, w) {
         for (let s = 0; s < steps; s++) {
             const u = (s / (steps - 1)) * (n - 1);
             const k0 = Math.floor(u);
+            const k1 = Math.min(n - 1, k0 + 1);
             let amp;
             if (Math.abs(u - k0) < 1e-6) {
                 amp = decoderSpecLin[k0];
@@ -3532,7 +3533,9 @@ function drawSpectrumWidget(canvas, w) {
                     acc += decoderSpecLin[jj] * wgt;
                     wsum += wgt;
                 }
-                amp = wsum > 0 ? (acc / wsum) : decoderSpecLin[k0];
+                const interp = wsum > 0 ? (acc / wsum) : decoderSpecLin[k0];
+                const localMin = Math.min(decoderSpecLin[k0], decoderSpecLin[k1]);
+                amp = Math.max(localMin, interp);
             }
             if (!(amp > floorLin)) amp = floorLin;
             const db = 20.0 * Math.log(amp) * invLn10;
