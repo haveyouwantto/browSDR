@@ -6,9 +6,8 @@ from collections import deque
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-from scipy import signal
 
-from .common import LinearResampler, Nco, lowpass, steep_lowpass
+from .psk import BpskDemodulator, normalize_constellation
 
 # Standard IEC 62106 Programme Type (PTY) names (indices 0..31).
 PTY_NAMES: Tuple[str, ...] = (
@@ -130,29 +129,6 @@ def decode_rds_char(byte_val: int) -> str:
     return " "
 
 
-def _rrc_taps(sps: int = 8, alpha: float = 1.0, num_taps: int = 25) -> np.ndarray:
-    """Root-raised-cosine chip matched filter taps at ``sps`` samples per chip."""
-    half = num_taps // 2
-    t = np.arange(-half, half + 1, dtype=np.float64) / float(sps)
-    h = np.zeros_like(t)
-    for i, ti in enumerate(t):
-        if abs(ti) < 1e-12:
-            h[i] = 1.0 - alpha + (4.0 * alpha / np.pi)
-        elif alpha > 0.0 and abs(abs(4.0 * alpha * ti) - 1.0) < 1e-9:
-            h[i] = (alpha / np.sqrt(2.0)) * (
-                (1.0 + 2.0 / np.pi) * np.sin(np.pi / (4.0 * alpha))
-                + (1.0 - 2.0 / np.pi) * np.cos(np.pi / (4.0 * alpha))
-            )
-        else:
-            num = np.sin(np.pi * ti * (1.0 - alpha)) + 4.0 * alpha * ti * np.cos(
-                np.pi * ti * (1.0 + alpha)
-            )
-            den = np.pi * ti * (1.0 - (4.0 * alpha * ti) ** 2)
-            h[i] = num / den
-    h /= np.sum(h)
-    return h.astype(np.float32)
-
-
 class _BitStreamSync:
     """One half-bit phase candidate for 26-bit RDS block synchronization."""
 
@@ -209,40 +185,23 @@ class _BitStreamSync:
 class RdsDecoder:
     """57 kHz RDS/RBDS physical + data-link decoder operating on FM MPX."""
 
-    RDS_FS = 19_000.0  # 16 samples/bit = 8 samples/half-bit (2375 Hz chip rate)
+    CHIP_RATE = 2_375.0  # 2 * 1187.5 bps (Manchester biphase)
 
     def __init__(self, ch_rate: float) -> None:
         self.ch_rate = float(ch_rate)
-
-        # 57 kHz baseband downconversion & 2-stage decimation -> 19 kHz
-        self.nco_57 = Nco(self.ch_rate, 57_000.0)
-        self.lpf1 = lowpass(self.ch_rate, 6_000.0, order=4, atten=55.0)
-        self.d1 = max(1, int(self.ch_rate // 57_000.0))
-        self.r1 = self.ch_rate / self.d1
-        self.lpf2 = steep_lowpass(self.r1, 2_400.0, 3_600.0, atten=60.0)
-        self.resampler = LinearResampler(self.r1, self.RDS_FS)
-
-        self._rrc = _rrc_taps(sps=8, alpha=1.0, num_taps=25)
-        self._zi_rrc: Optional[np.ndarray] = None
-        self._zi1: Optional[np.ndarray] = None
-        self._zi2: Optional[np.ndarray] = None
-        self._d1_phase: int = 0
-
-        # AGC + Gardner TED (2 samples/chip = 4750 Hz, nominal 4.0 samples/step)
-        self._rms: float = 0.0
-        self._buf = np.zeros(0, dtype=np.complex64)
-        self._mu: float = 0.0
-        self._omega_sym: float = 4.0
-        self._mid_flag: bool = False
-        self._s_mid: complex = 0j
-        self._s_prev: complex = 0j
-
-        # 2nd-order BPSK Costas loop at 2375 Hz chip rate
-        self._phi: float = 0.0
-        self._freq: float = 0.0
-        self._max_df: float = float(2.0 * np.pi * 25.0 / 2375.0)
-        self._i_pow: float = 0.0
-        self._q_pow: float = 0.0
+        self.bpsk = BpskDemodulator(
+            self.ch_rate,
+            self.CHIP_RATE,
+            carrier_hz=57_000.0,
+            passband_hz=2_400.0,
+            stopband_hz=3_600.0,
+            sps=8,
+            rrc_alpha=1.0,
+            rrc_span_syms=3,
+            costas_bw=0.018,
+            max_freq_offset_hz=25.0,
+            constellation_len=0,
+        )
 
         # Dual-phase Manchester bit formation + constellation ring
         self._chip_parity: int = 0
@@ -286,25 +245,7 @@ class RdsDecoder:
         self._rt_ab: Optional[int] = None
 
     def reset(self) -> None:
-        self.nco_57.reset()
-        self.resampler.reset()
-        self._zi_rrc = None
-        self._zi1 = None
-        self._zi2 = None
-        self._d1_phase = 0
-
-        self._rms = 0.0
-        self._buf = np.zeros(0, dtype=np.complex64)
-        self._mu = 0.0
-        self._omega_sym = 4.0
-        self._mid_flag = False
-        self._s_mid = 0j
-        self._s_prev = 0j
-
-        self._phi = 0.0
-        self._freq = 0.0
-        self._i_pow = 0.0
-        self._q_pow = 0.0
+        self.bpsk.reset()
 
         self._chip_parity = 0
         self._z_prev = 0j
@@ -352,89 +293,12 @@ class RdsDecoder:
     def process(self, mpx: np.ndarray) -> None:
         if mpx.size == 0:
             return
-        z57 = self.nco_57.process(mpx)
-        if self._zi1 is None:
-            self._zi1 = np.zeros((self.lpf1.shape[0], 2), dtype=np.complex64)
-        z1, self._zi1 = signal.sosfilt(self.lpf1, z57, zi=self._zi1)
-        if self.d1 > 1:
-            n_in = z1.size
-            z1 = z1[self._d1_phase::self.d1]
-            self._d1_phase = (self._d1_phase - n_in) % self.d1
-        if z1.size == 0:
-            return
+        chips = self.bpsk.process(mpx)
+        for z in chips:
+            self._on_chip(complex(z))
 
-        if self._zi2 is None:
-            self._zi2 = np.zeros((self.lpf2.shape[0], 2), dtype=np.complex64)
-        z2, self._zi2 = signal.sosfilt(self.lpf2, z1, zi=self._zi2)
-        z19 = self.resampler.process(z2)
-        if z19.size == 0:
-            return
-
-        if self._zi_rrc is None:
-            self._zi_rrc = np.zeros(len(self._rrc) - 1, dtype=np.complex64)
-        zm, self._zi_rrc = signal.lfilter(self._rrc, [1.0], z19, zi=self._zi_rrc)
-
-        blk_rms = float(np.sqrt(np.mean(zm.real * zm.real + zm.imag * zm.imag) + 1e-12))
-        if self._rms <= 0.0:
-            self._rms = blk_rms
-        else:
-            self._rms = 0.85 * self._rms + 0.15 * blk_rms
-        x = (zm / np.float32(max(self._rms, 1e-6))).astype(np.complex64, copy=False)
-
-        buf = np.concatenate((self._buf, x)) if self._buf.size else x
-        L = int(buf.size)
-        if L < 4:
-            self._buf = buf
-            return
-
-        mu = self._mu
-        omega = self._omega_sym
-        mid_flag = self._mid_flag
-        s_mid = self._s_mid
-        s_prev = self._s_prev
-
-        while mu < L - 2:
-            i = int(mu)
-            f = mu - i
-            s = complex(buf[i]) * (1.0 - f) + complex(buf[i + 1]) * f
-            if mid_flag:
-                s_mid = s
-                mid_flag = False
-            else:
-                ted = float(np.real((s - s_prev) * np.conj(s_mid)))
-                if ted > 2.0:
-                    ted = 2.0
-                elif ted < -2.0:
-                    ted = -2.0
-                omega = min(4.06, max(3.94, omega - 0.0005 * ted))
-                mu -= 0.025 * ted
-                s_prev = s
-                mid_flag = True
-                self._on_chip(s)
-            mu += omega
-
-        consume = max(0, min(L - 2, int(mu)))
-        self._buf = buf[consume:].copy()
-        self._mu = mu - consume
-        self._omega_sym = omega
-        self._mid_flag = mid_flag
-        self._s_mid = s_mid
-        self._s_prev = s_prev
-
-    def _on_chip(self, s_c: complex) -> None:
-        # 2nd-order Costas BPSK carrier loop at 2375 Hz
-        rot = np.exp(-1j * self._phi)
-        z = s_c * rot
+    def _on_chip(self, z: complex) -> None:
         zr = z.real
-        zi = z.imag
-        err = (zr * zi) / (zr * zr + zi * zi + 0.05)
-
-        self._phi = float((self._phi + self._freq + 0.045 * err) % (2.0 * np.pi))
-        self._freq = float(min(self._max_df, max(-self._max_df, self._freq + 0.0012 * err)))
-
-        self._i_pow = 0.98 * self._i_pow + 0.02 * (zr * zr)
-        self._q_pow = 0.98 * self._q_pow + 0.02 * (zi * zi)
-
         if not self._have_z_prev:
             self._z_prev = z
             self._have_z_prev = True
@@ -631,20 +495,12 @@ class RdsDecoder:
 
     # -- telemetry output -------------------------------------------------
     def snr_db(self) -> Optional[float]:
-        if self._i_pow <= 0.0 and self._q_pow <= 0.0:
-            return None
-        q = max(self._q_pow, 1e-6)
-        sig = max(self._i_pow - self._q_pow, 1e-6)
-        return float(np.clip(10.0 * np.log10(sig / q), -5.0, 35.0))
+        return self.bpsk.snr_db()
 
     def constellation_points(self) -> np.ndarray:
         if not self._const_ring:
             return np.zeros(0, dtype=np.complex64)
-        pts = np.asarray(self._const_ring, dtype=np.complex64)
-        rms = float(np.sqrt(np.mean(pts.real * pts.real + pts.imag * pts.imag)))
-        if rms > 1e-6:
-            pts = (pts / np.float32(rms)).astype(np.complex64, copy=False)
-        return pts
+        return normalize_constellation(np.asarray(self._const_ring, dtype=np.complex64))
 
     @property
     def ps(self) -> str:

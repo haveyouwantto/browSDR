@@ -9,6 +9,7 @@ from .base import BaseDecoder, DecoderContext
 from .cw import CWDecoder
 from .dsb import DSBDecoder
 from .nfm import NFMDecoder
+from .psk import BpskDemodulator, normalize_constellation, rrc_taps
 from .raw import RAWDecoder
 from .rds import RdsDecoder
 from .sam import SAMDecoder
@@ -56,6 +57,7 @@ def create_decoder(ctx: DecoderContext) -> BaseDecoder:
 __all__ = [
     "AMDecoder",
     "BaseDecoder",
+    "BpskDemodulator",
     "CWDecoder",
     "DECODERS",
     "DSBDecoder",
@@ -69,5 +71,7 @@ __all__ = [
     "WFMDecoder",
     "create_decoder",
     "get_decoder_class",
+    "normalize_constellation",
     "register_decoder",
+    "rrc_taps",
 ]
