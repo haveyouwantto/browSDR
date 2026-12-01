@@ -6,6 +6,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
+from ._accel import fm_disc_dc_fast, wfm_lmr_mix_fast
 from .base import BaseDecoder, DecoderContext
 from .common import (
     AudioAgc,
@@ -140,9 +141,20 @@ class WFMDecoder(BaseDecoder):
 
         mono = self._sos(self.mono_lpf, mpx, "_zi_mono")
         # ITU-R BS.450-3: pilot sin(19k) -> p_lp = -j*|p_lp|, so +1j * p_lp^2 aligns Re(p38) with sin(38k)
-        p38 = self.nco_sub.process(np.complex64(1j) * p_lp * p_lp)
-        lmr = mpx * p38.real
-        lmr *= np.float32(2.0 / power)
+        n_mpx = mpx.shape[-1]
+        if n_mpx > 0:
+            tbl_sub = self.nco_sub._table(n_mpx)
+            lmr = wfm_lmr_mix_fast(mpx, p_lp, tbl_sub, self.nco_sub.state, 2.0 / power)
+            if lmr is None:
+                p38 = self.nco_sub.process(np.complex64(1j) * p_lp * p_lp)
+                lmr = mpx * p38.real
+                lmr *= np.float32(2.0 / power)
+            else:
+                self.nco_sub.state = np.complex64(
+                    self.nco_sub.state * np.exp(-2j * np.pi * self.nco_sub.freq * n_mpx / self.nco_sub.fs)
+                )
+        else:
+            lmr = np.zeros(0, dtype=np.float32)
         lmr = self._sos(self.lmr_lpf, lmr, "_zi_lmr")
 
         if self.ad1 > 1:
@@ -182,19 +194,17 @@ class WFMDecoder(BaseDecoder):
     def process(
         self, y: np.ndarray, capture_diag: bool = False
     ) -> Tuple[np.ndarray, Optional[List[Dict[str, object]]]]:
-        if self._have_last:
-            prev = np.empty(y.size + 1, dtype=np.complex64)
-            prev[0] = self._last_sample
-            prev[1:] = y
-        else:
-            prev = y
-        disc = np.angle(prev[1:] * np.conj(prev[:-1]))
-        self._last_sample = np.complex64(y[-1])
+        scale = (self.ch_rate / (2.0 * np.pi)) / 75_000.0
+        mpx, self._last_sample, self.dcblock.zi = fm_disc_dc_fast(
+            y,
+            self._last_sample,
+            self._have_last,
+            scale,
+            self.dcblock.a,
+            self.dcblock.zi,
+        )
         self._have_last = True
-
-        mpx = disc * (self.ch_rate / (2.0 * np.pi)) / 75_000.0
-        mpx = self.dcblock.process(mpx)
-        audio = self._wfm(mpx.astype(np.float32))
+        audio = self._wfm(mpx)
 
         run_rds = self.rds is not None and (self.diag_active or capture_diag)
         if run_rds and self.rds is not None:

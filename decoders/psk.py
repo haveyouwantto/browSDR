@@ -8,6 +8,7 @@ from typing import Optional, Tuple
 import numpy as np
 from scipy import signal
 
+from ._accel import bpsk_loop_fast, sosfilt_fast
 from .common import Decimator, LinearResampler, Nco, lowpass, steep_lowpass
 
 
@@ -251,7 +252,7 @@ class BpskDemodulator:
         elif self._lpf1 is not None:
             if self._zi1 is None:
                 self._zi1 = np.zeros((self._lpf1.shape[0], 2), dtype=np.complex64)
-            z1, self._zi1 = signal.sosfilt(self._lpf1, z, zi=self._zi1)
+            z1, self._zi1 = sosfilt_fast(self._lpf1, z, self._zi1, complex_zi=True)
             n_in = z1.size
             z1 = z1[self._d1_phase::self.d1]
             self._d1_phase = (self._d1_phase - n_in) % self.d1
@@ -262,7 +263,7 @@ class BpskDemodulator:
 
         if self._zi2 is None:
             self._zi2 = np.zeros((self.lpf2.shape[0], 2), dtype=np.complex64)
-        z2, self._zi2 = signal.sosfilt(self.lpf2, z1, zi=self._zi2)
+        z2, self._zi2 = sosfilt_fast(self.lpf2, z1, self._zi2, complex_zi=True)
         zw = self.resampler.process(z2)
         if zw.size == 0:
             return np.zeros(0, dtype=np.complex64)
@@ -289,55 +290,36 @@ class BpskDemodulator:
             self._buf = buf
             return np.zeros(0, dtype=np.complex64)
 
-        mu = self._mu
-        omega = self._omega_sym
-        mid_flag = self._mid_flag
-        s_mid = self._s_mid
-        s_prev = self._s_prev
-        omega_min = self._omega_min
-        omega_max = self._omega_max
-        ted_kp = self._ted_kp
-        ted_ki = self._ted_ki
-
-        phi = self._phi
-        freq = self._freq
-        kp = self._costas_kp
-        ki = self._costas_ki
-        max_df = self._max_df
-        i_pow = self._i_pow
-        q_pow = self._q_pow
-        two_pi = 2.0 * np.pi
-
-        syms = []
-        while mu < n_buf - 2:
-            i = int(mu)
-            f = mu - i
-            s = complex(buf[i]) * (1.0 - f) + complex(buf[i + 1]) * f
-            if mid_flag:
-                s_mid = s
-                mid_flag = False
-            else:
-                ted = float(np.real((s - s_prev) * np.conj(s_mid)))
-                if ted > 2.0:
-                    ted = 2.0
-                elif ted < -2.0:
-                    ted = -2.0
-                omega = min(omega_max, max(omega_min, omega - ted_ki * ted))
-                mu -= ted_kp * ted
-                s_prev = s
-                mid_flag = True
-
-                # 2nd-order Costas BPSK phase + frequency correction
-                z_rot = s * np.exp(-1j * phi)
-                zr = z_rot.real
-                zi = z_rot.imag
-                err = (zr * zi) / (zr * zr + zi * zi + 0.05)
-                phi = (phi + freq + kp * err) % two_pi
-                freq = min(max_df, max(-max_df, freq + ki * err))
-                i_pow = 0.98 * i_pow + 0.02 * (zr * zr)
-                q_pow = 0.98 * q_pow + 0.02 * (zi * zi)
-                syms.append(z_rot)
-            mu += omega
+        (
+            out,
+            mu,
+            omega,
+            mid_flag,
+            s_mid,
+            s_prev,
+            phi,
+            freq,
+            i_pow,
+            q_pow,
+        ) = bpsk_loop_fast(
+            buf,
+            self._mu,
+            self._omega_sym,
+            self._mid_flag,
+            self._s_mid,
+            self._s_prev,
+            self._omega_min,
+            self._omega_max,
+            self._ted_kp,
+            self._ted_ki,
+            self._phi,
+            self._freq,
+            self._costas_kp,
+            self._costas_ki,
+            self._max_df,
+            self._i_pow,
+            self._q_pow,
+        )
 
         consume = max(0, min(n_buf - 2, int(mu)))
         self._buf = buf[consume:].copy()
@@ -351,10 +333,7 @@ class BpskDemodulator:
         self._i_pow = float(i_pow)
         self._q_pow = float(q_pow)
 
-        if not syms:
-            return np.zeros(0, dtype=np.complex64)
-        out = np.asarray(syms, dtype=np.complex64)
-        if self._const_ring is not None:
+        if out.size and self._const_ring is not None:
             self._const_ring.extend(out)
         return out
 

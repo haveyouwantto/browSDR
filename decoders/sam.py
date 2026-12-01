@@ -43,6 +43,7 @@ class SAMDecoder(BaseDecoder):
         self._sam_weak = 0
         self._sam_settle = 0
         self._sam_snr_db: Optional[float] = None
+        self._acq_win: Optional[np.ndarray] = None
 
         self.sam_ref_lpf: Optional[np.ndarray] = None
         self._zi_sam_ref: Optional[np.ndarray] = None
@@ -95,7 +96,9 @@ class SAMDecoder(BaseDecoder):
         if buf.size < 4096:
             return None
         nfft = 1 << 14
-        spec = np.abs(np.fft.fftshift(np.fft.fft(buf * np.hanning(buf.size), nfft)))
+        if self._acq_win is None or self._acq_win.size != buf.size:
+            self._acq_win = np.hanning(buf.size).astype(np.float32)
+        spec = np.abs(np.fft.fftshift(np.fft.fft(buf * self._acq_win, nfft)))
         freqs = np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / self.ch_rate))
         mask = np.abs(freqs) <= self.SAM_SEARCH_HZ
         if not mask.any():

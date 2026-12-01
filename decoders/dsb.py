@@ -37,6 +37,7 @@ class DSBDecoder(BaseDecoder):
         self._dsb_weak = 0
         self._dsb_settle = 0
         self._dsb_last_ratio = 0.0
+        self._acq_win: Optional[np.ndarray] = None
 
     @classmethod
     def channel_edges(
@@ -61,7 +62,9 @@ class DSBDecoder(BaseDecoder):
             return None
         nfft = 1 << 14
         sq = buf * buf
-        spec = np.abs(np.fft.fftshift(np.fft.fft(sq * np.hanning(sq.size), nfft)))
+        if self._acq_win is None or self._acq_win.size != sq.size:
+            self._acq_win = np.hanning(sq.size).astype(np.float64)
+        spec = np.abs(np.fft.fftshift(np.fft.fft(sq * self._acq_win, nfft)))
         freqs = np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / self.ch_rate))
         mask = np.abs(freqs) <= 2.0 * self.DSB_SEARCH_HZ
         if not mask.any():

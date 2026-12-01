@@ -7,6 +7,13 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 from scipy import signal
 
+from ._accel import (
+    fir_decim_fast,
+    linear_resample_f32_fast,
+    nco_mul_fast,
+    sosfilt_fast,
+)
+
 AUDIO_FS = 48000
 
 
@@ -97,7 +104,7 @@ class Nco:
         n = x.shape[-1]
         if n == 0 or abs(self._freq) < 1e-6:
             return x
-        y = x * (self._table(n) * self.state)
+        y = nco_mul_fast(x, self._table(n), self.state)
         self.state = np.complex64(
             self.state * np.exp(-2j * np.pi * self._freq * n / self.fs)
         )
@@ -155,7 +162,7 @@ class Decimator:
                 zi = self._zi[i]
                 if zi is None:
                     zi = np.zeros((sos.shape[0], 2), dtype=np.complex64)
-                y, zi = signal.sosfilt(sos, y, zi=zi)
+                y, zi = sosfilt_fast(sos, y, zi, complex_zi=True)
                 self._zi[i] = zi
                 phase = self._phase[i]
                 n_in = y.size
@@ -192,6 +199,7 @@ class FirDecimator:
         taps = signal.firwin(numtaps, cutoff, window=("kaiser", beta))
         self.taps = taps.astype(np.float32)
         self.taps /= self.taps.sum()
+        self._taps_rev = np.ascontiguousarray(self.taps[::-1], dtype=np.float32)
         self.delay = (len(self.taps) - 1) // 2
         self.out_rate = self.fs / self.decim
         self._hist_extra = self.decim - 1
@@ -218,24 +226,28 @@ class FirDecimator:
             self._start_abs = -head
             self._primed = True
 
-        buf = np.concatenate((self._history, x))
-        if buf.dtype != np.complex64:
-            buf = buf.astype(np.complex64)
+        hist = self._history
+        total_len = hist.size + x.size
         i_first = (self._next_abs - self._start_abs) // self.decim
-        i_last = (buf.size - 1) // self.decim
+        i_last = (total_len - 1) // self.decim
         n_out = i_last - i_first + 1
         if n_out <= 0:
             y = np.zeros(0, dtype=np.complex64)
         else:
-            conv = signal.upfirdn(self.taps, buf, 1, self.decim)
-            y = conv[i_first:i_first + n_out]
+            y = fir_decim_fast(
+                hist, x, self.taps, self._taps_rev, self.decim, i_first, n_out
+            )
             self._next_abs += n_out * self.decim
 
         keep_min = len(self.taps) - 1
-        extra = (buf.size - keep_min) % self.decim
+        extra = (total_len - keep_min) % self.decim
         keep = keep_min + extra
-        self._history = buf[-keep:].copy()
-        self._start_abs += buf.size - keep
+        if x.size >= keep:
+            self._history = np.ascontiguousarray(x[-keep:], dtype=np.complex64).copy()
+        else:
+            merged = np.concatenate((hist, x.astype(np.complex64, copy=False)))
+            self._history = np.ascontiguousarray(merged[-keep:], dtype=np.complex64).copy()
+        self._start_abs += total_len - keep
         self.in_count += x.size
         return y
 
@@ -364,16 +376,13 @@ class LinearResampler:
             self.in_count += x.size
             return np.zeros(0, dtype=np.float32)
 
-        pos = np.arange(j0, j0 + n_out, dtype=np.int64) * self.p
-        i0 = pos // self.q - base
-        frac = (pos % self.q).astype(np.float32) / self.q
-        y = buf[i0] * (1.0 - frac) + buf[i0 + 1] * frac
+        y = linear_resample_f32_fast(buf, base, j0, n_out, self.p, self.q)
 
         self.out_count = j0 + n_out
         self.in_count += x.size
         self.prev = np.float32(x[-1])
         self.have_prev = True
-        return y.astype(np.float32, copy=False)
+        return y
 
 
 class AudioAgc:

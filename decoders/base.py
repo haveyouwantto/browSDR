@@ -7,9 +7,9 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-from scipy import signal
 
-from .common import AudioAgc, Decimator, FirDecimator, LinearResampler
+from ._accel import sosfilt_fast
+from .common import AudioAgc, Decimator, FirDecimator, LinearResampler, MultiFirDecimator
 
 
 @dataclass
@@ -98,8 +98,23 @@ class BaseDecoder(ABC):
     def build_decimator(
         cls, mode: str, fs: float, decim: int, passband: float, bw: float
     ):
-        fir = FirDecimator(fs, decim, passband=passband, atten=45.0)
         ch_rate = fs / max(1, decim)
+        if decim >= 12:
+            for d1 in (8, 7, 6, 5, 4, 3):
+                if decim % d1 != 0:
+                    continue
+                d2 = decim // d1
+                if d2 < 3:
+                    continue
+                r1 = fs / d1
+                sb_final = 0.5 * ch_rate
+                if r1 >= max(2.2 * sb_final, 2.5 * passband):
+                    st1_sb = max(passband * 1.1, r1 - sb_final)
+                    s1 = FirDecimator(fs, d1, passband=passband, stopband=st1_sb, atten=45.0)
+                    s2 = FirDecimator(r1, d2, passband=passband, stopband=sb_final, atten=45.0)
+                    if len(s1.taps) * r1 + len(s2.taps) * ch_rate <= 25e6:
+                        return MultiFirDecimator([s1, s2])
+        fir = FirDecimator(fs, decim, passband=passband, atten=45.0)
         if len(fir.taps) * ch_rate <= 20e6:
             return fir
         return Decimator(fs, decim, passband=passband)
@@ -141,7 +156,7 @@ class BaseDecoder(ABC):
                 (sos.shape[0], 2),
                 dtype=np.complex64 if complex_zi else np.float32,
             )
-        y, zi = signal.sosfilt(sos, x, zi=zi)
+        y, zi = sosfilt_fast(sos, x, zi, complex_zi=complex_zi)
         setattr(self, attr, zi)
         return y
 
