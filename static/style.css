@@ -603,7 +603,7 @@ main { flex: 1; min-width: 0; background: #000; position: relative; overflow: hi
 .waterfall-wrapper { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 
 canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
-#scale-canvas { height: 61px; background: #0f1115; flex-shrink: 0; }
+#scale-canvas { height: 24px; background: #0f1115; flex-shrink: 0; }
 #overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
 
 /* rich tooltip */

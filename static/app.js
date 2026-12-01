@@ -28,17 +28,17 @@ const BAND_COLORS = (typeof BAND_TYPE_COLORS !== 'undefined') ? BAND_TYPE_COLORS
 let bandRibbonView = null;
 //: one frequency label (and grid line) per this many CSS pixels
 const TICK_PX = 120;
-//: scale canvas = band ribbon (lanes) on top, ticks and labels below
+//: band ribbon overlaid at the top of the spectrum canvas (semi-transparent)
 const RIBBON_LANES = 2;
 const LANE_H = 16;
 const RIBBON_H = RIBBON_LANES * (LANE_H + 1) - 1;
-const SCALE_H = RIBBON_H + 28;
+const SCALE_H = 24;
 const CANVAS_FONT_MONO = '"JetBrains Mono", "Cascadia Mono", "Consolas", "Roboto Mono", ui-monospace, monospace';
 function isMobileViewport() {
     return typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth <= 768;
 }
 function scaleHeight() {
-    return RIBBON_H + (isMobileViewport() ? 30 : 28);
+    return isMobileViewport() ? 26 : 24;
 }
 const BAND_AUTO_MODE_KEY = 'browSDR.bandAutoMode';
 let bandAutoMode = true;
@@ -1267,10 +1267,8 @@ function drawFrequencyScale() {
     sctx.fillStyle = '#0f1115';
     sctx.fillRect(0, 0, wLogical, sh);
 
-    drawBandRibbon(wLogical);
-
-    // ticks and frequency labels below the ribbon
-    const y0 = RIBBON_H + 4;
+    // ticks and frequency labels only (band ribbon lives on top of spectrum)
+    const y0 = 0;
     sctx.strokeStyle = '#64748b';
     sctx.fillStyle = '#cbd5e1';
     sctx.font = `500 ${mobile ? '13.5px' : '12.5px'} ${CANVAS_FONT_MONO}`;
@@ -1312,39 +1310,42 @@ function setBandAutoMode(on) {
     try { localStorage.setItem(BAND_AUTO_MODE_KEY, on ? '1' : '0'); } catch (e) { /* ignore */ }
 }
 
-/** Draw the allocations as lanes: every bar has its own row, nothing overprints. */
+/** Draw the allocations as semi-transparent lanes at the top of the spectrum. */
 function drawBandRibbon(w) {
     const span = actualSpan;
     if (!span || typeof layoutBandLanes !== 'function') { ribbonLayout = []; return; }
     const start = centerFreq - span / 2;
     bandRibbonView = { start, span, width: w };
     ribbonLayout = layoutBandLanes(start, start + span, w, RIBBON_LANES, BAND_PLAN_DATA);
+    if (!ribbonLayout.length) return;
 
     const mobile = isMobileViewport();
-    sctx.font = `500 ${mobile ? '11.5px' : '11px'} ${CANVAS_FONT_MONO}`;
-    sctx.textAlign = 'center';
-    sctx.textBaseline = 'middle';
-    const measure = (t) => (sctx.measureText ? sctx.measureText(t).width : 0) || 0;
+    tctx.save();
+    tctx.font = `500 ${mobile ? '11.5px' : '11px'} ${CANVAS_FONT_MONO}`;
+    tctx.textAlign = 'center';
+    tctx.textBaseline = 'middle';
+    const measure = (t) => (tctx.measureText ? tctx.measureText(t).width : 0) || 0;
     for (const it of ribbonLayout) {
-        const y = it.lane * (LANE_H + 1);
+        const y = 2 + it.lane * (LANE_H + 1);
         const bw = it.x2 - it.x1;
         const col = bandColor(it.band.type);
-        sctx.globalAlpha = 0.30;
-        sctx.fillStyle = col;
-        sctx.fillRect(it.x1, y, bw, LANE_H);
-        sctx.globalAlpha = 1;
+        tctx.globalAlpha = 0.20;
+        tctx.fillStyle = col;
+        tctx.fillRect(it.x1, y, bw, LANE_H);
         // solid edge caps: where a bar is cut off by the view they are left out
-        if (!it.clippedL) sctx.fillRect(it.x1, y, 2, LANE_H);
-        if (!it.clippedR) sctx.fillRect(it.x2 - 2, y, 2, LANE_H);
+        tctx.globalAlpha = 0.72;
+        if (!it.clippedL) tctx.fillRect(it.x1, y, 2, LANE_H);
+        if (!it.clippedR) tctx.fillRect(it.x2 - 2, y, 2, LANE_H);
         if (bw > 24) {
             const label = fitBandLabel(it.band, bw - 8, measure);
             if (label) {
-                sctx.fillStyle = '#f8fafc';
-                sctx.fillText(label, (it.x1 + it.x2) / 2, y + LANE_H / 2 + 0.5);
+                tctx.globalAlpha = 0.85;
+                tctx.fillStyle = '#f8fafc';
+                tctx.fillText(label, (it.x1 + it.x2) / 2, y + LANE_H / 2 + 0.5);
             }
         }
     }
-    sctx.textBaseline = 'alphabetic';
+    tctx.restore();
 }
 
 /** Mode / filter suggested by the most specific allocation at ``freq``. */
@@ -1368,16 +1369,25 @@ function applyBandHint(band) {
 
 function bandRibbonFreq(event) {
     if (!bandRibbonView) return null;
-    const rect = scaleCanvas.getBoundingClientRect();
+    const rect = spectrumCanvas.getBoundingClientRect();
     if (!rect.width) return null;
     const x = event.clientX - rect.left;
     return bandRibbonView.start + (x / rect.width) * bandRibbonView.span;
 }
 
-/** True when the pointer is in the band ribbon (above the tick marks). */
+/** True when the pointer is in the band ribbon at the top of the spectrum. */
 function inRibbon(event) {
+    const rect = spectrumCanvas.getBoundingClientRect();
+    const y = event.clientY - rect.top;
+    return y >= 0 && y < RIBBON_H + 5;
+}
+
+function scaleFreq(event) {
+    if (!(actualSpan > 0)) return null;
     const rect = scaleCanvas.getBoundingClientRect();
-    return (event.clientY - rect.top) < RIBBON_H + 3;
+    if (!rect.width) return null;
+    const x = event.clientX - rect.left;
+    return (centerFreq - actualSpan / 2) + (x / rect.width) * actualSpan;
 }
 
 function showBandTip(event, freq) {
@@ -1412,39 +1422,37 @@ function hideBandTip() {
     if (bandTip) bandTip.hidden = true;
 }
 
-scaleCanvas.addEventListener('mousemove', (event) => {
+spectrumCanvas.addEventListener('mousemove', (event) => {
     const freq = bandRibbonFreq(event);
     if (freq === null) return;
     if (inRibbon(event)) {
         const hit = typeof bandsAt === 'function' && bandsAt(freq, BAND_PLAN_DATA).length > 0;
-        scaleCanvas.style.cursor = hit ? 'pointer' : 'crosshair';
+        spectrumCanvas.style.cursor = hit ? 'pointer' : 'crosshair';
         showBandTip(event, freq);
     } else {
-        scaleCanvas.style.cursor = 'crosshair';
+        spectrumCanvas.style.cursor = 'crosshair';
         hideBandTip();
     }
 });
 
-scaleCanvas.addEventListener('mouseleave', () => {
+spectrumCanvas.addEventListener('mouseleave', () => {
     hideBandTip();
-    scaleCanvas.style.cursor = '';
+    spectrumCanvas.style.cursor = 'crosshair';
 });
 
-scaleCanvas.addEventListener('click', (event) => {
-    const freq = bandRibbonFreq(event);
-    if (freq === null) return;
-    if (bandAutoMode && inRibbon(event)) applyBandHint(bandHintAt(freq));
-    setDemodFreq(snapTuneFreq(freq));
-});
-
-/** Double click on a bar: zoom the view to that allocation. */
-scaleCanvas.addEventListener('dblclick', (event) => {
+/** Double click on a ribbon bar: zoom the view to that allocation. */
+spectrumCanvas.addEventListener('dblclick', (event) => {
     const freq = bandRibbonFreq(event);
     if (freq === null || !inRibbon(event) || typeof bandsAt !== 'function') return;
     const band = bandsAt(freq, BAND_PLAN_DATA)[0];
     if (!band) return;
     const span = Math.min(sampleRate, Math.max((band.hi - band.lo) * 1.1, 20000));
     applyView(span, (band.lo + band.hi) / 2);
+});
+
+scaleCanvas.addEventListener('click', (event) => {
+    const freq = scaleFreq(event);
+    if (freq !== null) setDemodFreq(snapTuneFreq(freq));
 });
 
 scaleCanvas.addEventListener('wheel', (event) => {
@@ -1493,6 +1501,9 @@ function renderSpectrum(fft) {
         tctx.stroke();
         tctx.fillText(db.toFixed(0), 4, y - 2);
     }
+
+    // semi-transparent band-plan ribbon at the top of the spectrum
+    drawBandRibbon(wLogical);
 
     // trace (smoothed heights; the waterfall uses the raw bins)
     const trace = (specSmooth && fft && specSmooth.length === fft.length)
@@ -1594,7 +1605,7 @@ function drawSpectrumBookmarks(startFreq, endFreq, span, wLogical, hLogical) {
         }
         if (row < 0) continue;
         rowEnds[row] = px + pw;
-        const py = 6 + row * (rowH + rowGap);
+        const py = RIBBON_H + 6 + row * (rowH + rowGap);
 
         tctx.fillStyle = 'rgba(22, 24, 30, 0.88)';
         tctx.fillRect(px, py, pw, rowH);
@@ -2181,6 +2192,10 @@ function attachGestures(el) {
                 if (hitBm && typeof browsdrUi !== 'undefined' && browsdrUi.tuneTo) {
                     browsdrUi.tuneTo(hitBm.bm);
                 } else {
+                    if (el === spectrumCanvas && bandAutoMode && inRibbon(e)) {
+                        const rFreq = bandRibbonFreq(e);
+                        if (rFreq !== null) applyBandHint(bandHintAt(rFreq));
+                    }
                     tuneAt(e.clientX, rect);
                 }
             }
