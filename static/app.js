@@ -244,6 +244,11 @@ document.addEventListener('pointerdown', (e) => {
 document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && fabOpen) setFabOpen(false);
 });
+if (typeof document !== 'undefined' && document.addEventListener) {
+    const blockPageGesture = (e) => { if (e && e.preventDefault) e.preventDefault(); };
+    document.addEventListener('gesturestart', blockPageGesture, { passive: false });
+    document.addEventListener('gesturechange', blockPageGesture, { passive: false });
+}
 
 /** 12 digit dial: one column per power of ten. */
 function buildDial() {
