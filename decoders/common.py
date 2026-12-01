@@ -1,0 +1,429 @@
+"""Shared DSP primitives used by decoders and the receiver front-end."""
+
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+from scipy import signal
+
+AUDIO_FS = 48000
+
+
+def lowpass(fs: float, cutoff: float, order: int = 4, atten: float = 60.0) -> np.ndarray:
+    """Elliptic low-pass as second order sections (float32)."""
+    cutoff = max(min(cutoff, 0.45 * fs), fs * 1e-6)
+    return signal.ellip(
+        order, 0.5, atten, cutoff / (fs / 2.0), btype="low", output="sos"
+    ).astype(np.float32)
+
+
+def steep_lowpass(
+    fs: float,
+    passband: float,
+    stopband: float,
+    atten: float = 70.0,
+    ripple: float = 0.5,
+    max_order: int = 12,
+) -> np.ndarray:
+    """Elliptic channel filter with a narrow transition band."""
+    nyq = 0.5 * fs
+    stopband = min(max(stopband, passband * 1.02), 0.495 * fs)
+    passband = min(max(passband, fs * 1e-5), 0.97 * stopband)
+    try:
+        order, wn = signal.ellipord(passband / nyq, stopband / nyq, ripple, atten)
+    except Exception:  # noqa: BLE001
+        order, wn = 6, passband / nyq
+    order = int(max(2, min(int(order), max_order)))
+    return signal.ellip(
+        order, ripple, atten, wn, btype="low", output="sos"
+    ).astype(np.float32)
+
+
+def deemph_sos(fs: float, tau: float) -> np.ndarray:
+    a = float(1.0 - np.exp(-1.0 / (fs * tau)))
+    return np.asarray(
+        signal.tf2sos([a, 0.0, 0.0], [1.0, -(1.0 - a), 0.0]), dtype=np.float32
+    )
+
+
+def _split_decim(decim: int, max_stage: int = 12) -> List[int]:
+    """Factor a decimation ratio into a few cheap stages."""
+    stages: List[int] = []
+    d = int(decim)
+    while d > 1:
+        f = min(d, max_stage)
+        while f > 1 and d % f:
+            f -= 1
+        if f < 2:
+            f = d
+        stages.append(f)
+        d //= f
+    return stages
+
+
+class Nco:
+    """Stateful complex mixer ``exp(-2j*pi*f*n/fs)``."""
+
+    def __init__(self, fs: float, freq: float = 0.0):
+        self.fs = float(fs)
+        self._freq = float(freq)
+        self.state = np.complex64(1.0)
+        self._tables: Dict[int, np.ndarray] = {}
+
+    @property
+    def freq(self) -> float:
+        return self._freq
+
+    @freq.setter
+    def freq(self, value: float) -> None:
+        value = float(value)
+        if value != self._freq:
+            self._freq = value
+            self._tables.clear()
+
+    def _table(self, n: int) -> np.ndarray:
+        table = self._tables.get(n)
+        if table is None:
+            if len(self._tables) > 8:
+                self._tables.clear()
+            table = np.exp(
+                -2j * np.pi * self._freq * np.arange(n, dtype=np.float64) / self.fs
+            ).astype(np.complex64)
+            self._tables[n] = table
+        return table
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        n = x.shape[-1]
+        if n == 0 or abs(self._freq) < 1e-6:
+            return x
+        y = x * (self._table(n) * self.state)
+        self.state = np.complex64(
+            self.state * np.exp(-2j * np.pi * self._freq * n / self.fs)
+        )
+        return y
+
+    def reset(self) -> None:
+        self.state = np.complex64(1.0)
+
+
+class Decimator:
+    """Multi-stage, stateful complex decimator with anti-alias filtering."""
+
+    def __init__(
+        self,
+        fs: float,
+        decim: int,
+        passband: Optional[float] = None,
+        atten: float = 60.0,
+    ):
+        self.fs = float(fs)
+        self.decim = max(1, int(decim))
+        self.stages: List[Tuple[int, np.ndarray]] = []
+        fs_in = self.fs
+        if passband is None:
+            passband = 0.4 * self.fs / self.decim
+        for factor in _split_decim(self.decim):
+            out_rate = fs_in / factor
+            wp = min(passband, 0.42 * out_rate)
+            ws = 0.5 * out_rate
+            wp = min(wp, 0.97 * ws)
+            try:
+                order, wn = signal.ellipord(
+                    wp / (fs_in / 2.0), ws / (fs_in / 2.0), 0.5, atten
+                )
+            except Exception:  # noqa: BLE001
+                order, wn = 6, wp / (fs_in / 2.0)
+            order = int(max(2, min(int(order), 8)))
+            sos = signal.ellip(
+                order, 0.5, atten, wn, btype="low", output="sos"
+            ).astype(np.float32)
+            self.stages.append((factor, sos))
+            fs_in = out_rate
+        self.out_rate = fs_in
+        self._zi: List[Optional[np.ndarray]] = [None] * len(self.stages)
+        self._phase: List[int] = [0] * len(self.stages)
+
+    def reset(self) -> None:
+        self._zi = [None] * len(self.stages)
+        self._phase = [0] * len(self.stages)
+
+    def process(self, x: np.ndarray, stateful: bool = True) -> np.ndarray:
+        y = x
+        for i, (factor, sos) in enumerate(self.stages):
+            if stateful:
+                zi = self._zi[i]
+                if zi is None:
+                    zi = np.zeros((sos.shape[0], 2), dtype=np.complex64)
+                y, zi = signal.sosfilt(sos, y, zi=zi)
+                self._zi[i] = zi
+                phase = self._phase[i]
+                n_in = y.size
+                y = y[phase::factor]
+                self._phase[i] = (phase - n_in) % factor
+            else:
+                y = signal.sosfilt(sos, y)
+                y = y[::factor]
+        return y
+
+
+class FirDecimator:
+    """Linear-phase (FIR) polyphase decimator."""
+
+    def __init__(
+        self,
+        fs: float,
+        decim: int,
+        passband: float,
+        stopband: Optional[float] = None,
+        atten: float = 50.0,
+    ):
+        self.fs = float(fs)
+        self.decim = max(1, int(decim))
+        nyq = self.fs / 2.0
+        stopband = float(stopband if stopband is not None else 0.5 * self.fs / self.decim)
+        passband = min(float(passband), 0.97 * stopband)
+        width = max((stopband - passband) / nyq, 1e-4)
+        numtaps, beta = signal.kaiserord(atten, width)
+        numtaps = int(max(numtaps, 3))
+        if numtaps % 2 == 0:
+            numtaps += 1
+        cutoff = 0.5 * (passband + stopband) / nyq
+        taps = signal.firwin(numtaps, cutoff, window=("kaiser", beta))
+        self.taps = taps.astype(np.float32)
+        self.taps /= self.taps.sum()
+        self.delay = (len(self.taps) - 1) // 2
+        self.out_rate = self.fs / self.decim
+        self._hist_extra = self.decim - 1
+        self.reset()
+
+    def reset(self) -> None:
+        self._history = np.zeros(len(self.taps) - 1 + self._hist_extra, dtype=np.complex64)
+        self._start_abs = 0
+        self._next_abs = 0
+        self.in_count = 0
+        self._primed = False
+
+    def process(self, x: np.ndarray, stateful: bool = True) -> np.ndarray:
+        if x.size == 0:
+            return x
+        if not stateful:
+            y = signal.upfirdn(self.taps, x, 1, self.decim)
+            skip = self.delay // self.decim
+            return y[skip:]
+        if not self._primed:
+            head = len(self.taps) - 1
+            head += (-head) % self.decim
+            self._history = np.zeros(head, dtype=np.complex64)
+            self._start_abs = -head
+            self._primed = True
+
+        buf = np.concatenate((self._history, x))
+        if buf.dtype != np.complex64:
+            buf = buf.astype(np.complex64)
+        i_first = (self._next_abs - self._start_abs) // self.decim
+        i_last = (buf.size - 1) // self.decim
+        n_out = i_last - i_first + 1
+        if n_out <= 0:
+            y = np.zeros(0, dtype=np.complex64)
+        else:
+            conv = signal.upfirdn(self.taps, buf, 1, self.decim)
+            y = conv[i_first:i_first + n_out]
+            self._next_abs += n_out * self.decim
+
+        keep_min = len(self.taps) - 1
+        extra = (buf.size - keep_min) % self.decim
+        keep = keep_min + extra
+        self._history = buf[-keep:].copy()
+        self._start_abs += buf.size - keep
+        self.in_count += x.size
+        return y
+
+
+class MultiFirDecimator:
+    """Cascade of linear-phase :class:`FirDecimator` stages for high rates."""
+
+    def __init__(self, stages: List[FirDecimator]):
+        self.stages = stages
+        self.decim = 1
+        for s in stages:
+            self.decim *= s.decim
+        self.out_rate = stages[-1].out_rate
+
+    def reset(self) -> None:
+        for s in self.stages:
+            s.reset()
+
+    def process(self, x: np.ndarray, stateful: bool = True) -> np.ndarray:
+        y = x
+        for s in self.stages:
+            y = s.process(y, stateful=stateful)
+        return y
+
+
+def _smooth_wfm_decim(fs: float, min_rate: float = 320_000.0) -> int:
+    """Pick a composite decimation ratio keeping ``ch_rate >= min_rate``."""
+    d_max = max(1, int(fs // min_rate))
+    if d_max < 4:
+        return d_max
+    best = None
+    best_score = (999, 0)
+    for d in range(d_max, max(3, d_max - 5), -1):
+        rem = d
+        factors: List[int] = []
+        for f in (5, 4, 3, 2):
+            while rem % f == 0:
+                factors.append(f)
+                rem //= f
+        if rem != 1:
+            continue
+        score = (min(factors), -d)
+        if score < best_score:
+            best_score = score
+            best = d
+    return best if best is not None else d_max
+
+
+def _build_wfm_decimator(
+    fs: float, decim: int, pb: float, sb: float, atten: float = 55.0
+):
+    factors: List[int] = []
+    d = int(decim)
+    cur_fs = float(fs)
+    while d >= 4:
+        picked = None
+        for f in (5, 4, 3, 2):
+            if d % f == 0 and (cur_fs / f) >= max(2.2 * sb, 450e3) and (d // f) >= 2:
+                picked = f
+                break
+        if picked is None:
+            break
+        factors.append(picked)
+        cur_fs /= picked
+        d //= picked
+    factors.append(d)
+
+    stages: List[FirDecimator] = []
+    f_in = float(fs)
+    for idx, f in enumerate(factors):
+        f_out = f_in / f
+        if idx < len(factors) - 1:
+            st_sb = max(pb * 1.1, f_out - sb)
+            stages.append(FirDecimator(f_in, f, passband=pb, stopband=st_sb, atten=atten))
+        else:
+            stages.append(FirDecimator(f_in, f, passband=pb, stopband=sb, atten=atten))
+        f_in = f_out
+    return MultiFirDecimator(stages) if len(stages) > 1 else stages[0]
+
+
+class LinearResampler:
+    """Sample-exact rational resampler using linear interpolation."""
+
+    def __init__(self, fs_in: float, fs_out: float = AUDIO_FS):
+        from fractions import Fraction
+
+        self._imag: Optional["LinearResampler"] = None
+        ratio = Fraction(float(fs_in) / float(fs_out)).limit_denominator(1_000_000)
+        self.p = int(ratio.numerator)
+        self.q = int(ratio.denominator)
+        self.prev = np.float32(0.0)
+        self.have_prev = False
+        self.in_count = 0
+        self.out_count = 0
+
+    def reset(self) -> None:
+        self.have_prev = False
+        self.in_count = 0
+        self.out_count = 0
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        x = np.asarray(x)
+        if np.iscomplexobj(x):
+            if self._imag is None:
+                self._imag = LinearResampler(self.p, self.q)
+            return self.process(x.real) + 1j * self._imag.process(x.imag)
+        x = x.astype(np.float32, copy=False)
+        if x.size == 0:
+            return x
+        if self.have_prev:
+            buf = np.empty(x.size + 1, dtype=np.float32)
+            buf[0] = self.prev
+            buf[1:] = x
+            base = self.in_count - 1
+        else:
+            buf = x
+            base = 0
+
+        last = base + buf.size - 1
+        j0 = self.out_count
+        jmax = (last * self.q - 1) // self.p
+        n_out = jmax - j0 + 1
+        if n_out <= 0:
+            self.prev = np.float32(x[-1])
+            self.have_prev = True
+            self.in_count += x.size
+            return np.zeros(0, dtype=np.float32)
+
+        pos = np.arange(j0, j0 + n_out, dtype=np.int64) * self.p
+        i0 = pos // self.q - base
+        frac = (pos % self.q).astype(np.float32) / self.q
+        y = buf[i0] * (1.0 - frac) + buf[i0 + 1] * frac
+
+        self.out_count = j0 + n_out
+        self.in_count += x.size
+        self.prev = np.float32(x[-1])
+        self.have_prev = True
+        return y.astype(np.float32, copy=False)
+
+
+class AudioAgc:
+    """Peak AGC with attack/release, driven by block statistics."""
+
+    def __init__(
+        self,
+        target: float = 0.5,
+        attack: float = 0.5,
+        release: float = 0.999,
+        max_gain: float = 5000.0,
+    ):
+        self.target = target
+        self.attack = attack
+        self.release = release
+        self.max_gain = max_gain
+        self.gain = 0.0
+        self._peak = 0.0
+
+    def reset(self) -> None:
+        self.gain = 0.0
+        self._peak = 0.0
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        if x.size == 0:
+            return x
+        peak = float(np.max(np.abs(x)))
+        if not np.isfinite(peak) or peak <= 0.0:
+            return x
+        if self.gain <= 0.0:
+            self.gain = self.target / peak
+        coeff = self.attack if peak > self._peak else self.release
+        self._peak = coeff * self._peak + (1.0 - coeff) * peak
+        target_gain = min(self.target / max(self._peak, 1e-12), self.max_gain)
+        self.gain = coeff * self.gain + (1.0 - coeff) * target_gain
+        return (x * self.gain).astype(np.float32, copy=False)
+
+
+class DcBlocker:
+    """First order DC blocker (carrier removal for AM)."""
+
+    def __init__(self, fs: float, cutoff: float = 20.0):
+        self.a = float(np.exp(-2.0 * np.pi * cutoff / fs))
+        self.b = np.asarray([1.0, -1.0], dtype=np.float32)
+        self.a_coeff = np.asarray([1.0, -self.a], dtype=np.float32)
+        self.zi = np.zeros(1, dtype=np.float32)
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        y, self.zi = signal.lfilter(self.b, self.a_coeff, x, zi=self.zi)
+        return y
+
+    def reset(self) -> None:
+        self.zi = np.zeros(1, dtype=np.float32)

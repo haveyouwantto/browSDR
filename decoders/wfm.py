@@ -1,0 +1,216 @@
+"""Broadcast Wideband FM (WFM) mono + 19 kHz pilot stereo decoder."""
+
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+from .base import BaseDecoder, DecoderContext
+from .common import (
+    AudioAgc,
+    DcBlocker,
+    LinearResampler,
+    Nco,
+    _build_wfm_decimator,
+    _smooth_wfm_decim,
+    deemph_sos,
+    lowpass,
+)
+
+
+class WFMDecoder(BaseDecoder):
+    modes = ("WFM",)
+    titles = {"WFM": "WFM · Broadcast FM"}
+
+    def __init__(self, ctx: DecoderContext) -> None:
+        super().__init__(ctx)
+        self.audio_lpf = lowpass(ctx.ch_rate, 15_000.0, order=6)
+        self.mono_lpf = lowpass(ctx.ch_rate, 15_000.0, order=6)
+        self.lmr_lpf = lowpass(ctx.ch_rate, 15_000.0, order=6)
+        self.deemph = deemph_sos(ctx.ch_rate / max(1, ctx.ad1), 75e-6)
+        self.dcblock = DcBlocker(ctx.ch_rate, 20.0)
+        self.audio_agc = AudioAgc(target=0.45, attack=0.6, release=0.995, max_gain=3.0)
+
+        self._zi_mono: Optional[np.ndarray] = None
+        self._zi_lmr: Optional[np.ndarray] = None
+        self._zi_mono_de: Optional[np.ndarray] = None
+        self._zi_lmr_de: Optional[np.ndarray] = None
+        self._zi_pilot: Optional[np.ndarray] = None
+        self._zi_guard: Optional[np.ndarray] = None
+        self._wfm_phase1 = 0
+        self._wfm_phase2 = 0
+
+        self.rs_mono = LinearResampler(ctx.audio_rate, ctx.audio_fs)
+        self.rs_lmr = LinearResampler(ctx.audio_rate, ctx.audio_fs)
+        self.nco_pilot = Nco(ctx.ch_rate, 19_000.0)
+        self.nco_sub = Nco(ctx.ch_rate, -38_000.0)
+        self.pilot_lpf = lowpass(ctx.ch_rate, 80.0, order=2)
+        self.nco_guard = Nco(ctx.ch_rate, 21_000.0)
+        self.guard_lpf = lowpass(ctx.ch_rate, 500.0, order=2)
+
+        self._pilot_amp = 0.0
+        self._guard_power = 0.0
+        self._last_sample = np.complex64(0.0)
+        self._have_last = False
+        self.stereo = False
+        self._wfm_last_snr = 0.0
+        self._wfm_last_blend = 0.0
+        self._diag_mpx_smooth: Optional[np.ndarray] = None
+
+    @classmethod
+    def channel_target(cls, mode: str, bw: float, fs: float, audio_fs: int) -> float:
+        return max(512_000.0, float(audio_fs))
+
+    @classmethod
+    def select_decim(cls, mode: str, bw: float, fs: float, audio_fs: int) -> int:
+        return _smooth_wfm_decim(fs)
+
+    @classmethod
+    def build_decimator(
+        cls, mode: str, fs: float, decim: int, passband: float, bw: float
+    ):
+        ch_rate = fs / max(1, decim)
+        pb = min(passband, 88e3, 0.36 * ch_rate)
+        sb = min(0.48 * ch_rate, max(pb + 35e3, min(140e3, 0.5 * bw + 40e3)))
+        return _build_wfm_decimator(fs, decim, pb=pb, sb=sb, atten=55.0)
+
+    @property
+    def pilot_amp(self) -> float:
+        return self._pilot_amp
+
+    def _wfm(self, mpx: np.ndarray) -> np.ndarray:
+        p19 = self.nco_pilot.process(mpx)
+        p_lp = self._sos(self.pilot_lpf, p19, "_zi_pilot", complex_zi=True)
+        probe = p_lp[::8]
+        power = float(np.mean(np.square(probe.real) + np.square(probe.imag))) + 1e-12
+        amp = float(np.sqrt(power))
+        self._pilot_amp = 0.9 * self._pilot_amp + 0.1 * amp
+
+        g21 = self.nco_guard.process(mpx)
+        g_lp = self._sos(self.guard_lpf, g21, "_zi_guard", complex_zi=True)
+        g_probe = g_lp[::8]
+        g_power = (
+            float(np.mean(np.square(g_probe.real) + np.square(g_probe.imag)))
+            * (80.0 / 500.0)
+        )
+        self._guard_power = (
+            g_power if self._guard_power <= 0.0
+            else 0.9 * self._guard_power + 0.1 * g_power
+        )
+        pilot_snr = (self._pilot_amp * self._pilot_amp) / max(self._guard_power, 1e-12)
+        stereo = (self._pilot_amp > 0.010) and (pilot_snr > 16.0)
+        self.stereo = stereo
+        blend = float(np.clip((pilot_snr - 16.0) / 500.0, 0.0, 1.0)) ** 0.5
+        self._wfm_last_snr = float(pilot_snr)
+        self._wfm_last_blend = float(blend if stereo else 0.0)
+
+        mono = self._sos(self.mono_lpf, mpx, "_zi_mono")
+        p38 = self.nco_sub.process(p_lp * p_lp)
+        lmr = mpx.real * p38.real + mpx.imag * p38.imag
+        lmr *= np.float32(2.0 / power)
+        lmr = self._sos(self.lmr_lpf, lmr, "_zi_lmr")
+
+        if self.ad1 > 1:
+            n_m = mono.size
+            ph1 = self._wfm_phase1
+            mono = mono[ph1::self.ad1]
+            lmr = lmr[ph1::self.ad1]
+            self._wfm_phase1 = (ph1 - n_m) % self.ad1
+        mono = self._sos(self.deemph, mono, "_zi_mono_de")
+        lmr = self._sos(self.deemph, lmr, "_zi_lmr_de")
+        if self.ad2 > 1:
+            n_m2 = mono.size
+            ph2 = self._wfm_phase2
+            mono = mono[ph2::self.ad2]
+            lmr = lmr[ph2::self.ad2]
+            self._wfm_phase2 = (ph2 - n_m2) % self.ad2
+        mono = self.rs_mono.process(mono)
+        lmr = self.rs_lmr.process(lmr)
+
+        if stereo:
+            k = min(mono.size, lmr.size)
+            if k == 0:
+                return np.zeros(0, dtype=np.float32)
+            lmr_s = lmr[:k] * np.float32(blend)
+            out = np.empty((k, 2), dtype=np.float32)
+            out[:, 0] = 0.5 * (mono[:k] + lmr_s)
+            out[:, 1] = 0.5 * (mono[:k] - lmr_s)
+        elif self.stereo_enabled:
+            out = np.repeat(mono[:, None], 2, axis=1)
+        else:
+            out = mono
+
+        if self.audio_agc is not None and out.size:
+            out = self.audio_agc.process(out)
+        return out.astype(np.float32, copy=False)
+
+    def process(
+        self, y: np.ndarray, capture_diag: bool = False
+    ) -> Tuple[np.ndarray, Optional[List[Dict[str, object]]]]:
+        if self._have_last:
+            prev = np.empty(y.size + 1, dtype=np.complex64)
+            prev[0] = self._last_sample
+            prev[1:] = y
+        else:
+            prev = y
+        disc = np.angle(prev[1:] * np.conj(prev[:-1]))
+        self._last_sample = np.complex64(y[-1])
+        self._have_last = True
+
+        mpx = disc * (self.ch_rate / (2.0 * np.pi)) / 75_000.0
+        mpx = self.dcblock.process(mpx)
+        audio = self._wfm(mpx.astype(np.float32))
+
+        if not capture_diag:
+            return audio, None
+
+        stereo = bool(self.stereo)
+        snr_db = float(10.0 * np.log10(max(self._wfm_last_snr, 1e-6)))
+        blend = float(np.clip(self._wfm_last_blend, 0.0, 1.0))
+        widgets: List[Dict[str, object]] = [
+            {
+                "id": "stereo",
+                "type": "badge",
+                "label": "Output",
+                "value": "STEREO" if stereo else "MONO",
+                "tone": "ok" if stereo else "neutral",
+            },
+            {"id": "pilot_snr", "type": "metric", "label": "Pilot SNR", "value": f"{snr_db:.1f}", "unit": "dB"},
+            {"id": "pilot", "type": "metric", "label": "19k Pilot", "value": f"{self._pilot_amp:.3f}", "unit": ""},
+            {"id": "agc", "type": "metric", "label": "AGC", "value": f"{self._agc_db():+.1f}", "unit": "dB"},
+            {
+                "id": "blend",
+                "type": "meter",
+                "label": "Stereo blend",
+                "value": round(blend, 3),
+                "min": 0.0,
+                "max": 1.0,
+                "display": f"{blend * 100:.0f}%",
+                "tone": "ok" if stereo else "neutral",
+            },
+        ]
+        if mpx.size:
+            max_khz = min(76.0, 0.48 * self.ch_rate / 1000.0)
+            markers = [
+                {"x": 19.0, "label": "19k", "color": "#facc15"},
+                {"x": 38.0, "label": "38k", "color": "#34d399"},
+            ]
+            if max_khz >= 58.0:
+                markers.append({"x": 57.0, "label": "57k", "color": "#c084fc"})
+            widgets.append(
+                self.build_spectrum(
+                    mpx,
+                    self.ch_rate,
+                    0.0,
+                    max_khz * 1000.0,
+                    label="FM MPX Spectrum",
+                    x_unit="kHz",
+                    x_scale=1000.0,
+                    smooth_attr="_diag_mpx_smooth",
+                    markers=markers,
+                    y_min=-80.0,
+                    y_max=5.0,
+                )
+            )
+        return audio, widgets

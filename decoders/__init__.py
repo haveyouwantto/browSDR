@@ -1,0 +1,71 @@
+"""Pluggable channel decoder registry."""
+
+from __future__ import annotations
+
+from typing import Dict, Tuple, Type
+
+from .am import AMDecoder
+from .base import BaseDecoder, DecoderContext
+from .cw import CWDecoder
+from .dsb import DSBDecoder
+from .nfm import NFMDecoder
+from .raw import RAWDecoder
+from .sam import SAMDecoder
+from .ssb import SSBDecoder
+from .wfm import WFMDecoder
+
+DECODERS: Dict[str, Type[BaseDecoder]] = {}
+MODES_LIST = []
+
+
+def register_decoder(cls: Type[BaseDecoder]) -> Type[BaseDecoder]:
+    for mode in cls.modes:
+        key = mode.upper()
+        DECODERS[key] = cls
+        if key not in MODES_LIST:
+            MODES_LIST.append(key)
+    return cls
+
+
+for _cls in (
+    AMDecoder,
+    SAMDecoder,
+    DSBDecoder,
+    SSBDecoder,
+    CWDecoder,
+    NFMDecoder,
+    WFMDecoder,
+    RAWDecoder,
+):
+    register_decoder(_cls)
+
+MODES: Tuple[str, ...] = tuple(MODES_LIST)
+
+
+def get_decoder_class(mode: str) -> Type[BaseDecoder]:
+    key = (mode or "AM").upper()
+    return DECODERS.get(key, AMDecoder)
+
+
+def create_decoder(ctx: DecoderContext) -> BaseDecoder:
+    cls = get_decoder_class(ctx.mode)
+    return cls(ctx)
+
+
+__all__ = [
+    "AMDecoder",
+    "BaseDecoder",
+    "CWDecoder",
+    "DECODERS",
+    "DSBDecoder",
+    "DecoderContext",
+    "MODES",
+    "NFMDecoder",
+    "RAWDecoder",
+    "SAMDecoder",
+    "SSBDecoder",
+    "WFMDecoder",
+    "create_decoder",
+    "get_decoder_class",
+    "register_decoder",
+]

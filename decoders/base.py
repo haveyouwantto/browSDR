@@ -1,0 +1,290 @@
+"""Abstract base class and shared helpers for modular channel decoders."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+from scipy import signal
+
+from .common import AudioAgc, Decimator, FirDecimator, LinearResampler
+
+
+@dataclass
+class DecoderContext:
+    """Front-end parameters and filters handed to each decoder instance."""
+
+    mode: str
+    bw: float
+    fs: float
+    ch_rate: float
+    audio_fs: int
+    out_fs: int
+    audio_decim: int
+    ad1: int
+    ad2: int
+    audio_rate: float
+    channel_lpf: Optional[np.ndarray]
+    stereo_enabled: bool = True
+
+
+class BaseDecoder(ABC):
+    """Base contract for pluggable channel decoders/demodulators."""
+
+    modes: Tuple[str, ...] = ()
+    titles: Dict[str, str] = {}
+    onesided: bool = False
+
+    def __init__(self, ctx: DecoderContext) -> None:
+        self.ctx = ctx
+        self.mode = ctx.mode
+        self.bw = ctx.bw
+        self.fs = ctx.fs
+        self.ch_rate = ctx.ch_rate
+        self.audio_fs = ctx.audio_fs
+        self.out_fs = ctx.out_fs
+        self.audio_decim = ctx.audio_decim
+        self.ad1 = ctx.ad1
+        self.ad2 = ctx.ad2
+        self.audio_rate = ctx.audio_rate
+        self.channel_lpf = ctx.channel_lpf
+        self.stereo_enabled = ctx.stereo_enabled
+
+        self.audio_lpf: Optional[np.ndarray] = None
+        self.audio_agc: Optional[AudioAgc] = None
+        self.resampler: Optional[LinearResampler] = None
+        self.stereo: bool = False
+
+        self._zi_chan: Optional[np.ndarray] = None
+        self._zi_lpf: Optional[np.ndarray] = None
+        self._zi_audio: Optional[np.ndarray] = None
+        self._audio_phase: int = 0
+        self._diag_iq_scale: float = 0.0
+        self._diag_spec_smooth: Optional[np.ndarray] = None
+
+    # -- front-end planning hooks -----------------------------------------
+    @classmethod
+    def title_for(cls, mode: str) -> str:
+        return cls.titles.get(mode, mode)
+
+    @classmethod
+    def output_rate(cls, mode: str, bw: float, fs: float, audio_fs: int) -> int:
+        return int(audio_fs)
+
+    @classmethod
+    def channel_target(cls, mode: str, bw: float, fs: float, audio_fs: int) -> float:
+        return max(4.0 * bw, float(audio_fs))
+
+    @classmethod
+    def select_decim(cls, mode: str, bw: float, fs: float, audio_fs: int) -> int:
+        target = cls.channel_target(mode, bw, fs, audio_fs)
+        return max(1, int(fs // target))
+
+    @classmethod
+    def passband_for(cls, mode: str, bw: float, ch_rate: float) -> float:
+        half_or_full = bw if cls.onesided else 0.5 * bw
+        return min(half_or_full, 0.42 * ch_rate)
+
+    @classmethod
+    def channel_edges(
+        cls, mode: str, bw: float, ch_rate: float, out_fs: int
+    ) -> Optional[Tuple[float, float]]:
+        return None
+
+    @classmethod
+    def build_decimator(
+        cls, mode: str, fs: float, decim: int, passband: float, bw: float
+    ):
+        fir = FirDecimator(fs, decim, passband=passband, atten=45.0)
+        ch_rate = fs / max(1, decim)
+        if len(fir.taps) * ch_rate <= 20e6:
+            return fir
+        return Decimator(fs, decim, passband=passband)
+
+    # -- runtime contract -------------------------------------------------
+    @abstractmethod
+    def process(
+        self, y: np.ndarray, capture_diag: bool = False
+    ) -> Tuple[np.ndarray, Optional[List[Dict[str, object]]]]:
+        """Decode one complex channel-rate block.
+
+        Returns ``(audio, widgets)`` where ``widgets`` is populated only when
+        ``capture_diag`` is True.
+        """
+
+    def reset(self) -> None:
+        self._zi_chan = None
+        self._zi_lpf = None
+        self._zi_audio = None
+        self._audio_phase = 0
+        self._diag_iq_scale = 0.0
+        self._diag_spec_smooth = None
+        if self.audio_agc is not None:
+            self.audio_agc.reset()
+        if self.resampler is not None:
+            self.resampler.reset()
+
+    @property
+    def pilot_amp(self) -> float:
+        return 0.0
+
+    # -- shared DSP helpers -----------------------------------------------
+    def _sos(
+        self, sos: np.ndarray, x: np.ndarray, attr: str, complex_zi: bool = False
+    ) -> np.ndarray:
+        zi = getattr(self, attr)
+        if zi is None:
+            zi = np.zeros(
+                (sos.shape[0], 2),
+                dtype=np.complex64 if complex_zi else np.float32,
+            )
+        y, zi = signal.sosfilt(sos, x, zi=zi)
+        setattr(self, attr, zi)
+        return y
+
+    def _decim_keep_phase(self, x: np.ndarray, decim: int, attr: str) -> np.ndarray:
+        phase = getattr(self, attr)
+        n_in = x.size
+        y = x[phase::decim]
+        setattr(self, attr, (phase - n_in) % decim)
+        return y
+
+    def _audio_chain(self, audio: np.ndarray, apply_lpf: bool = True) -> np.ndarray:
+        if apply_lpf and self.audio_lpf is not None and audio.size:
+            audio = self._sos(self.audio_lpf, audio, "_zi_audio")
+        if audio.size and self.audio_decim > 1:
+            audio = self._decim_keep_phase(audio, self.audio_decim, "_audio_phase")
+        if self.resampler is not None and audio.size:
+            audio = self.resampler.process(audio)
+        if self.audio_agc is not None and audio.size:
+            audio = self.audio_agc.process(audio)
+        return audio
+
+    # -- shared telemetry helpers -----------------------------------------
+    def _agc_db(self) -> float:
+        gain = float(getattr(self.audio_agc, "gain", 1.0) or 1.0) if self.audio_agc else 1.0
+        return float(20.0 * np.log10(max(gain, 1e-6)))
+
+    @staticmethod
+    def _rms_dbfs(arr: Optional[np.ndarray]) -> float:
+        if arr is None:
+            return -120.0
+        a = np.asarray(arr)
+        if a.size == 0:
+            return -120.0
+        if np.iscomplexobj(a):
+            p = float(np.mean(a.real * a.real + a.imag * a.imag))
+        else:
+            p = float(np.mean(a * a))
+        return float(20.0 * np.log10(max(np.sqrt(max(p, 0.0)), 1e-6)))
+
+    def build_constellation(
+        self, samples: np.ndarray, label: str = "Baseband IQ", max_pts: int = 128
+    ) -> Dict[str, object]:
+        arr = np.asarray(samples)
+        if arr.size == 0:
+            return {
+                "id": "iq",
+                "type": "constellation",
+                "label": label,
+                "points": [],
+                "scale": 1.0,
+                "axes": ["I", "Q"],
+            }
+        if arr.size > max_pts:
+            idx = np.linspace(0, arr.size - 1, max_pts, dtype=np.int32)
+            pts = arr[idx]
+        else:
+            pts = arr
+        mags = np.abs(pts)
+        peak = float(np.percentile(mags, 98)) if mags.size >= 8 else float(np.max(mags))
+        peak = max(peak, 1e-6)
+        if self._diag_iq_scale <= 0.0:
+            self._diag_iq_scale = peak
+        else:
+            self._diag_iq_scale = 0.75 * self._diag_iq_scale + 0.25 * peak
+        scale = max(self._diag_iq_scale * 1.15, 1e-6)
+        coords = [[round(float(z.real), 3), round(float(z.imag), 3)] for z in pts]
+        return {
+            "id": "iq",
+            "type": "constellation",
+            "label": label,
+            "points": coords,
+            "scale": round(float(scale), 4),
+            "axes": ["I", "Q"],
+        }
+
+    def build_spectrum(
+        self,
+        samples: np.ndarray,
+        fs: float,
+        min_hz: float,
+        max_hz: float,
+        *,
+        label: str,
+        x_unit: str = "kHz",
+        x_scale: float = 1000.0,
+        n_bins: int = 160,
+        complex_in: bool = False,
+        smooth_attr: str = "_diag_spec_smooth",
+        markers: Optional[List[Dict[str, object]]] = None,
+        y_min: float = -85.0,
+        y_max: float = 5.0,
+    ) -> Dict[str, object]:
+        x = np.asarray(samples)
+        if x.ndim > 1:
+            x = x[:, 0]
+        nfft = 2048 if x.size >= 2048 else (1024 if x.size >= 1024 else 512)
+        if x.size < nfft:
+            pad = np.zeros(nfft, dtype=x.dtype)
+            pad[-x.size:] = x
+            seg = pad
+        else:
+            seg = x[-nfft:]
+        win = np.hanning(nfft).astype(np.float32)
+        norm = float(np.sum(win)) * 0.5
+        if complex_in:
+            spec = np.fft.fftshift(np.fft.fft(seg * win)) / max(norm, 1e-12)
+            freqs = np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / fs))
+        else:
+            spec = np.fft.rfft(seg.astype(np.float32) * win) / max(norm, 1e-12)
+            freqs = np.fft.rfftfreq(nfft, 1.0 / fs)
+
+        mask = (freqs >= min_hz) & (freqs <= max_hz)
+        if not mask.any():
+            vals = np.full(n_bins, y_min, dtype=np.float32)
+        else:
+            db = 20.0 * np.log10(np.abs(spec[mask]) + 1e-9)
+            if db.size >= n_bins:
+                edges = np.linspace(0, db.size, n_bins + 1, dtype=np.int32)
+                vals = np.array([
+                    float(np.max(db[edges[i]:max(edges[i] + 1, edges[i + 1])]))
+                    for i in range(n_bins)
+                ], dtype=np.float32)
+            else:
+                src_x = np.linspace(0.0, 1.0, db.size)
+                dst_x = np.linspace(0.0, 1.0, n_bins)
+                vals = np.interp(dst_x, src_x, db).astype(np.float32)
+
+        prev = getattr(self, smooth_attr, None)
+        if prev is not None and prev.shape == vals.shape:
+            vals = 0.6 * prev + 0.4 * vals
+        setattr(self, smooth_attr, vals)
+
+        out_w: Dict[str, object] = {
+            "id": "spectrum",
+            "type": "spectrum",
+            "label": label,
+            "data": [round(float(v), 1) for v in vals],
+            "x_min": round(min_hz / x_scale, 2),
+            "x_max": round(max_hz / x_scale, 2),
+            "x_unit": x_unit,
+            "y_min": y_min,
+            "y_max": y_max,
+            "y_unit": "dB",
+        }
+        if markers:
+            out_w["markers"] = markers
+        return out_w
