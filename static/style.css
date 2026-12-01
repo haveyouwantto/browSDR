@@ -638,12 +638,14 @@ input[type="checkbox"] { accent-color: var(--primary); width: 16px; height: 16px
 .dec-plot-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 0.72rem; color: var(--on-surface-variant); }
 .dec-plot-sub { font-family: var(--font-mono); font-size: 0.68rem; color: var(--dim); }
 .dec-canvas {
+    display: block;
     width: 100%;
     height: 150px;
     background: #0f1115;
     border: 1px solid var(--outline-variant);
     border-radius: 6px;
     cursor: default;
+    touch-action: auto;
 }
 .dec-canvas.dec-spectrum { height: 120px; }
 
@@ -681,7 +683,7 @@ main { flex: 1; min-width: 0; background: #0f1115; position: relative; overflow:
 .spectrum-wrapper { height: 30%; min-height: 150px; border-bottom: 1px solid var(--outline-variant); }
 .waterfall-wrapper { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 
-canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+.display-container canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
 #scale-canvas { height: 24px; background: #0f1115; flex-shrink: 0; }
 #overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
 
