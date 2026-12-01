@@ -48,7 +48,7 @@ class WFMDecoder(BaseDecoder):
         self.nco_sub = Nco(ctx.ch_rate, -38_000.0)
         self.pilot_lpf = lowpass(ctx.ch_rate, 80.0, order=2)
         self.nco_guard = Nco(ctx.ch_rate, 21_000.0)
-        self.guard_lpf = lowpass(ctx.ch_rate, 500.0, order=2)
+        self.guard_lpf = lowpass(ctx.ch_rate, 500.0, order=4, atten=60.0)
 
         self._pilot_amp = 0.0
         self._guard_power = 0.0
@@ -139,8 +139,9 @@ class WFMDecoder(BaseDecoder):
         self._wfm_last_blend = float(blend if stereo else 0.0)
 
         mono = self._sos(self.mono_lpf, mpx, "_zi_mono")
-        p38 = self.nco_sub.process(p_lp * p_lp)
-        lmr = mpx.real * p38.real + mpx.imag * p38.imag
+        # ITU-R BS.450-3: pilot sin(19k) -> p_lp = -j*|p_lp|, so +1j * p_lp^2 aligns Re(p38) with sin(38k)
+        p38 = self.nco_sub.process(np.complex64(1j) * p_lp * p_lp)
+        lmr = mpx * p38.real
         lmr *= np.float32(2.0 / power)
         lmr = self._sos(self.lmr_lpf, lmr, "_zi_lmr")
 
