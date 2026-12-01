@@ -227,9 +227,21 @@ function formatBandFreq(hz) {
     return Math.round(hz) + ' Hz';
 }
 
+/** Format a frequency range compactly, sharing the unit when lo and hi match. */
+function formatBandRange(lo, hi) {
+    const a = formatBandFreq(lo);
+    const b = formatBandFreq(hi);
+    const ua = a.split(' ');
+    const ub = b.split(' ');
+    if (ua.length === 2 && ub.length === 2 && ua[1] === ub[1]) {
+        return `${ua[0]}–${ub[0]} ${ub[1]}`;
+    }
+    return `${a} – ${b}`;
+}
+
 if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
         BAND_PLAN, BAND_TYPE_COLORS, BAND_TYPE_ORDER, bandsAt,
-        layoutBandLanes, fitBandLabel, formatBandFreq
+        layoutBandLanes, fitBandLabel, formatBandFreq, formatBandRange
     };
 }

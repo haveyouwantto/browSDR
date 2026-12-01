@@ -162,7 +162,14 @@
         chip.title = title || '';
     }
 
+    function checkPresetRange() {
+        const key = (typeof hwFreqRange !== 'undefined' && hwFreqRange)
+            ? hwFreqRange.minimum + '-' + hwFreqRange.maximum : '0-1e12';
+        if (key !== presetRangeKey) renderPresets();
+    }
+
     function onStatus(st) {
+        checkPresetRange();
         let state;
         if (!st) {
             state = 'offline';
@@ -440,30 +447,40 @@
         });
         renderMemory();
 
-        // dwell detection: no hooks into app.js needed
-        let pending = null;
-        let since = 0;
+        // dwell detection + bookmark highlight driven by tune updates
+        let pendingSig = '';
         let committed = '';
-        setInterval(() => {
-            const cur = currentState();
-            const sig = cur.freq + '|' + cur.mode;
-            if (!pending || pending.sig !== sig) {
-                pending = { sig, cur };
-                since = Date.now();
-                return;
-            }
-            pending.cur = cur;
-            if (Date.now() - since >= DWELL_MS && sig !== committed && cur.freq > 0) {
-                committed = sig;
-                commitUse(cur);
-            }
-        }, 500);
-
-        // highlight the current entry while tuning
+        let dwellTimer = null;
         let lastShown = 0;
-        setInterval(() => {
-            if (Math.round(demodFreq) !== lastShown) { lastShown = Math.round(demodFreq); renderMemory(); }
-        }, 700);
+
+        function handleTune() {
+            const cur = currentState();
+            const rounded = Math.round(cur.freq);
+            if (rounded !== lastShown) {
+                lastShown = rounded;
+                renderMemory();
+            }
+            const sig = cur.freq + '|' + cur.mode;
+            if (sig === pendingSig) return;
+            pendingSig = sig;
+            if (dwellTimer) {
+                clearTimeout(dwellTimer);
+                dwellTimer = null;
+            }
+            if (cur.freq > 0 && sig !== committed) {
+                dwellTimer = setTimeout(() => {
+                    dwellTimer = null;
+                    const latest = currentState();
+                    const latestSig = latest.freq + '|' + latest.mode;
+                    if (latestSig === pendingSig && latestSig !== committed && latest.freq > 0) {
+                        committed = latestSig;
+                        commitUse(latest);
+                    }
+                }, DWELL_MS);
+            }
+        }
+        window.browsdrUi.onTune = handleTune;
+        handleTune();
     }
 
     /* -------------------------------------------------------- quick bands */
@@ -667,7 +684,10 @@
     /* -------------------------------------------------------------- start */
 
     window.browsdrUi = {
-        onStatus, tuneTo, parseFreq, toast, toggleMute: null, relayout,
+        onStatus,
+        onRangeChange: checkPresetRange,
+        onTune: () => {},
+        tuneTo, parseFreq, toast, toggleMute: null, relayout,
         getBookmarks: () => bookmarks.slice(),
     };
 
@@ -686,12 +706,7 @@
             auto.addEventListener('change', () => setBandAutoMode(auto.checked));
         }
 
-        // the radio's frequency range arrives with the first status: re-grey the chips then
-        setInterval(() => {
-            const key = (typeof hwFreqRange !== 'undefined' && hwFreqRange)
-                ? hwFreqRange.minimum + '-' + hwFreqRange.maximum : '0-1e12';
-            if (key !== presetRangeKey) renderPresets();
-        }, 1500);
+        checkPresetRange();
     }
 
     if (typeof setDemodFreq === 'function') init();

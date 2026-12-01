@@ -22,7 +22,7 @@ import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
@@ -563,12 +563,45 @@ class SDRWorker:
         self._next_gc = 0.0
         self._retry_delay = RECONNECT_MIN
         self._last_open_error: Optional[str] = None
+        self._last_streaming = False
+
+        # push notifications for SSE state streams (thread-safe)
+        self._state_waiters: Set[Tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+        self._waiters_lock = threading.Lock()
+        self._on_state_change: Optional[Callable[[], None]] = None
 
         # automatic hardware recentring (filter vs analog bandwidth)
         self.auto_retune = bool(self.config.get("auto_retune", True))
         #: where the passband lands after a retune, as a fraction of the usable
         #: bandwidth away from the LO (keeps it off the DC spike)
         self.retune_offset = float(self.config.get("auto_retune_offset", 0.125))
+
+    # -- state change push -------------------------------------------------
+    def notify_state(self) -> None:
+        cb = self._on_state_change
+        if cb is not None:
+            try:
+                cb()
+            except Exception:  # noqa: BLE001
+                pass
+        with self._waiters_lock:
+            waiters = list(self._state_waiters)
+        for loop, ev in waiters:
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
+
+    def subscribe_state(self) -> Tuple[asyncio.AbstractEventLoop, asyncio.Event]:
+        loop = asyncio.get_running_loop()
+        ev = asyncio.Event()
+        with self._waiters_lock:
+            self._state_waiters.add((loop, ev))
+        return loop, ev
+
+    def unsubscribe_state(self, token: Tuple[asyncio.AbstractEventLoop, asyncio.Event]) -> None:
+        with self._waiters_lock:
+            self._state_waiters.discard(token)
 
     # -- lifecycle --------------------------------------------------------
     def _new_executor(self, name: str, key: str, default: int) -> ThreadPoolExecutor:
@@ -617,6 +650,7 @@ class SDRWorker:
             self._last_open_error = msg
             if self.state != "lost":
                 self.state = "searching"
+            self.notify_state()
             return False
         self._last_open_error = None
         self.source = source
@@ -649,6 +683,7 @@ class SDRWorker:
             f"{self.sample_rate/1e6:.3f} MSps, {self.center_freq/1e6:.4f} MHz, "
             f"format {source.format}, mtu {source.mtu}"
         )
+        self.notify_state()
         return True
 
     async def _release_source(self) -> None:
@@ -735,6 +770,10 @@ class SDRWorker:
                 if self._busy or self._closing:
                     continue
                 if self.source is not None and not self._lost.is_set():
+                    streaming = (time.time() - self.last_sample_time) < 1.0
+                    if streaming != self._last_streaming:
+                        self._last_streaming = streaming
+                        self.notify_state()
                     continue                       # healthy
                 if self.source is not None:        # the hardware thread gave up
                     self._busy = True
@@ -745,6 +784,8 @@ class SDRWorker:
                     self._retry_delay = RECONNECT_MIN
                     self._next_try = time.monotonic() + RECONNECT_MIN
                     self.state = "lost"
+                    self._last_streaming = False
+                    self.notify_state()
                 if time.monotonic() < self._next_try:
                     continue
                 self._busy = True
@@ -758,6 +799,7 @@ class SDRWorker:
                         if had:
                             self.reconnects += 1
                             print(f"SDRWorker: device back (reconnect #{self.reconnects})")
+                            self.notify_state()
                         else:
                             print("SDRWorker: device connected")
                     else:
@@ -786,8 +828,10 @@ class SDRWorker:
                 self.error = f"{type(exc).__name__}: {exc}"
                 print(f"SDRWorker: hardware command failed: {self.error}")
         refresh = getattr(self.source, "refresh_description", None)
-        if cmds and refresh is not None:
-            refresh()
+        if cmds:
+            if refresh is not None:
+                refresh()
+            self.notify_state()
         return bool(cmds)
 
     def _hw_loop(self, src: Source, stop: threading.Event) -> None:
@@ -799,8 +843,10 @@ class SDRWorker:
         def lost(reason: str) -> None:
             self.error = f"device lost: {reason}"
             self.state = "lost"
+            self._last_streaming = False
             print(f"SDRWorker: {self.error}")
             self._lost.set()
+            self.notify_state()
 
         while not stop.is_set():
             if self._apply_commands():
@@ -815,6 +861,7 @@ class SDRWorker:
                 self.error = f"read failed: {type(exc).__name__}: {exc}"
                 if errors == 1:
                     print(f"SDRWorker: {self.error}")
+                    self.notify_state()
                 if errors >= MAX_STREAM_ERRORS:
                     lost(f"{errors} consecutive stream errors")
                     return
@@ -830,6 +877,7 @@ class SDRWorker:
             if errors:
                 errors = 0
                 self.error = None
+                self.notify_state()
             last_ok = time.monotonic()
             view = hw_buf[: 2 * n]
             if fmt == "CS16":
@@ -840,6 +888,9 @@ class SDRWorker:
                 self.ring.write_cu8(view)
             self.samples_seen += n
             self.last_sample_time = time.time()
+            if not self._last_streaming:
+                self._last_streaming = True
+                self.notify_state()
 
     # -- clients ----------------------------------------------------------
     def _rebind_client(self, client: Client) -> None:
@@ -850,6 +901,7 @@ class SDRWorker:
 
     def update_client(self, session_id: str, /, **kwargs) -> Client:
         client = self.clients.get(session_id)
+        created = client is None
         if client is None:
             client = Client(session_id, self.sample_rate, self.center_freq)
             client.denoise = bool(self.config.get("denoise", False))
@@ -862,6 +914,8 @@ class SDRWorker:
         client.update(**kwargs)
         self._apply_hardware(**kwargs)
         self._auto_retune(client, kwargs)
+        if created or any(k not in ("view_center_freq", "zoom", "canvas_width") for k in kwargs):
+            self.notify_state()
         return client
 
     # -- automatic recentring ---------------------------------------------
@@ -961,6 +1015,7 @@ class SDRWorker:
     def set_hardware(self, **kwargs) -> None:
         """Apply hardware settings without creating a session."""
         self._apply_hardware(**kwargs)
+        self.notify_state()
 
     def _apply_hardware(self, **kwargs) -> None:
         if "center_freq" in kwargs:
@@ -1188,6 +1243,8 @@ class SDRWorker:
         stale = [sid for sid, c in self.clients.items() if c.last_seen < cutoff]
         for sid in stale:
             del self.clients[sid]
+        if stale:
+            self.notify_state()
         return len(stale)
 
 
@@ -1206,6 +1263,8 @@ class WorkerManager:
         self.config = dict(config or {})
         self.workers: Dict[str, SDRWorker] = {}
         self.session_device: Dict[str, str] = {}
+        self._state_waiters: Set[Tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+        self._waiters_lock = threading.Lock()
 
         shared = {k: v for k, v in self.config.items() if k not in _MANAGER_ONLY_KEYS}
         entries = self.config.get("devices")
@@ -1223,7 +1282,9 @@ class WorkerManager:
                         if raw.get("source") == "rtl_tcp" and raw.get("rtl_tcp_host") else "")
                     or dev_id
                 )
-                self.workers[dev_id] = SDRWorker(merged, device_id=dev_id, name=name)
+                w = SDRWorker(merged, device_id=dev_id, name=name)
+                w._on_state_change = self.notify_state
+                self.workers[dev_id] = w
         if not self.workers:
             name = str(
                 self.config.get("name")
@@ -1231,10 +1292,32 @@ class WorkerManager:
                 or "Default SDR"
             )
             dev_id = str(self.config.get("device_id") or "default")
-            self.workers[dev_id] = SDRWorker(shared, device_id=dev_id, name=name)
+            w = SDRWorker(shared, device_id=dev_id, name=name)
+            w._on_state_change = self.notify_state
+            self.workers[dev_id] = w
 
         req_default = str(self.config.get("default_device") or "")
         self.default_id = req_default if req_default in self.workers else next(iter(self.workers))
+
+    def notify_state(self) -> None:
+        with self._waiters_lock:
+            waiters = list(self._state_waiters)
+        for loop, ev in waiters:
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
+
+    def subscribe_state(self) -> Tuple[asyncio.AbstractEventLoop, asyncio.Event]:
+        loop = asyncio.get_running_loop()
+        ev = asyncio.Event()
+        with self._waiters_lock:
+            self._state_waiters.add((loop, ev))
+        return loop, ev
+
+    def unsubscribe_state(self, token: Tuple[asyncio.AbstractEventLoop, asyncio.Event]) -> None:
+        with self._waiters_lock:
+            self._state_waiters.discard(token)
 
     def _unique_id(self, base: str) -> str:
         clean = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in base).strip("-") or "dev"
@@ -1308,6 +1391,7 @@ class WorkerManager:
         prefs["zoom"] = 1.0
         client = new_w.update_client(session_id, **prefs)
         client.audio_ptr = new_w.ring.total
+        self.notify_state()
         return new_w, client
 
     def summaries(self) -> List[Dict[str, object]]:
@@ -1343,9 +1427,11 @@ class WorkerManager:
         dev_id = self._unique_id(str(cfg.get("id") or cfg.get("name") or cfg.get("soapy_device") or "dev"))
         name = str(cfg.get("name") or cfg.get("soapy_device") or dev_id)
         w = SDRWorker(merged, device_id=dev_id, name=name)
+        w._on_state_change = self.notify_state
         self.workers[dev_id] = w
         await w.start()
         w.start_supervisor()
+        self.notify_state()
         return w
 
     async def remove_worker(self, device_id: str) -> None:
@@ -1359,6 +1445,7 @@ class WorkerManager:
         for sid in list(w.clients.keys()):
             self.switch_device(sid, self.default_id)
         await w.shutdown()
+        self.notify_state()
 
     def drop_idle_clients(self, max_age: float = 900.0) -> int:
         removed = 0

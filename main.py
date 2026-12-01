@@ -327,19 +327,12 @@ async def api_remove_device(device_id: str) -> JSONResponse:
     return JSONResponse({"status": "ok", "workers": manager.summaries()})
 
 
-@app.get("/api/session/{session_id}")
-async def api_session(session_id: str) -> JSONResponse:
-    worker = _resolve_worker(session_id=session_id)
-    if worker is None:
-        return JSONResponse({"detail": "worker not ready"}, 503)
-    client = worker.clients.get(session_id)
-    if client is None:
-        return JSONResponse({"detail": "unknown session"}, 404)
+def _session_payload(worker: SDRWorker, client) -> dict:
     demod = client.demod
-    return JSONResponse({
+    return {
         "device_id": worker.device_id,
-        "mode": demod.mode,
-        "bw": demod.bw,
+        "mode": getattr(client, "demod_mode", demod.mode),
+        "bw": float(getattr(client, "demod_bw", demod.bw)),
         "demod_freq": client.demod_freq,
         "offset": client.demod_freq - worker.center_freq,
         "channel_rate": demod.ch_rate,
@@ -352,7 +345,18 @@ async def api_session(session_id: str) -> JSONResponse:
         "agc": float(getattr(demod.audio_agc, "gain", 1.0) or 1.0)
         if getattr(demod, "audio_agc", None) else 1.0,
         "audio_ptr_lag": worker.ring.total - client.audio_ptr,
-    })
+    }
+
+
+@app.get("/api/session/{session_id}")
+async def api_session(session_id: str) -> JSONResponse:
+    worker = _resolve_worker(session_id=session_id)
+    if worker is None:
+        return JSONResponse({"detail": "worker not ready"}, 503)
+    client = worker.clients.get(session_id)
+    if client is None:
+        return JSONResponse({"detail": "unknown session"}, 404)
+    return JSONResponse(_session_payload(worker, client))
 
 
 @app.get("/api/config")
@@ -492,7 +496,11 @@ async def get_fft_bin_stream(session_id: str) -> StreamingResponse:
     return StreamingResponse(
         _stream_guard(fft_bin_stream(session_id)),
         media_type="application/octet-stream",
-        headers={"Content-Encoding": "gzip", "Cache-Control": "no-store"},
+        headers={
+            "Content-Encoding": "gzip",
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
@@ -532,17 +540,72 @@ async def get_fft_stream(session_id: str) -> StreamingResponse:
     )
 
 
-async def audio_status_stream(session_id: str):
-    while True:
-        await asyncio.sleep(1.0)
-        yield 'data: {"ping":true}\n\n'
+def _state_fingerprint(st: dict, sess: dict) -> str:
+    st_cmp = {k: v for k, v in st.items() if k != "samples_seen"}
+    sess_cmp = {
+        k: v for k, v in sess.items()
+        if k not in ("audio_ptr_lag", "pilot", "agc", "demod_freq", "offset")
+    }
+    return json.dumps(
+        {"status": st_cmp, "session": sess_cmp},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
 
 
-@app.get("/stream/audio/{session_id}")
-async def get_audio_stream(session_id: str) -> StreamingResponse:
+async def events_stream(session_id: str):
+    """Push status + session changes over SSE instead of client polling."""
+    while manager is None and sdr_worker is None:
+        await asyncio.sleep(0.1)
+
+    hub = manager if manager is not None else sdr_worker
+    assert hub is not None
+    token = hub.subscribe_state()
+    _, ev = token
+    last_fp: str | None = None
+    try:
+        while True:
+            if manager is not None:
+                worker = manager.worker_for(session_id)
+            else:
+                worker = (
+                    sdr_worker
+                    if (sdr_worker is not None and session_id in sdr_worker.clients)
+                    else None
+                )
+            client = worker.clients.get(session_id) if worker is not None else None
+            if worker is None or client is None:
+                yield 'event: reset\ndata: {"reason":"unknown_session"}\n\n'
+                return
+
+            client.touch()
+            ev.clear()
+            st = _status_payload(worker)
+            sess = _session_payload(worker, client)
+            fp = _state_fingerprint(st, sess)
+            if fp != last_fp:
+                last_fp = fp
+                payload = json.dumps(
+                    {"status": st, "session": sess}, separators=(",", ":")
+                )
+                yield f"event: state\ndata: {payload}\n\n"
+
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=15.0)
+                await asyncio.sleep(0.03)
+            except asyncio.TimeoutError:
+                client.touch()
+                yield ": keepalive\n\n"
+    finally:
+        hub.unsubscribe_state(token)
+
+
+@app.get("/stream/events/{session_id}")
+async def get_events_stream(session_id: str) -> StreamingResponse:
     return StreamingResponse(
-        _stream_guard(audio_status_stream(session_id)),
+        _stream_guard(events_stream(session_id)),
         media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )
 
 

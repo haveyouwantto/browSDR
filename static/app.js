@@ -762,6 +762,9 @@ function applyStatus(st) {
 
     document.getElementById('center-freq-input').value = Math.round(centerFreq);
     updateDisplay();
+    if (typeof browsdrUi !== 'undefined' && browsdrUi.onRangeChange) {
+        browsdrUi.onRangeChange();
+    }
 }
 
 const PREFS_KEY = 'browSDR.prefs';
@@ -910,6 +913,7 @@ async function register() {
 
     updateDisplay();
     startFFTStream();
+    startEventStream();
     resizeCanvas();
     requestAnimationFrame(resizeCanvas);
     scanHardwareDevices();
@@ -953,25 +957,44 @@ class PacketParser {
 
 const spectrumBuffer = new Float32Array(8192);
 
+let fftAbort = null;
+let fftReconnectTimer = null;
+let fftStreamGen = 0;
+
 async function startFFTStream() {
+    if (fftReconnectTimer) {
+        clearTimeout(fftReconnectTimer);
+        fftReconnectTimer = null;
+    }
+    if (fftAbort) {
+        try { fftAbort.abort(); } catch (e) { /* ignore */ }
+        fftAbort = null;
+    }
+    const gen = ++fftStreamGen;
     let retry = 0;
     const connect = async () => {
+        if (gen !== fftStreamGen) return;
+        const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        fftAbort = ac;
         try {
-            const response = await fetch(`/stream/fft_bin/${sessionId}`);
+            const response = await fetch(`/stream/fft_bin/${sessionId}`, ac ? { signal: ac.signal } : undefined);
             if (!response.ok) throw new Error(`stream ${response.status}`);
             const reader = response.body.getReader();
             const parser = new PacketParser(handleFFTPacket);
             retry = 0;
             for (; ;) {
                 const { done, value } = await reader.read();
-                if (done) break;
+                if (done || gen !== fftStreamGen) break;
                 parser.push(value);
             }
         } catch (e) {
+            if (gen !== fftStreamGen || (e && e.name === 'AbortError')) return;
             console.error('FFT stream error:', e);
         } finally {
-            const delay = Math.min(5000, 500 * Math.pow(2, retry++));
-            setTimeout(connect, delay);
+            if (gen === fftStreamGen) {
+                const delay = Math.min(5000, 500 * Math.pow(2, retry++));
+                fftReconnectTimer = setTimeout(connect, delay);
+            }
         }
     };
     connect();
@@ -1399,30 +1422,59 @@ function scaleFreq(event) {
     return (centerFreq - actualSpan / 2) + (x / rect.width) * actualSpan;
 }
 
-function showBandTip(event, freq) {
-    if (!bandTip || typeof bandsAt !== 'function') return;
-    const list = bandsAt(freq, BAND_PLAN_DATA);
-    if (!list.length) { bandTip.hidden = true; return; }
-    bandTip.innerHTML = '';
-    const head = document.createElement('div');
-    head.className = 'tip-freq';
-    head.textContent = formatBandFreq(freq);
-    bandTip.appendChild(head);
-    for (const b of list.slice(0, 5)) {
-        const row = document.createElement('div');
-        row.className = 'tip-row';
-        const dot = document.createElement('span');
-        dot.className = 'tip-dot';
-        dot.style.background = bandColor(b.type);
-        const text = document.createElement('span');
-        text.textContent = `${b.name} · ${formatBandFreq(b.lo)} – ${formatBandFreq(b.hi)}`
-            + (b.mode ? ` · ${b.mode}` : '') + (b.note ? ` · ${b.note}` : '');
-        row.appendChild(dot);
-        row.appendChild(text);
-        bandTip.appendChild(row);
+/** Drawn ribbon bar under the pointer, or most specific allocation at ``freq``. */
+function ribbonBandAt(event, freq) {
+    if (ribbonLayout.length) {
+        const rect = spectrumCanvas.getBoundingClientRect();
+        const x = event.clientX - rect.left;
+        const y = event.clientY - rect.top;
+        for (const it of ribbonLayout) {
+            const top = 2 + it.lane * (LANE_H + 1);
+            if (x >= it.x1 && x <= it.x2 && y >= top && y <= top + LANE_H) {
+                return it.band;
+            }
+        }
     }
+    if (freq !== null && typeof bandsAt === 'function') {
+        return bandsAt(freq, BAND_PLAN_DATA)[0] || null;
+    }
+    return null;
+}
+
+function showBandTip(event, freq) {
+    if (!bandTip) return;
+    const b = ribbonBandAt(event, freq);
+    if (!b) { bandTip.hidden = true; return; }
+    bandTip.innerHTML = '';
+
+    const row = document.createElement('div');
+    row.className = 'tip-row';
+    const dot = document.createElement('span');
+    dot.className = 'tip-dot';
+    dot.style.background = bandColor(b.type);
+    const name = document.createElement('span');
+    name.className = 'tip-name';
+    name.textContent = b.name;
+    row.appendChild(dot);
+    row.appendChild(name);
+    if (b.mode) {
+        const mode = document.createElement('span');
+        mode.className = 'tip-mode';
+        mode.textContent = b.mode;
+        row.appendChild(mode);
+    }
+    bandTip.appendChild(row);
+
+    const range = document.createElement('div');
+    range.className = 'tip-range';
+    range.textContent = (typeof formatBandRange === 'function')
+        ? formatBandRange(b.lo, b.hi)
+        : `${formatBandFreq(b.lo)} – ${formatBandFreq(b.hi)}`;
+    bandTip.appendChild(range);
+
     bandTip.hidden = false;
-    const x = Math.min(event.clientX + 14, (window.innerWidth || 1200) - 330);
+    const tipW = bandTip.offsetWidth || 220;
+    const x = Math.min(event.clientX + 14, (window.innerWidth || 1200) - tipW - 10);
     bandTip.style.left = Math.max(4, x) + 'px';
     bandTip.style.top = (event.clientY + 18) + 'px';
 }
@@ -1435,7 +1487,7 @@ spectrumCanvas.addEventListener('mousemove', (event) => {
     const freq = bandRibbonFreq(event);
     if (freq === null) return;
     if (inRibbon(event)) {
-        const hit = typeof bandsAt === 'function' && bandsAt(freq, BAND_PLAN_DATA).length > 0;
+        const hit = !!ribbonBandAt(event, freq);
         spectrumCanvas.style.cursor = hit ? 'pointer' : 'crosshair';
         showBandTip(event, freq);
     } else {
@@ -1452,8 +1504,8 @@ spectrumCanvas.addEventListener('mouseleave', () => {
 /** Double click on a ribbon bar: zoom the view to that allocation. */
 spectrumCanvas.addEventListener('dblclick', (event) => {
     const freq = bandRibbonFreq(event);
-    if (freq === null || !inRibbon(event) || typeof bandsAt !== 'function') return;
-    const band = bandsAt(freq, BAND_PLAN_DATA)[0];
+    if (freq === null || !inRibbon(event)) return;
+    const band = ribbonBandAt(event, freq);
     if (!band) return;
     const span = Math.min(sampleRate, Math.max((band.hi - band.lo) * 1.1, 20000));
     applyView(span, (band.lo + band.hi) / 2);
@@ -1628,6 +1680,7 @@ function updateDisplay() {
     drawFrequencyScale();
     renderSpectrum(lastFFT);
     renderFab(false);
+    if (typeof browsdrUi !== 'undefined' && browsdrUi.onTune) browsdrUi.onTune();
 }
 
 /* -------------------------------------------------------------- controls */
@@ -2197,7 +2250,8 @@ function attachGestures(el) {
                 } else {
                     if (el === spectrumCanvas && bandAutoMode && inRibbon(e)) {
                         const rFreq = bandRibbonFreq(e);
-                        if (rFreq !== null) applyBandHint(bandHintAt(rFreq));
+                        const band = ribbonBandAt(e, rFreq);
+                        applyBandHint(band && band.mode ? band : (rFreq !== null ? bandHintAt(rFreq) : null));
                     }
                     tuneAt(e.clientX, rect);
                 }
@@ -2426,7 +2480,9 @@ const BUFFER_RESUME = 0.90;
 const BUFFER_MAX = 2.00;
 const BUFFER_TARGET = 1.00;
 
-setInterval(() => {
+let audioBufferTimer = null;
+
+function tickAudioBuffer() {
     if (!audioStreaming) {
         updateBufferStatus(null);
         return;
@@ -2478,7 +2534,7 @@ setInterval(() => {
 
     if (audioPlayer.playbackRate !== 1.0) audioPlayer.playbackRate = 1.0;
     updateBufferStatus(bufferLength, 'optimal', 1.0);
-}, 100);
+}
 
 async function startAudioPCM() {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -2627,6 +2683,9 @@ async function startAudioMSE() {
     audioStreaming = true;
     activeAudioRaw = demodModeSelect && demodModeSelect.value === 'RAW';
     setAudioUi();
+    if (!audioBufferTimer) {
+        audioBufferTimer = setInterval(tickAudioBuffer, 100);
+    }
 
     if (activeAudioRaw) {
         startAudioPCM();
@@ -2688,6 +2747,10 @@ async function startAudioMSE() {
 /** Tear the stream down and reset everything, so a restart works cleanly. */
 function stopAudioMSE() {
     if (recording) stopRecording();
+    if (audioBufferTimer) {
+        clearInterval(audioBufferTimer);
+        audioBufferTimer = null;
+    }
     audioStopped = true;
     audioStreaming = false;
     audioBuffering = false;
@@ -3030,58 +3093,140 @@ applyStickyStep(true);
 setAudioUi();
 updateBufferStatus(null);
 updateRecordingUi();
-register().catch(e => console.error('register failed', e));
+let eventsSource = null;
+let eventsRetryTimer = null;
+let reRegistering = false;
 
-// keep device/status in sync (rate changes, errors, ...)
-setInterval(async () => {
+function applyStatusUpdate(st) {
+    if (!st) return;
+    if (st.error) console.warn('SDR error:', st.error);
+    if (st.devices) applyDevicesList(st.devices);
+    if (st.sample_rate && Math.abs(st.sample_rate - sampleRate) > 1) applyStatus(st);
+    if (typeof browsdrUi !== 'undefined') browsdrUi.onStatus(st);
+}
+
+function applySessionUpdate(s) {
+    if (!s) return;
+    if (fftFpsSelect && typeof s.fft_fps === 'number') {
+        const v = String(Math.round(s.fft_fps));
+        if ([...fftFpsSelect.options].some(o => o.value === v)) {
+            fftFpsSelect.value = v;
+        }
+    }
+    if (stereoIndicator) {
+        if (s.mode === 'WFM') {
+            stereoIndicator.innerText = `Stereo: ${s.stereo ? 'locked' : 'mono'} (pilot ${s.pilot.toFixed(3)})`;
+        } else if (s.mode === 'RAW') {
+            const fsK = Math.round((s.audio_fs || 48000) / 1000);
+            stereoIndicator.innerText = `Mode: RAW ${fsK} kS/s s16`;
+        } else {
+            stereoIndicator.innerText = `Mode: ${s.mode} ${s.bw >= 1000 ? (s.bw / 1000) + 'k' : s.bw + 'Hz'}`;
+        }
+    }
+    // sync denoise from the server unless the user just changed it
+    if (Date.now() - denoiseTouchTs > 1500) {
+        let changed = false;
+        if (typeof s.denoise === 'boolean' && s.denoise !== denoiseOn) {
+            denoiseOn = s.denoise;
+            changed = true;
+        }
+        if (typeof s.denoise_strength === 'number'
+            && Math.abs(s.denoise_strength - denoiseStrength) > 0.001) {
+            denoiseStrength = s.denoise_strength;
+            changed = true;
+        }
+        if (changed) updateDenoiseUi();
+    }
+}
+
+async function reRegisterSession() {
+    if (reRegistering) return;
+    reRegistering = true;
     try {
-        const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
-        const st = await api(`/api/status${qs}`);
-        if (st.error) console.warn('SDR error:', st.error);
-        if (st.devices) applyDevicesList(st.devices);
-        if (st.sample_rate && Math.abs(st.sample_rate - sampleRate) > 1) applyStatus(st);
-        if (typeof browsdrUi !== 'undefined') browsdrUi.onStatus(st);
+        const qs = currentDeviceId ? `?device_id=${encodeURIComponent(currentDeviceId)}` : '';
+        const data = await api(`/register${qs}`);
+        sessionId = data.session_id;
+        if (data.device_id) currentDeviceId = data.device_id;
+        if (data.devices) applyDevicesList(data.devices);
+        if (data.status) {
+            applyStatus(data.status);
+            if (typeof browsdrUi !== 'undefined') browsdrUi.onStatus(data.status);
+        }
+        const fftEnableCb = document.getElementById('fft-enable-checkbox');
+        await updateControl({
+            demod_freq: demodFreq,
+            demod_mode: demodModeSelect ? demodModeSelect.value : 'AM',
+            demod_bw: demodBw,
+            view_center_freq: centerFreq,
+            zoom,
+            canvas_width: spectrumCanvas ? Math.max(64, spectrumCanvas.width || 1024) : 1024,
+            fft_enabled: fftEnableCb ? fftEnableCb.checked : true,
+            fft_fps: fftFpsSelect ? parseInt(fftFpsSelect.value, 10) || 20 : 20,
+            denoise: denoiseOn,
+            denoise_strength: denoiseStrength,
+        });
+        startEventStream();
+        startFFTStream();
+        if (audioStreaming) {
+            stopAudioMSE();
+            startAudioMSE();
+        }
     } catch (e) {
+        if (!eventsRetryTimer) {
+            eventsRetryTimer = setTimeout(() => {
+                eventsRetryTimer = null;
+                reRegisterSession();
+            }, 2000);
+        }
+    } finally {
+        reRegistering = false;
+    }
+}
+
+function startEventStream() {
+    if (!sessionId || typeof EventSource === 'undefined') return;
+    if (eventsRetryTimer) {
+        clearTimeout(eventsRetryTimer);
+        eventsRetryTimer = null;
+    }
+    if (eventsSource) {
+        try { eventsSource.close(); } catch (e) { /* ignore */ }
+        eventsSource = null;
+    }
+    const es = new EventSource(`/stream/events/${encodeURIComponent(sessionId)}`);
+    eventsSource = es;
+
+    es.addEventListener('state', (ev) => {
+        if (eventsSource !== es) return;
+        try {
+            const payload = JSON.parse(ev.data);
+            if (payload.status) applyStatusUpdate(payload.status);
+            if (payload.session) applySessionUpdate(payload.session);
+        } catch (e) {
+            console.error('Event stream parse error:', e);
+        }
+    });
+
+    es.addEventListener('reset', () => {
+        if (eventsSource !== es) return;
+        try { es.close(); } catch (e) { /* ignore */ }
+        eventsSource = null;
+        reRegisterSession();
+    });
+
+    es.onerror = () => {
+        if (eventsSource !== es) return;
         if (typeof browsdrUi !== 'undefined') browsdrUi.onStatus(null);
-    }
-}, 2000);
+        if (es.readyState === EventSource.CLOSED) {
+            eventsSource = null;
+            if (!eventsRetryTimer) {
+                eventsRetryTimer = setTimeout(() => {
+                    eventsRetryTimer = null;
+                    startEventStream();
+                }, 2000);
+            }
+        }
+    };
+}
 
-// per-session status (demodulator state / stereo lock)
-setInterval(async () => {
-    if (!sessionId) return;
-    try {
-        const s = await api(`/api/session/${sessionId}`);
-        if (fftFpsSelect && typeof s.fft_fps === 'number') {
-            const v = String(Math.round(s.fft_fps));
-            if ([...fftFpsSelect.options].some(o => o.value === v)) {
-                fftFpsSelect.value = v;
-            }
-        }
-        if (stereoIndicator) {
-            if (s.mode === 'WFM') {
-                stereoIndicator.innerText = `Stereo: ${s.stereo ? 'locked' : 'mono'} (pilot ${s.pilot.toFixed(3)})`;
-            } else if (s.mode === 'RAW') {
-                const fsK = Math.round((s.audio_fs || 48000) / 1000);
-                stereoIndicator.innerText = `Mode: RAW ${fsK} kS/s s16`;
-            } else {
-                stereoIndicator.innerText = `Mode: ${s.mode} ${s.bw >= 1000 ? (s.bw / 1000) + 'k' : s.bw + 'Hz'}`;
-            }
-        }
-        // sync denoise from the server unless the user just changed it
-        if (Date.now() - denoiseTouchTs > 1500) {
-            let changed = false;
-            if (typeof s.denoise === 'boolean' && s.denoise !== denoiseOn) {
-                denoiseOn = s.denoise;
-                changed = true;
-            }
-            if (typeof s.denoise_strength === 'number'
-                && Math.abs(s.denoise_strength - denoiseStrength) > 0.001) {
-                denoiseStrength = s.denoise_strength;
-                changed = true;
-            }
-            if (changed) updateDenoiseUi();
-        }
-    } catch (e) {
-        /* ignore */
-    }
-}, 2000);
+register().catch(e => console.error('register failed', e));
