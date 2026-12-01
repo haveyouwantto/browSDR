@@ -176,7 +176,11 @@ const hwAddBtn = document.getElementById('hw-add-btn');
 let currentDeviceId = null;
 let devicesList = [];
 
-const FAB_MODES = ['AM', 'USB', 'LSB', 'CW', 'NFM', 'WFM', 'RAW'];
+const MODE_GROUPS = {
+    AM: ['AM', 'SAM', 'SAM-U', 'SAM-L'],
+    USB: ['USB', 'LSB', 'DSB'],
+};
+const FAB_MODES = ['AM', 'USB', 'CW', 'NFM', 'WFM', 'RAW'];
 let fabOpen = false;
 let fabDigits = '';
 let fabRepeatDelay = null;
@@ -342,21 +346,24 @@ function setDemodFreq(freq) {
     requestRender();
 }
 
+function cycleModeGroup(groupKey) {
+    const list = MODE_GROUPS[groupKey];
+    if (!list) return groupKey;
+    const idx = list.indexOf(demodModeSelect.value);
+    return idx >= 0 ? list[(idx + 1) % list.length] : list[0];
+}
+
 function fabModeButton(mode) {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'wide';
     b.dataset.mode = mode;
     b.textContent = mode;
-    if (mode === 'AM') {
-        // the AM button doubles as the AM <-> synchronous AM switch
-        b.title = 'AM / SAM (synchronous AM) - click to toggle';
+    if (MODE_GROUPS[mode]) {
+        b.title = `${MODE_GROUPS[mode].join(' / ')} - click to cycle`;
     }
     b.onclick = () => {
-        let next = mode;
-        if (mode === 'AM') {
-            next = demodModeSelect.value === 'AM' ? 'SAM' : 'AM';
-        }
+        const next = MODE_GROUPS[mode] ? cycleModeGroup(mode) : mode;
         demodModeSelect.value = next;
         demodModeSelect.onchange();
         renderFab(true);
@@ -396,13 +403,15 @@ function renderFab(force) {
     const curMode = demodModeSelect.value;
     for (const b of fabModesEl.children) {
         const m = b.dataset.mode;
-        if (m === 'AM') {
-            // label shows the mode this button currently selects
-            b.textContent = curMode === 'SAM' ? 'SAM' : 'AM';
-            b.classList.toggle('active', curMode === 'AM' || curMode === 'SAM');
-            b.classList.toggle('sync', curMode === 'SAM');
+        const group = MODE_GROUPS[m];
+        if (group) {
+            const inGroup = group.includes(curMode);
+            b.textContent = inGroup ? curMode : group[0];
+            b.classList.toggle('active', inGroup);
+            b.classList.toggle('sync', m === 'AM' && inGroup && curMode !== 'AM');
         } else {
             b.classList.toggle('active', m === curMode);
+            b.classList.remove('sync');
         }
     }
 
@@ -1046,8 +1055,8 @@ let levelDb = -200;
 /** RF edges (Hz) of the demodulator filter, as drawn on the spectrum. */
 function passbandEdges() {
     const mode = demodModeSelect.value;
-    if (mode === 'USB') return [demodFreq, demodFreq + demodBw];
-    if (mode === 'LSB') return [demodFreq - demodBw, demodFreq];
+    if (mode === 'USB' || mode === 'SAM-U') return [demodFreq, demodFreq + demodBw];
+    if (mode === 'LSB' || mode === 'SAM-L') return [demodFreq - demodBw, demodFreq];
     return [demodFreq - demodBw / 2, demodFreq + demodBw / 2];
 }
 
@@ -1523,26 +1532,12 @@ function renderSpectrum(fft) {
     }
 
     // demodulator passband overlay
-    let dStart, dEnd;
-    const mode = demodModeSelect.value;
-    if (mode === 'USB') {
-        dStart = demodFreq;
-        dEnd = demodFreq + demodBw;
-    } else if (mode === 'LSB') {
-        dStart = demodFreq - demodBw;
-        dEnd = demodFreq;
-    } else if (mode === 'CW') {
-        dStart = demodFreq - demodBw / 2;
-        dEnd = demodFreq + demodBw / 2;
-    } else {
-        dStart = demodFreq - demodBw / 2;
-        dEnd = demodFreq + demodBw / 2;
-    }
+    const [dStart, dEnd] = passbandEdges();
     const x1 = ((dStart - startFreq) / span) * wLogical;
     const x2 = ((dEnd - startFreq) / span) * wLogical;
 
-    // USB/LSB are already one-sided in frequency (USB upper sideband, LSB
-    // lower sideband).  Draw that passband over the full canvas height; the
+    // USB/LSB/SAM-U/SAM-L are one-sided in frequency; AM/SAM/DSB/CW/NFM/WFM/RAW
+    // are symmetric.  Draw that passband over the full canvas height; the
     // tuner centre is the demodulator frequency and gets a distinct colour.
     tctx.fillStyle = 'rgba(255, 255, 255, 0.18)';
     tctx.fillRect(x1, 0, x2 - x1, hLogical);
@@ -1640,6 +1635,9 @@ function updateDisplay() {
 const bwPresets = {
     'AM': [3000, 6000, 9000, 12000],
     'SAM': [3000, 6000, 9000, 12000],
+    'SAM-U': [2400, 3000, 4500, 6000],
+    'SAM-L': [2400, 3000, 4500, 6000],
+    'DSB': [3000, 5000, 6000, 9000],
     'USB': [1800, 2400, 2700, 3000, 3200],
     'LSB': [1800, 2400, 2700, 3000, 3200],
     'CW': [250, 500, 1000],
@@ -1662,10 +1660,14 @@ function isMwFreq(freq) {
     return freq >= 530000 && freq <= 1710000;
 }
 
+function isAmMode(mode) {
+    return mode === 'AM' || mode === 'SAM' || mode === 'SAM-U' || mode === 'SAM-L';
+}
+
 /** Default tuning step for a mode, with the AM/SAM MW exception. */
 function stickyStep(mode, freq) {
-    if (mode === 'AM' || mode === 'SAM') return isMwFreq(freq) ? 9000 : 5000;
-    if (mode === 'USB' || mode === 'LSB' || mode === 'CW') return 1000;
+    if (isAmMode(mode)) return isMwFreq(freq) ? 9000 : 5000;
+    if (mode === 'USB' || mode === 'LSB' || mode === 'DSB' || mode === 'CW') return 1000;
     if (mode === 'WFM') return 100000;
     if (mode === 'NFM') return 12500;
     return 1000;                    // RAW
@@ -1707,7 +1709,7 @@ function applyStickyStep(force = false) {
 function applyStickyStepBand(oldFreq) {
     if (!stickyTuning) return false;
     const mode = demodModeSelect.value;
-    if (mode !== 'AM' && mode !== 'SAM') return false;
+    if (!isAmMode(mode)) return false;
     if (isMwFreq(oldFreq) === isMwFreq(demodFreq)) return false;
     return applyStickyStep(true);
 }

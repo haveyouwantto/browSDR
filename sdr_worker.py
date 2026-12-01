@@ -885,9 +885,9 @@ class SDRWorker:
     def passband(mode: str, freq: float, bw: float) -> Tuple[float, float]:
         """RF edges (Hz) of the demodulator filter."""
         mode = str(mode).upper()
-        if mode == "USB":
+        if mode in ("USB", "SAM-U"):
             return freq, freq + bw
-        if mode == "LSB":
+        if mode in ("LSB", "SAM-L"):
             return freq - bw, freq
         return freq - 0.5 * bw, freq + 0.5 * bw
 

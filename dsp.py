@@ -656,7 +656,7 @@ class DcBlocker:
 # ---------------------------------------------------------------------------
 
 #: modes understood by :class:`Demodulator`
-MODES = ("AM", "SAM", "USB", "LSB", "CW", "NFM", "WFM", "RAW")
+MODES = ("AM", "SAM", "SAM-U", "SAM-L", "DSB", "USB", "LSB", "CW", "NFM", "WFM", "RAW")
 
 
 class Demodulator:
@@ -714,7 +714,7 @@ class Demodulator:
             target = 512_000.0
         elif mode == "NFM":
             target = 4.0 * bw
-        elif mode in ("AM", "SAM"):
+        elif mode in ("AM", "SAM", "SAM-U", "SAM-L", "DSB"):
             target = 4.0 * bw
         elif mode in ("USB", "LSB"):
             target = max(4.0 * bw, 24_000.0)
@@ -737,7 +737,8 @@ class Demodulator:
             decim = max(1, int(self.fs // self._channel_target(mode, bw)))
         self.decim = decim
         self.ch_rate = self.fs / decim
-        passband = min(0.5 * bw, 0.42 * self.ch_rate)
+        onesided = mode in ("USB", "LSB", "SAM-U", "SAM-L")
+        passband = min(bw if onesided else 0.5 * bw, 0.42 * self.ch_rate)
         self.channel_lpf = None
         edges = self._channel_edges(mode, bw)
         if edges is not None:
@@ -784,10 +785,12 @@ class Demodulator:
         self._zi_audio = None
         self._zi_lpf = None
         self._zi_chan = None
+        self._zi_sam_ref = None
         self._zi_deemph = None
         self._audio_phase = 0
         self._wfm_phase1 = 0
         self._wfm_phase2 = 0
+        self.sam_ref_lpf = None
 
         if mode == "WFM":
             self._audio_cutoff = 15_000.0
@@ -831,13 +834,13 @@ class Demodulator:
             self._last_sample = np.complex64(0.0)
             self._have_last = False
 
-        elif mode in ("AM", "SAM"):
-            self._audio_cutoff = min(0.5 * bw, 5000.0)
+        elif mode in ("AM", "SAM", "SAM-U", "SAM-L"):
+            self._audio_cutoff = min(bw if mode in ("SAM-U", "SAM-L") else 0.5 * bw, 6000.0 if mode in ("SAM-U", "SAM-L") else 5000.0)
             self.audio_lpf = lowpass(self.ch_rate, self._audio_cutoff, order=4)
             self.audio_agc = AudioAgc(target=0.5, attack=0.5, release=0.998)
             self.dcblock = DcBlocker(self.ch_rate, 20.0)
             self.resampler = LinearResampler(audio_rate, self.audio_fs)
-            if mode == "SAM":
+            if mode in ("SAM", "SAM-U", "SAM-L"):
                 # synchronous detector carrier tracking state
                 self._sam_phase = 0.0        # carrier phase at block start (rad)
                 self._sam_omega = 0.0        # carrier frequency offset (rad/sample)
@@ -847,6 +850,35 @@ class Demodulator:
                 self._sam_ratio = 0.0
                 self._sam_weak = 0
                 self._sam_settle = 0
+            if mode in ("SAM-U", "SAM-L"):
+                shift = 0.5 * bw if mode == "SAM-U" else -0.5 * bw
+                self.ssb_nco_down = Nco(self.ch_rate, shift)
+                self.ssb_nco_up = Nco(self.ch_rate, -shift)
+                # carrier-tracking prefilter: keeps [-400 Hz, +bw] (or [-bw, +400 Hz])
+                # so strong opposite-sideband interference cannot swamp the carrier ratio
+                ref_margin = 400.0
+                ref_shift = 0.5 * (bw - ref_margin) if mode == "SAM-U" else -0.5 * (bw - ref_margin)
+                ref_pb = 0.5 * (bw + ref_margin)
+                ref_sb = min(ref_pb + max(0.12 * bw, 250.0), 0.45 * self.ch_rate)
+                ref_pb = min(ref_pb, 0.9 * ref_sb)
+                self.sam_ref_nco_down = Nco(self.ch_rate, ref_shift)
+                self.sam_ref_nco_up = Nco(self.ch_rate, -ref_shift)
+                self.sam_ref_lpf = steep_lowpass(self.ch_rate, ref_pb, ref_sb, atten=70.0)
+
+        elif mode == "DSB":
+            self._audio_cutoff = min(0.5 * bw, 6000.0)
+            self.audio_lpf = lowpass(self.ch_rate, self._audio_cutoff, order=4)
+            self.audio_agc = AudioAgc(target=0.5, attack=0.6, release=0.995)
+            self.dcblock = DcBlocker(self.ch_rate, 20.0)
+            self.resampler = LinearResampler(audio_rate, self.audio_fs)
+            self._dsb_phase = 0.0
+            self._dsb_omega = 0.0
+            self._dsb_theta2 = 0.0
+            self._dsb_locked = False
+            self._dsb_acq = np.zeros(0, dtype=np.complex64)
+            self._dsb_zi = None
+            self._dsb_weak = 0
+            self._dsb_settle = 0
 
         elif mode in ("USB", "LSB"):
             self._audio_cutoff = max(200.0, 0.55 * bw)
@@ -876,9 +908,12 @@ class Demodulator:
         """(passband, stopband) in Hz for the selectivity filter."""
         # the user bandwidth is the *passband*: keep it flat right to bw/2 and
         # put the 70 dB point a short step further out
-        if mode in ("AM", "SAM"):
+        if mode in ("AM", "SAM", "DSB"):
             pb = 0.5 * bw
             sb = pb + max(0.12 * bw, 250.0)
+        elif mode in ("SAM-U", "SAM-L"):
+            pb = 0.48 * bw
+            sb = 0.50 * bw + max(0.06 * bw, 150.0)
         elif mode == "NFM":
             pb = 0.5 * bw
             sb = pb + max(0.15 * bw, 400.0)
@@ -958,7 +993,36 @@ class Demodulator:
         if mode in ("AM", "SAM"):
             if self.channel_lpf is not None:
                 y = self._sos(self.channel_lpf, y, "_zi_chan", complex_zi=True)
-            audio = self._sync_am(y) if mode == "SAM" else np.abs(y)
+            if mode == "SAM":
+                z, locked = self._sync_am_iq(y)
+                audio = z.real if locked else np.abs(y).astype(np.float32)
+            else:
+                audio = np.abs(y)
+            audio = self.dcblock.process(audio)
+            audio = self._audio_chain(audio)
+
+        elif mode in ("SAM-U", "SAM-L"):
+            y_track = y
+            if self.sam_ref_lpf is not None:
+                down_ref = self.sam_ref_nco_down.process(y)
+                filt_ref = self._sos(self.sam_ref_lpf, down_ref, "_zi_sam_ref",
+                                     complex_zi=True)
+                y_track = self.sam_ref_nco_up.process(filt_ref)
+            z, locked = self._sync_am_iq(y, y_track=y_track)
+            if locked:
+                down = self.ssb_nco_down.process(z)
+                chan = self.channel_lpf if self.channel_lpf is not None else self.audio_lpf
+                filtered = self._sos(chan, down, "_zi_lpf", complex_zi=True)
+                audio = 2.0 * self.ssb_nco_up.process(filtered).real
+            else:
+                audio = np.abs(y_track).astype(np.float32)
+            audio = self.dcblock.process(audio)
+            audio = self._audio_chain(audio, apply_lpf=False)
+
+        elif mode == "DSB":
+            if self.channel_lpf is not None:
+                y = self._sos(self.channel_lpf, y, "_zi_chan", complex_zi=True)
+            audio = self._dsb(y)
             audio = self.dcblock.process(audio)
             audio = self._audio_chain(audio)
 
@@ -1019,30 +1083,33 @@ class Demodulator:
         return np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
 
     def _sync_am(self, y: np.ndarray) -> np.ndarray:
-        """Synchronous AM detector (product detector with a tracked carrier).
+        z, locked = self._sync_am_iq(y)
+        return z.real if locked else np.abs(y).astype(np.float32)
+
+    def _sync_am_iq(self, y: np.ndarray,
+                    y_track: Optional[np.ndarray] = None) -> Tuple[Optional[np.ndarray], bool]:
+        """Synchronous AM carrier tracker returning carrier-locked baseband ``z``.
 
         The carrier is first *acquired* from the spectrum of the channel
         signal (the strongest line near the tuned frequency - the carrier of a
         broadcast AM station is a discrete line, the modulation is not), then
         tracked with a slow phase loop that follows drift and free-wheels
-        through fades.  The audio is the in-phase component, i.e. the true
-        modulation: no envelope rectification on overmodulation and no
-        detuning beat.
+        through fades.
 
         The loop is deliberately slow (a few Hz of bandwidth): the low
         frequency part of the modulation sits only a few Hz away from the
         carrier and must not pull the reference around.
         """
+        ref_in = y_track if y_track is not None else y
         n = y.size
-        env = np.abs(y).astype(np.float32)
         if n < 8:
-            return env
+            return None, False
         fs = self.ch_rate
-        level = float(np.mean(env)) + 1e-12
+        level = float(np.mean(np.abs(ref_in))) + 1e-12
 
         # ------------------------------------------------ frequency acquisition
         if not self._sam_locked:
-            self._sam_acq = np.concatenate((self._sam_acq, y))[-8192:]
+            self._sam_acq = np.concatenate((self._sam_acq, ref_in))[-8192:]
             if self._sam_acq.size >= 8192 and (self._sam_acq.size % 4096) < n:
                 freq = self._sam_acquire()
                 if freq is not None:
@@ -1056,7 +1123,7 @@ class Demodulator:
             self._sam_phase = float(
                 (self._sam_phase + self._sam_omega * n) % (2.0 * np.pi)
             )
-            return env
+            return None, False
 
         # ------------------------------------------------------- phase tracking
         # The carrier phase is *measured* every block instead of being
@@ -1076,12 +1143,14 @@ class Demodulator:
         ph = self._sam_phase + self._sam_omega * idx
         de = np.exp(-1j * ph).astype(np.complex64)
         ref, self._sam_zi = signal.lfilter(
-            [a], [1.0, -(1.0 - a)], y * de, zi=self._sam_zi
+            [a], [1.0, -(1.0 - a)], ref_in * de, zi=self._sam_zi
         )
         mc = complex(np.mean(ref))
         ratio = abs(mc) / level
         self._sam_ratio = 0.9 * self._sam_ratio + 0.1 * ratio
 
+        locked_out = False
+        z = None
         if ratio > 0.10:
             rate = 0.0
             if self._sam_settle > 0:
@@ -1097,7 +1166,8 @@ class Demodulator:
             tau = (1.0 - a) / a
             theta = float(np.angle(mc)) + rate * (idx - 0.5 * (n - 1) + tau)
             self._sam_weak = 0
-            audio = (y * np.exp(-1j * (ph + theta))).real
+            z = (y * np.exp(-1j * (ph + theta))).astype(np.complex64)
+            locked_out = True
         else:
             # fade / no carrier: flywheel, and fall back to the envelope if it
             # stays that way (SAM must never be worse than plain AM)
@@ -1106,14 +1176,13 @@ class Demodulator:
                 self._sam_locked = False
                 self._sam_acq = np.zeros(0, dtype=np.complex64)
                 self._sam_weak = 0
-            audio = env
 
         # advance the open loop ramp; the phase itself is measured every block
         # (feed forward), so nothing accumulates and nothing can run away
         self._sam_phase = float(
             (self._sam_phase + self._sam_omega * n) % (2.0 * np.pi)
         )
-        return audio.astype(np.float32)
+        return z, locked_out
 
     #: carrier reference low pass bandwidth (Hz) - a few Hz: the modulation's
     #: low frequency content is only a few Hz away and must not pull the loop
@@ -1146,6 +1215,111 @@ class Demodulator:
             if band[near][j] >= 0.5 * band[i]:
                 i = int(np.where(near)[0][j])
         return float(f[i])
+
+    # -- DSB-SC (suppressed-carrier synchronous detector via squaring) ----
+    DSB_BW = 12.0
+    DSB_KF = 0.35
+    DSB_SEARCH_HZ = 300.0
+
+    def _dsb_acquire(self):
+        """Estimate suppressed-carrier offset from the squared signal spectrum."""
+        buf = self._dsb_acq.astype(np.complex128)
+        if buf.size < 4096:
+            return None
+        nfft = 1 << 14
+        sq = buf * buf
+        spec = np.abs(np.fft.fftshift(np.fft.fft(sq * np.hanning(sq.size), nfft)))
+        freqs = np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / self.ch_rate))
+        mask = np.abs(freqs) <= 2.0 * self.DSB_SEARCH_HZ
+        if not mask.any():
+            return None
+        band, f = spec[mask], freqs[mask]
+        med = float(np.median(band)) + 1e-30
+        i = int(np.argmax(band))
+        if band[i] < 6.0 * med:
+            return None
+        near = np.abs(f) <= 2.0 * self.SAM_PREFER_HZ
+        if near.any():
+            j = int(np.argmax(band[near]))
+            if band[near][j] >= 0.5 * band[i]:
+                i = int(np.where(near)[0][j])
+        return 0.5 * float(f[i])
+
+    def _dsb(self, y: np.ndarray) -> np.ndarray:
+        """Double-sideband suppressed-carrier (DSB-SC) synchronous detector.
+
+        Squaring ``y = m(t) * exp(j*(df*t + phi))`` yields
+        ``m(t)^2 * exp(2j*(df*t + phi))``, whose positive mean ``E[m^2]``
+        creates a discrete carrier at ``2*df`` even when the carrier itself is
+        completely suppressed.  Unwrapping the doubled phase mod ``4*pi`` keeps
+        ``0.5 * theta2`` continuous across ``+-pi`` so audio polarity never flips.
+        """
+        n = y.size
+        if n < 8:
+            return y.real.astype(np.float32)
+        fs = self.ch_rate
+        idx = np.arange(n, dtype=np.float64)
+
+        if not self._dsb_locked:
+            self._dsb_acq = np.concatenate((self._dsb_acq, y))[-8192:]
+            if self._dsb_acq.size >= 4096 and (self._dsb_acq.size % 2048) < n:
+                freq = self._dsb_acquire()
+                if freq is not None:
+                    self._dsb_omega = 2.0 * np.pi * freq / fs
+                    self._dsb_phase = 0.0
+                    self._dsb_theta2 = 0.0
+                    self._dsb_zi = None
+                    self._dsb_locked = True
+                    self._dsb_weak = 0
+                    self._dsb_acq = np.zeros(0, dtype=np.complex64)
+            ph = self._dsb_phase + self._dsb_omega * idx
+            audio = (y * np.exp(-1j * (ph + 0.5 * self._dsb_theta2))).real
+            self._dsb_phase = float(
+                (self._dsb_phase + self._dsb_omega * n) % (2.0 * np.pi)
+            )
+            return audio.astype(np.float32)
+
+        a = 1.0 - np.exp(-2.0 * np.pi * self.DSB_BW / fs)
+        if self._dsb_zi is None:
+            self._dsb_zi = np.zeros(1, dtype=np.complex128)
+        ph = self._dsb_phase + self._dsb_omega * idx
+        z = y.astype(np.complex128) * np.exp(-1j * ph)
+        ref2, self._dsb_zi = signal.lfilter(
+            [a], [1.0, -(1.0 - a)], z * z, zi=self._dsb_zi
+        )
+        mc2 = complex(np.mean(ref2))
+        level2 = float(np.mean(z.real * z.real + z.imag * z.imag)) + 1e-30
+        ratio = abs(mc2) / level2
+
+        if ratio > 0.15:
+            rate2 = 0.0
+            if self._dsb_settle > 0:
+                self._dsb_settle -= 1
+            else:
+                if ref2.size > 1:
+                    rate2 = float(np.angle(np.mean(ref2[1:] * np.conj(ref2[:-1]))))
+                if ratio > 0.20:
+                    self._dsb_omega += 0.5 * self.DSB_KF * rate2
+            tau = (1.0 - a) / a
+            diff2 = float(np.angle(mc2 * np.exp(-1j * self._dsb_theta2)))
+            theta2_mid = (self._dsb_theta2 + diff2) % (4.0 * np.pi)
+            self._dsb_theta2 = (theta2_mid + (1.0 - self.DSB_KF) * rate2 * n) % (4.0 * np.pi)
+            theta = 0.5 * theta2_mid + 0.5 * rate2 * (idx - 0.5 * (n - 1) + tau)
+            self._dsb_weak = 0
+            audio = (z * np.exp(-1j * theta)).real
+        else:
+            # pause in speech / fade: flywheel coherently without rectifying
+            self._dsb_weak += 1
+            if self._dsb_weak > 250:
+                self._dsb_locked = False
+                self._dsb_acq = np.zeros(0, dtype=np.complex64)
+                self._dsb_weak = 0
+            audio = (z * np.exp(-1j * (0.5 * self._dsb_theta2))).real
+
+        self._dsb_phase = float(
+            (self._dsb_phase + self._dsb_omega * n) % (2.0 * np.pi)
+        )
+        return audio.astype(np.float32)
 
     # -- WFM (mono + stereo) ---------------------------------------------
     def _wfm(self, mpx: np.ndarray) -> np.ndarray:

@@ -32,7 +32,7 @@
         muted: 'browSDR.muted',
     };
 
-    const MODES = ['AM', 'SAM', 'USB', 'LSB', 'CW', 'NFM', 'WFM', 'RAW'];
+    const MODES = ['AM', 'SAM', 'SAM-U', 'SAM-L', 'DSB', 'USB', 'LSB', 'CW', 'NFM', 'WFM', 'RAW'];
     const RECENT_MAX = 10;
     const TOP_MAX = 5;
     const DWELL_MS = 3000;          // a frequency counts as "used" after this long
@@ -513,7 +513,11 @@
 
     /* ----------------------------------------------------------- shortcuts */
 
-    const MODE_KEYS = { 1: 'AM', 2: 'USB', 3: 'LSB', 4: 'CW', 5: 'NFM', 6: 'WFM', 7: 'RAW' };
+    const MODE_KEY_CYCLE = {
+        1: ['AM', 'SAM', 'SAM-U', 'SAM-L'],
+        2: ['USB', 'LSB', 'DSB'],
+    };
+    const MODE_KEYS = { 3: 'LSB', 4: 'CW', 5: 'NFM', 6: 'WFM', 7: 'RAW' };
 
     function typing(target) {
         if (!target || !target.tagName) return false;
@@ -576,7 +580,12 @@
             else if (k === 'f' || k === 'F') askFrequency();
             else if (k === 's' || k === 'S') toggleSidebar();
             else if (k === '?' || k === '/') toggleHelp();
-            else if (MODE_KEYS[k]) {
+            else if (MODE_KEY_CYCLE[k]) {
+                const list = MODE_KEY_CYCLE[k];
+                const idx = list.indexOf(demodModeSelect.value);
+                demodModeSelect.value = idx >= 0 ? list[(idx + 1) % list.length] : list[0];
+                demodModeSelect.onchange();
+            } else if (MODE_KEYS[k]) {
                 demodModeSelect.value = MODE_KEYS[k];
                 demodModeSelect.onchange();
             } else handled = false;
