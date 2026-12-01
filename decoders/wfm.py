@@ -17,6 +17,7 @@ from .common import (
     deemph_sos,
     lowpass,
 )
+from .rds import RdsDecoder
 
 
 class WFMDecoder(BaseDecoder):
@@ -57,6 +58,10 @@ class WFMDecoder(BaseDecoder):
         self._wfm_last_snr = 0.0
         self._wfm_last_blend = 0.0
         self._diag_mpx_smooth: Optional[np.ndarray] = None
+        self.rds: Optional[RdsDecoder] = (
+            RdsDecoder(ctx.ch_rate) if ctx.ch_rate >= 130_000.0 else None
+        )
+        self._rds_running: bool = False
 
     @classmethod
     def channel_target(cls, mode: str, bw: float, fs: float, audio_fs: int) -> float:
@@ -78,6 +83,34 @@ class WFMDecoder(BaseDecoder):
     @property
     def pilot_amp(self) -> float:
         return self._pilot_amp
+
+    def reset(self) -> None:
+        super().reset()
+        self._zi_mono = None
+        self._zi_lmr = None
+        self._zi_mono_de = None
+        self._zi_lmr_de = None
+        self._zi_pilot = None
+        self._zi_guard = None
+        self._wfm_phase1 = 0
+        self._wfm_phase2 = 0
+        self.rs_mono.reset()
+        self.rs_lmr.reset()
+        self.nco_pilot.reset()
+        self.nco_sub.reset()
+        self.nco_guard.reset()
+        self.dcblock.reset()
+        self._pilot_amp = 0.0
+        self._guard_power = 0.0
+        self._last_sample = np.complex64(0.0)
+        self._have_last = False
+        self.stereo = False
+        self._wfm_last_snr = 0.0
+        self._wfm_last_blend = 0.0
+        self._diag_mpx_smooth = None
+        self._rds_running = False
+        if self.rds is not None:
+            self.rds.reset()
 
     def _wfm(self, mpx: np.ndarray) -> np.ndarray:
         p19 = self.nco_pilot.process(mpx)
@@ -162,12 +195,46 @@ class WFMDecoder(BaseDecoder):
         mpx = self.dcblock.process(mpx)
         audio = self._wfm(mpx.astype(np.float32))
 
+        run_rds = self.rds is not None and (self.diag_active or capture_diag)
+        if run_rds and self.rds is not None:
+            if not self._rds_running:
+                self.rds.reset()
+                self._rds_running = True
+            self.rds.process(mpx.astype(np.float32, copy=False))
+        else:
+            self._rds_running = False
+
         if not capture_diag:
             return audio, None
 
         stereo = bool(self.stereo)
         snr_db = float(10.0 * np.log10(max(self._wfm_last_snr, 1e-6)))
         blend = float(np.clip(self._wfm_last_blend, 0.0, 1.0))
+
+        rds = self.rds.snapshot() if self.rds is not None else None
+        rds_synced = bool(rds and rds["synced"])
+        rds_sig = bool(rds and rds["signal_present"])
+        rds_pi = rds["pi"] if rds else None
+        rds_snr = rds["snr_db"] if rds else None
+        rds_qual = rds["quality_pct"] if rds else None
+        rds_ps = str(rds["ps"] or "") if rds else ""
+        rds_rt = str(rds["rt"] or "") if rds else ""
+
+        prog_parts: List[str] = []
+        if rds:
+            pty_name = str(rds["pty_name"] or "")
+            ptyn = str(rds["ptyn"] or "")
+            if pty_name:
+                prog_parts.append(f"{pty_name} ({ptyn})" if ptyn else pty_name)
+            elif ptyn:
+                prog_parts.append(ptyn)
+            if rds["tp"]:
+                prog_parts.append("TA" if rds["ta"] else "TP")
+            if rds["ms"] is not None:
+                prog_parts.append("Music" if rds["ms"] else "Speech")
+            if rds["ct"]:
+                prog_parts.append(str(rds["ct"]))
+
         widgets: List[Dict[str, object]] = [
             {
                 "id": "stereo",
@@ -176,8 +243,38 @@ class WFMDecoder(BaseDecoder):
                 "value": "STEREO" if stereo else "MONO",
                 "tone": "ok" if stereo else "neutral",
             },
+            {
+                "id": "rds_sync",
+                "type": "badge",
+                "label": "RDS",
+                "value": "LOCKED" if rds_synced else ("SYNCING" if rds_sig else "NO RDS"),
+                "tone": "ok" if rds_synced else ("warn" if rds_sig else "neutral"),
+            },
             {"id": "pilot_snr", "type": "metric", "label": "Pilot SNR", "value": f"{snr_db:.1f}", "unit": "dB"},
             {"id": "pilot", "type": "metric", "label": "19k Pilot", "value": f"{self._pilot_amp:.3f}", "unit": ""},
+            {
+                "id": "rds_pi",
+                "type": "metric",
+                "label": "RDS PI",
+                "value": f"{rds_pi:04X}" if rds_pi is not None else "--",
+                "unit": "",
+                "tone": "ok" if rds_pi is not None else "neutral",
+            },
+            {
+                "id": "rds_snr",
+                "type": "metric",
+                "label": "57k SNR",
+                "value": f"{rds_snr:.1f}" if rds_snr is not None else "--",
+                "unit": "dB" if rds_snr is not None else "",
+            },
+            {
+                "id": "rds_qual",
+                "type": "metric",
+                "label": "RDS Sync",
+                "value": f"{rds_qual}%" if rds_qual is not None else "--",
+                "unit": "",
+                "tone": "ok" if (rds_qual is not None and rds_qual >= 80) else ("warn" if rds_qual is not None else "neutral"),
+            },
             {"id": "agc", "type": "metric", "label": "AGC", "value": f"{self._agc_db():+.1f}", "unit": "dB"},
             {
                 "id": "blend",
@@ -189,7 +286,33 @@ class WFMDecoder(BaseDecoder):
                 "display": f"{blend * 100:.0f}%",
                 "tone": "ok" if stereo else "neutral",
             },
+            {
+                "id": "rds_ps",
+                "type": "text",
+                "label": "Station (PS)",
+                "value": rds_ps if rds_ps else "--",
+                "mono": True,
+            },
+            {
+                "id": "rds_prog",
+                "type": "text",
+                "label": "Programme",
+                "value": " · ".join(prog_parts) if prog_parts else "--",
+            },
+            {
+                "id": "rds_rt",
+                "type": "text",
+                "label": "RadioText",
+                "value": rds_rt if rds_rt else "--",
+            },
         ]
+        if self.rds is not None:
+            const_w = self.build_constellation(
+                self.rds.constellation_points(),
+                label="RDS 57k BPSK",
+            )
+            const_w["ref"] = [[-1.0, 0.0], [1.0, 0.0]]
+            widgets.append(const_w)
         if mpx.size:
             max_khz = min(76.0, 0.48 * self.ch_rate / 1000.0)
             markers = [

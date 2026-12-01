@@ -382,7 +382,10 @@ class Demodulator:
         if y.size == 0:
             return np.zeros(0, dtype=np.float32)
 
-        diag_due = self._diag_due()
+        now = time.monotonic()
+        diag_active = now < self._diag_until
+        diag_due = diag_active and (now - self._diag_last_ts) >= self.DIAG_INTERVAL
+        self.decoder.diag_active = diag_active
         audio, widgets = self.decoder.process(y, capture_diag=diag_due)
         out = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
         if diag_due and widgets is not None:

@@ -10,6 +10,7 @@ from .cw import CWDecoder
 from .dsb import DSBDecoder
 from .nfm import NFMDecoder
 from .raw import RAWDecoder
+from .rds import RdsDecoder
 from .sam import SAMDecoder
 from .ssb import SSBDecoder
 from .wfm import WFMDecoder
@@ -62,6 +63,7 @@ __all__ = [
     "MODES",
     "NFMDecoder",
     "RAWDecoder",
+    "RdsDecoder",
     "SAMDecoder",
     "SSBDecoder",
     "WFMDecoder",

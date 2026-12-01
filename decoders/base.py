@@ -56,6 +56,7 @@ class BaseDecoder(ABC):
         self.audio_agc: Optional[AudioAgc] = None
         self.resampler: Optional[LinearResampler] = None
         self.stereo: bool = False
+        self.diag_active: bool = False
 
         self._zi_chan: Optional[np.ndarray] = None
         self._zi_lpf: Optional[np.ndarray] = None
