@@ -1230,6 +1230,20 @@ class SDRWorker:
         client.stereo = stereo
         return audio, agc, client.audio_fs
 
+    def get_decoder_status(
+        self, session_id: str, enable_ttl: float = 2.0
+    ) -> Optional[Dict[str, object]]:
+        client = self.clients.get(session_id)
+        if client is None:
+            return None
+        client.touch()
+        if enable_ttl > 0:
+            client.demod.enable_diagnostics(enable_ttl)
+        return client.demod.diagnostics(
+            mode=getattr(client, "demod_mode", None),
+            bw=getattr(client, "demod_bw", None),
+        )
+
     # -- control ----------------------------------------------------------
     def tune(self, session_id: str, freq: float) -> None:
         client = self.clients.get(session_id)

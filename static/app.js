@@ -914,6 +914,7 @@ async function register() {
     updateDisplay();
     startFFTStream();
     startEventStream();
+    if (typeof syncDecoderStream === 'function') syncDecoderStream();
     resizeCanvas();
     requestAnimationFrame(resizeCanvas);
     scanHardwareDevices();
@@ -1826,6 +1827,7 @@ demodModeSelect.onchange = () => {
     applyStickyStep(true);
     const ctrlPromise = updateControl({ demod_mode: mode, demod_bw: demodBw });
     if (stereoIndicator) stereoIndicator.innerText = 'Stereo: -';
+    if (typeof updateDecoderModeTag === 'function') updateDecoderModeTag(mode);
     scheduleSavePrefs();
     updateDisplay();
     if (typeof updateRecordingUi === 'function') updateRecordingUi();
@@ -3070,10 +3072,12 @@ const overlay = document.getElementById('sidebar-overlay');
 function openSidebar() {
     sidebar.classList.add('open');
     overlay.classList.add('visible');
+    if (typeof syncDecoderStream === 'function') syncDecoderStream();
 }
 function closeSidebar() {
     sidebar.classList.remove('open');
     overlay.classList.remove('visible');
+    if (typeof syncDecoderStream === 'function') syncDecoderStream();
 }
 if (toggleBtn) toggleBtn.onclick = openSidebar;
 if (closeBtn) closeBtn.onclick = closeSidebar;
@@ -3107,6 +3111,7 @@ function applyStatusUpdate(st) {
 
 function applySessionUpdate(s) {
     if (!s) return;
+    if (typeof updateDecoderModeTag === 'function' && s.mode) updateDecoderModeTag(s.mode);
     if (fftFpsSelect && typeof s.fft_fps === 'number') {
         const v = String(Math.round(s.fft_fps));
         if ([...fftFpsSelect.options].some(o => o.value === v)) {
@@ -3166,6 +3171,7 @@ async function reRegisterSession() {
             denoise_strength: denoiseStrength,
         });
         startEventStream();
+        if (typeof syncDecoderStream === 'function') syncDecoderStream();
         startFFTStream();
         if (audioStreaming) {
             stopAudioMSE();
@@ -3228,5 +3234,496 @@ function startEventStream() {
         }
     };
 }
+
+/* -------------------------------------------- decoder telemetry (SSE + UI) */
+
+const decoderPanel = document.getElementById('decoder-panel');
+const decoderView = document.getElementById('decoder-view');
+const decoderModeTag = document.getElementById('decoder-mode-tag');
+const decoderOpenBtn = document.getElementById('decoder-open-btn');
+const fabDecoderBtn = document.getElementById('fab-decoder-btn');
+
+let decoderSource = null;
+let decoderRetryTimer = null;
+let decoderSig = '';
+let decoderSchema = null;
+let decoderUpdaters = [];
+let decoderLastPayload = null;
+
+function updateDecoderModeTag(mode) {
+    if (decoderModeTag && mode) decoderModeTag.textContent = String(mode);
+}
+
+function decoderPanelVisible() {
+    if (!decoderPanel || !decoderPanel.open) return false;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return false;
+    if (typeof isMobileViewport === 'function' && isMobileViewport()) {
+        return !!(sidebar && sidebar.classList && sidebar.classList.contains('open'));
+    }
+    return !(typeof document !== 'undefined' && document.body && document.body.classList
+        && document.body.classList.contains('sidebar-hidden'));
+}
+
+function drawConstellationWidget(canvas, w) {
+    if (!canvas || !canvas.getContext) return;
+    const c = canvas.getContext('2d');
+    if (!c) return;
+    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
+    const width = Math.max(140, canvas.clientWidth || 240);
+    const height = Math.max(110, canvas.clientHeight || 150);
+    const pw = Math.round(width * dpr);
+    const ph = Math.round(height * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) {
+        canvas.width = pw;
+        canvas.height = ph;
+    }
+    if (typeof c.setTransform === 'function') c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.clearRect(0, 0, width, height);
+
+    const cx = width / 2;
+    const cy = height / 2;
+    const r = Math.max(24, Math.min(width, height) * 0.42);
+
+    // reference grid & unit circles
+    c.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+    c.lineWidth = 1;
+    for (const frac of [0.5, 1.0]) {
+        c.beginPath();
+        c.arc(cx, cy, r * frac, 0, Math.PI * 2);
+        c.stroke();
+    }
+    c.strokeStyle = 'rgba(148, 163, 184, 0.28)';
+    c.beginPath();
+    c.moveTo(cx - r * 1.12, cy);
+    c.lineTo(cx + r * 1.12, cy);
+    c.moveTo(cx, cy - r * 1.12);
+    c.lineTo(cx, cy + r * 1.12);
+    c.stroke();
+
+    const axes = Array.isArray(w.axes) && w.axes.length >= 2 ? w.axes : ['I', 'Q'];
+    c.fillStyle = 'rgba(168, 174, 188, 0.75)';
+    c.font = `500 10px ${CANVAS_FONT_MONO}`;
+    c.textAlign = 'right';
+    c.textBaseline = 'bottom';
+    c.fillText(String(axes[0]), cx + r * 1.1, cy - 3);
+    c.textAlign = 'left';
+    c.textBaseline = 'top';
+    c.fillText(String(axes[1]), cx + 4, cy - r * 1.1);
+
+    const scale = (typeof w.scale === 'number' && w.scale > 0) ? w.scale : 1.0;
+
+    // optional ideal constellation reference points (e.g. QAM grid)
+    if (Array.isArray(w.ref) && w.ref.length) {
+        c.strokeStyle = 'rgba(138, 180, 248, 0.45)';
+        c.lineWidth = 1;
+        for (const pt of w.ref) {
+            if (!Array.isArray(pt) || pt.length < 2) continue;
+            const px = cx + (pt[0] / scale) * r;
+            const py = cy - (pt[1] / scale) * r;
+            c.strokeRect(px - 3, py - 3, 6, 6);
+        }
+    }
+
+    const pts = Array.isArray(w.points) ? w.points : [];
+    c.fillStyle = 'rgba(56, 189, 248, 0.85)';
+    for (let i = 0; i < pts.length; i++) {
+        const pt = pts[i];
+        if (!Array.isArray(pt) || pt.length < 2) continue;
+        const px = cx + Math.max(-1.15, Math.min(1.15, pt[0] / scale)) * r;
+        const py = cy - Math.max(-1.15, Math.min(1.15, pt[1] / scale)) * r;
+        c.fillRect(px - 1.5, py - 1.5, 3, 3);
+    }
+}
+
+function drawSpectrumWidget(canvas, w) {
+    if (!canvas || !canvas.getContext) return;
+    const c = canvas.getContext('2d');
+    if (!c) return;
+    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
+    const width = Math.max(160, canvas.clientWidth || 240);
+    const height = Math.max(84, canvas.clientHeight || 120);
+    const pw = Math.round(width * dpr);
+    const ph = Math.round(height * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) {
+        canvas.width = pw;
+        canvas.height = ph;
+    }
+    if (typeof c.setTransform === 'function') c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.clearRect(0, 0, width, height);
+
+    const padL = 6;
+    const padR = 6;
+    const padT = 14;
+    const padB = 16;
+    const plotW = Math.max(20, width - padL - padR);
+    const plotH = Math.max(20, height - padT - padB);
+
+    const yMin = typeof w.y_min === 'number' ? w.y_min : -85;
+    const yMax = typeof w.y_max === 'number' ? w.y_max : 5;
+    const ySpan = Math.max(1, yMax - yMin);
+    const xMin = typeof w.x_min === 'number' ? w.x_min : 0;
+    const xMax = typeof w.x_max === 'number' ? w.x_max : 1;
+    const xSpan = Math.max(1e-6, xMax - xMin);
+
+    // horizontal dB grid
+    c.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+    c.lineWidth = 1;
+    for (let i = 0; i <= 3; i++) {
+        const y = padT + (i / 3) * plotH;
+        c.beginPath();
+        c.moveTo(padL, y);
+        c.lineTo(padL + plotW, y);
+        c.stroke();
+    }
+
+    // named markers (e.g. 19k pilot, 38k L-R, 57k RDS)
+    if (Array.isArray(w.markers)) {
+        c.font = `500 9.5px ${CANVAS_FONT_MONO}`;
+        c.textAlign = 'center';
+        c.textBaseline = 'top';
+        for (const m of w.markers) {
+            if (typeof m.x !== 'number' || m.x < xMin || m.x > xMax) continue;
+            const mx = padL + ((m.x - xMin) / xSpan) * plotW;
+            c.save();
+            c.strokeStyle = m.color || 'rgba(250, 204, 21, 0.55)';
+            if (typeof c.setLineDash === 'function') c.setLineDash([3, 3]);
+            c.beginPath();
+            c.moveTo(mx, padT);
+            c.lineTo(mx, padT + plotH);
+            c.stroke();
+            c.restore();
+            if (m.label) {
+                c.fillStyle = m.color || '#facc15';
+                c.fillText(String(m.label), mx, 2);
+            }
+        }
+    }
+
+    // spectrum trace
+    const data = Array.isArray(w.data) ? w.data : [];
+    if (data.length >= 2) {
+        c.beginPath();
+        for (let i = 0; i < data.length; i++) {
+            const x = padL + (i / (data.length - 1)) * plotW;
+            const frac = Math.max(0, Math.min(1, (data[i] - yMin) / ySpan));
+            const y = padT + (1 - frac) * plotH;
+            if (i === 0) c.moveTo(x, y);
+            else c.lineTo(x, y);
+        }
+        c.strokeStyle = '#38bdf8';
+        c.lineWidth = 1.4;
+        c.stroke();
+
+        c.lineTo(padL + plotW, padT + plotH);
+        c.lineTo(padL, padT + plotH);
+        c.closePath();
+        c.fillStyle = 'rgba(56, 189, 248, 0.14)';
+        c.fill();
+    }
+
+    // axis labels
+    const unit = w.x_unit ? ' ' + w.x_unit : '';
+    c.fillStyle = 'rgba(168, 174, 188, 0.78)';
+    c.font = `500 9.5px ${CANVAS_FONT_MONO}`;
+    c.textBaseline = 'bottom';
+    c.textAlign = 'left';
+    c.fillText(`${xMin}${unit}`, padL, height - 2);
+    c.textAlign = 'right';
+    c.fillText(`${xMax}${unit}`, width - padR, height - 2);
+}
+
+function createDecoderSlot(w) {
+    const type = w.type || 'text';
+    if (type === 'badge') {
+        const el = document.createElement('div');
+        el.className = 'dec-badge';
+        const lbl = document.createElement('span');
+        lbl.className = 'dec-badge-lbl';
+        const val = document.createElement('span');
+        val.className = 'dec-badge-val';
+        el.appendChild(lbl);
+        el.appendChild(val);
+        return {
+            el,
+            update(nw) {
+                el.className = `dec-badge dec-tone-${nw.tone || 'neutral'}`;
+                lbl.textContent = nw.label || '';
+                val.textContent = nw.value !== undefined ? String(nw.value) : '';
+            },
+        };
+    }
+    if (type === 'metric') {
+        const el = document.createElement('div');
+        el.className = 'dec-metric';
+        const lbl = document.createElement('div');
+        lbl.className = 'dec-metric-lbl';
+        const valRow = document.createElement('div');
+        valRow.className = 'dec-metric-val';
+        const valTxt = document.createElement('span');
+        const unit = document.createElement('span');
+        unit.className = 'dec-metric-unit';
+        valRow.appendChild(valTxt);
+        valRow.appendChild(unit);
+        el.appendChild(lbl);
+        el.appendChild(valRow);
+        return {
+            el,
+            update(nw) {
+                lbl.textContent = nw.label || '';
+                valRow.className = `dec-metric-val dec-tone-${nw.tone || 'neutral'}`;
+                valTxt.textContent = nw.value !== undefined ? String(nw.value) : '--';
+                unit.textContent = nw.unit ? String(nw.unit) : '';
+            },
+        };
+    }
+    if (type === 'meter') {
+        const el = document.createElement('div');
+        el.className = 'dec-meter';
+        const head = document.createElement('div');
+        head.className = 'dec-meter-head';
+        const lbl = document.createElement('span');
+        const val = document.createElement('span');
+        val.className = 'dec-meter-val';
+        head.appendChild(lbl);
+        head.appendChild(val);
+        const track = document.createElement('div');
+        track.className = 'dec-meter-track';
+        const fill = document.createElement('div');
+        fill.className = 'dec-meter-fill';
+        track.appendChild(fill);
+        el.appendChild(head);
+        el.appendChild(track);
+        return {
+            el,
+            update(nw) {
+                const min = typeof nw.min === 'number' ? nw.min : 0;
+                const max = typeof nw.max === 'number' ? nw.max : 1;
+                const raw = typeof nw.value === 'number' ? nw.value : min;
+                const pct = Math.max(0, Math.min(100, ((raw - min) / Math.max(1e-9, max - min)) * 100));
+                lbl.textContent = nw.label || '';
+                val.textContent = nw.display !== undefined ? String(nw.display) : `${Math.round(pct)}%`;
+                fill.className = `dec-meter-fill dec-tone-${nw.tone || 'info'}`;
+                fill.style.width = `${pct.toFixed(1)}%`;
+            },
+        };
+    }
+    if (type === 'constellation' || type === 'spectrum') {
+        const el = document.createElement('div');
+        el.className = 'dec-plot';
+        const head = document.createElement('div');
+        head.className = 'dec-plot-head';
+        const lbl = document.createElement('span');
+        const sub = document.createElement('span');
+        sub.className = 'dec-plot-sub';
+        head.appendChild(lbl);
+        head.appendChild(sub);
+        const cvs = document.createElement('canvas');
+        cvs.className = `dec-canvas ${type === 'spectrum' ? 'dec-spectrum' : 'dec-constellation'}`;
+        el.appendChild(head);
+        el.appendChild(cvs);
+        return {
+            el,
+            update(nw) {
+                lbl.textContent = nw.label || '';
+                if (type === 'constellation') {
+                    const axes = Array.isArray(nw.axes) && nw.axes.length >= 2 ? nw.axes : ['I', 'Q'];
+                    sub.textContent = `${axes[0]} / ${axes[1]}`;
+                    drawConstellationWidget(cvs, nw);
+                } else {
+                    const u = nw.x_unit ? ' ' + nw.x_unit : '';
+                    sub.textContent = (typeof nw.x_min === 'number' && typeof nw.x_max === 'number')
+                        ? `${nw.x_min}–${nw.x_max}${u}` : '';
+                    drawSpectrumWidget(cvs, nw);
+                }
+            },
+        };
+    }
+    // 'text' and fallback for any unknown widget type
+    const el = document.createElement('div');
+    el.className = 'dec-text';
+    const lbl = document.createElement('div');
+    lbl.className = 'dec-text-lbl';
+    const val = document.createElement('div');
+    val.className = 'dec-text-val';
+    el.appendChild(lbl);
+    el.appendChild(val);
+    return {
+        el,
+        update(nw) {
+            lbl.textContent = nw.label || '';
+            val.className = `dec-text-val${nw.mono ? ' mono' : ''}`;
+            val.textContent = nw.value !== undefined ? String(nw.value) : '';
+        },
+    };
+}
+
+function applyDecoderSchema(schema) {
+    if (!decoderView || !schema) return;
+    decoderSchema = schema;
+    if (schema.mode) updateDecoderModeTag(schema.mode);
+
+    const widgets = Array.isArray(schema.widgets) ? schema.widgets : [];
+    const sig = `${schema.schema_id || ''}|${schema.title || ''}|${widgets.map(w => `${w.id || ''}:${w.type || 'text'}`).join(',')}`;
+    if (sig === decoderSig) return;
+
+    decoderSig = sig;
+    decoderUpdaters = [];
+    decoderView.innerHTML = '';
+
+    if (schema.title) {
+        const head = document.createElement('div');
+        head.className = 'dec-head';
+        const title = document.createElement('span');
+        title.className = 'dec-title';
+        title.textContent = schema.title;
+        head.appendChild(title);
+        decoderView.appendChild(head);
+    }
+
+    let badgeRow = null;
+    let metricGrid = null;
+    for (let i = 0; i < widgets.length; i++) {
+        const w = widgets[i];
+        const slot = createDecoderSlot(w);
+        decoderUpdaters.push({ schema: w, update: slot.update });
+        if (w.type === 'badge') {
+            metricGrid = null;
+            if (!badgeRow) {
+                badgeRow = document.createElement('div');
+                badgeRow.className = 'dec-badges';
+                decoderView.appendChild(badgeRow);
+            }
+            badgeRow.appendChild(slot.el);
+        } else if (w.type === 'metric') {
+            badgeRow = null;
+            if (!metricGrid) {
+                metricGrid = document.createElement('div');
+                metricGrid.className = 'dec-metrics';
+                decoderView.appendChild(metricGrid);
+            }
+            metricGrid.appendChild(slot.el);
+        } else {
+            badgeRow = null;
+            metricGrid = null;
+            decoderView.appendChild(slot.el);
+        }
+    }
+}
+
+function applyDecoderData(pkt) {
+    if (!decoderView || !pkt || !decoderSchema) return;
+    if (pkt.schema_id && decoderSchema.schema_id && pkt.schema_id !== decoderSchema.schema_id) return;
+    decoderLastPayload = pkt;
+    const values = pkt.values && typeof pkt.values === 'object' ? pkt.values : {};
+    for (let i = 0; i < decoderUpdaters.length; i++) {
+        const slot = decoderUpdaters[i];
+        const id = slot.schema.id;
+        const delta = id !== undefined ? values[id] : null;
+        slot.update(delta ? Object.assign({}, slot.schema, delta) : slot.schema);
+    }
+}
+
+function renderDecoderTelemetry(payload) {
+    if (!decoderView || !payload) return;
+    applyDecoderSchema(payload);
+    const widgets = Array.isArray(payload.widgets) ? payload.widgets : [];
+    for (let i = 0; i < widgets.length && i < decoderUpdaters.length; i++) {
+        decoderUpdaters[i].update(widgets[i]);
+    }
+}
+
+function stopDecoderStream() {
+    if (decoderRetryTimer) {
+        clearTimeout(decoderRetryTimer);
+        decoderRetryTimer = null;
+    }
+    if (decoderSource) {
+        try { decoderSource.close(); } catch (e) { /* ignore */ }
+        decoderSource = null;
+    }
+}
+
+function startDecoderStream() {
+    if (!sessionId || typeof EventSource === 'undefined' || !decoderPanelVisible()) return;
+    stopDecoderStream();
+    const es = new EventSource(`/stream/decoder/${encodeURIComponent(sessionId)}`);
+    decoderSource = es;
+
+    es.addEventListener('schema', (ev) => {
+        if (decoderSource !== es) return;
+        try {
+            applyDecoderSchema(JSON.parse(ev.data));
+        } catch (e) {
+            console.error('Decoder schema parse error:', e);
+        }
+    });
+
+    es.addEventListener('data', (ev) => {
+        if (decoderSource !== es) return;
+        try {
+            applyDecoderData(JSON.parse(ev.data));
+        } catch (e) {
+            console.error('Decoder data parse error:', e);
+        }
+    });
+
+    es.addEventListener('decoder', (ev) => {
+        if (decoderSource !== es) return;
+        try {
+            renderDecoderTelemetry(JSON.parse(ev.data));
+        } catch (e) {
+            console.error('Decoder stream parse error:', e);
+        }
+    });
+
+    es.addEventListener('reset', () => {
+        if (decoderSource !== es) return;
+        stopDecoderStream();
+    });
+
+    es.onerror = () => {
+        if (decoderSource !== es) return;
+        if (es.readyState === EventSource.CLOSED) {
+            decoderSource = null;
+            if (!decoderRetryTimer && decoderPanelVisible()) {
+                decoderRetryTimer = setTimeout(() => {
+                    decoderRetryTimer = null;
+                    startDecoderStream();
+                }, 2000);
+            }
+        }
+    };
+}
+
+function syncDecoderStream() {
+    if (decoderPanelVisible() && sessionId) {
+        if (!decoderSource) startDecoderStream();
+    } else {
+        stopDecoderStream();
+    }
+}
+
+function openDecoderPanel() {
+    if (typeof browsdrUi !== 'undefined' && browsdrUi.showSidebar) {
+        browsdrUi.showSidebar();
+    } else if (sidebar && sidebar.classList && !sidebar.classList.contains('open')) {
+        openSidebar();
+    }
+    if (decoderPanel) {
+        decoderPanel.open = true;
+        if (typeof decoderPanel.scrollIntoView === 'function') {
+            decoderPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+    }
+    syncDecoderStream();
+}
+
+if (decoderPanel) decoderPanel.addEventListener('toggle', syncDecoderStream);
+if (decoderOpenBtn) decoderOpenBtn.addEventListener('click', openDecoderPanel);
+if (fabDecoderBtn) fabDecoderBtn.addEventListener('click', openDecoderPanel);
+if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('visibilitychange', syncDecoderStream);
+}
+if (demodModeSelect) updateDecoderModeTag(demodModeSelect.value);
 
 register().catch(e => console.error('register failed', e));

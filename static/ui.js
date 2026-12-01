@@ -128,8 +128,17 @@
     function setSidebarHidden(hidden) {
         document.body.classList.toggle('sidebar-hidden', hidden);
         store.set(KEY.sidebar, hidden);
+        if (typeof syncDecoderStream === 'function') syncDecoderStream();
         // the display area changed width: let app.js resize its canvases
         setTimeout(() => window.dispatchEvent(new Event('resize')), 230);
+    }
+
+    function showSidebar() {
+        if (isPhone()) {
+            if (typeof openSidebar === 'function') openSidebar();
+        } else if (document.body.classList.contains('sidebar-hidden')) {
+            setSidebarHidden(false);
+        }
     }
 
     function toggleSidebar() {
@@ -147,6 +156,7 @@
         if (!isPhone() && store.get(KEY.sidebar, false)) {
             document.body.classList.add('sidebar-hidden');
         }
+        if (typeof syncDecoderStream === 'function') syncDecoderStream();
     }
 
     /* --------------------------------------------------------- connection */
@@ -687,7 +697,7 @@
         onStatus,
         onRangeChange: checkPresetRange,
         onTune: () => {},
-        tuneTo, parseFreq, toast, toggleMute: null, relayout,
+        tuneTo, parseFreq, toast, toggleMute: null, relayout, showSidebar,
         getBookmarks: () => bookmarks.slice(),
     };
 

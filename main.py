@@ -609,6 +609,92 @@ async def get_events_stream(session_id: str) -> StreamingResponse:
     )
 
 
+async def decoder_stream(session_id: str):
+    """On-demand SSE stream of data-driven decoder telemetry widgets."""
+    while manager is None and sdr_worker is None:
+        await asyncio.sleep(0.1)
+
+    last_seq = -1
+    last_schema_id: str | None = None
+    last_idle_key = None
+    last_dev = None
+    last_demod = None
+    last_emit = time.monotonic()
+    try:
+        while True:
+            worker = _resolve_worker(session_id=session_id)
+            client = worker.clients.get(session_id) if worker is not None else None
+            if worker is None or client is None:
+                yield 'event: reset\ndata: {"reason":"unknown_session"}\n\n'
+                return
+
+            if worker.device_id != last_dev:
+                last_dev = worker.device_id
+                last_seq = -1
+                last_schema_id = None
+                last_idle_key = None
+
+            if last_demod is not None and last_demod is not client.demod:
+                last_demod.disable_diagnostics()
+            last_demod = client.demod
+
+            snap = worker.get_decoder_status(session_id, enable_ttl=1.5)
+            now = time.monotonic()
+            if snap is not None:
+                seq = int(snap.get("seq", 0))
+                active = bool(snap.get("active", False))
+                schema_id = snap.get("schema_id")
+                idle_key = (snap.get("mode"), active, schema_id) if not active else None
+                schema_changed = schema_id != last_schema_id
+                data_changed = schema_changed or (active and seq != last_seq) or (not active and idle_key != last_idle_key)
+                if schema_changed and snap.get("schema") is not None:
+                    last_schema_id = schema_id
+                    last_emit = now
+                    s_json = json.dumps(snap["schema"], separators=(",", ":"))
+                    yield f"event: schema\ndata: {s_json}\n\n"
+                if data_changed and snap.get("data") is not None:
+                    last_seq = seq
+                    last_idle_key = idle_key
+                    last_emit = now
+                    d_json = json.dumps(snap["data"], separators=(",", ":"))
+                    yield f"event: data\ndata: {d_json}\n\n"
+                elif not schema_changed and now - last_emit >= 15.0:
+                    last_emit = now
+                    yield ": keepalive\n\n"
+
+            await asyncio.sleep(0.1)
+    finally:
+        if last_demod is not None:
+            last_demod.disable_diagnostics()
+
+
+@app.get("/stream/decoder/{session_id}")
+async def get_decoder_stream(session_id: str) -> StreamingResponse:
+    return StreamingResponse(
+        _stream_guard(decoder_stream(session_id)),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/decoder/{session_id}")
+async def api_decoder(session_id: str) -> JSONResponse:
+    worker = _resolve_worker(session_id=session_id)
+    if worker is None:
+        return JSONResponse({"detail": "worker not ready"}, 503)
+    snap = worker.get_decoder_status(session_id, enable_ttl=2.0)
+    if snap is None:
+        return JSONResponse({"detail": "unknown session"}, 404)
+    return JSONResponse({
+        "schema_id": snap["schema_id"],
+        "mode": snap["mode"],
+        "title": snap["schema"]["title"],
+        "active": snap["active"],
+        "seq": snap["seq"],
+        "widgets": snap["widgets"],
+    })
+
+
 # ---------------------------------------------------------------------------
 # audio
 # ---------------------------------------------------------------------------

@@ -37,7 +37,10 @@
             <div id="fab-panel" class="fab-panel" hidden role="dialog" aria-label="Quick controls">
                 <div class="fab-head">
                     <span class="fab-label">Controls</span>
-                    <span id="fab-info" class="fab-info">-</span>
+                    <span class="fab-head-right">
+                        <span id="fab-info" class="fab-info">-</span>
+                        <button id="fab-decoder-btn" class="mini-btn" type="button" title="Inspect active decoder telemetry">Inspect</button>
+                    </span>
                 </div>
 
                 <div id="fab-dial-slot">
@@ -189,7 +192,10 @@
                                 </div>
                             </div>
                             <div class="control-group">
-                                <label for="demod-mode">Mode &amp; filter</label>
+                                <div class="label-row">
+                                    <label for="demod-mode">Mode &amp; filter</label>
+                                    <button id="decoder-open-btn" class="mini-btn" type="button" title="Inspect active decoder telemetry">Inspect</button>
+                                </div>
                                 <div class="input-row">
                                     <select id="demod-mode" class="sidebar-select">
                                         <option value="AM">AM</option>
@@ -232,6 +238,15 @@
                                 <input type="checkbox" id="band-auto-mode" checked>
                                 <span>Band click sets mode</span>
                             </label>
+                        </div>
+                    </details>
+
+                    <details id="decoder-panel" class="panel" data-key="decoder">
+                        <summary>Decoder <span id="decoder-mode-tag" class="count">AM</span></summary>
+                        <div class="panel-body">
+                            <div id="decoder-view" class="decoder-view">
+                                <div class="decoder-empty">Open to stream live decoder telemetry</div>
+                            </div>
                         </div>
                     </details>
 

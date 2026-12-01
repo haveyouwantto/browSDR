@@ -14,7 +14,11 @@ The spectrum path (crop / zoom) is separate and stateless.
 
 from __future__ import annotations
 
+import json
 import struct
+import threading
+import time
+import zlib
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -679,6 +683,20 @@ class Demodulator:
         #: when True (default) WFM always emits 2 channels so that a running
         #: MP3 stream never has to change its channel count mid-stream
         self.stereo_enabled = True
+        self._diag_until: float = 0.0
+        self._diag_last_ts: float = 0.0
+        self._diag_seq: int = 0
+        self._diag_payload: Optional[Dict[str, object]] = None
+        self._diag_lock = threading.Lock()
+        self._diag_mpx_smooth: Optional[np.ndarray] = None
+        self._diag_spec_smooth: Optional[np.ndarray] = None
+        self._diag_iq_scale: float = 0.0
+        self._sam_locked_out: bool = False
+        self._sam_snr_db: Optional[float] = None
+        self._dsb_last_iq: Optional[np.ndarray] = None
+        self._dsb_last_ratio: float = 0.0
+        self._wfm_last_snr: float = 0.0
+        self._wfm_last_blend: float = 0.0
         self._build("AM", 6000.0, 0.0)
 
     # -- pipeline construction -------------------------------------------
@@ -791,6 +809,17 @@ class Demodulator:
         self._wfm_phase1 = 0
         self._wfm_phase2 = 0
         self.sam_ref_lpf = None
+        self._diag_mpx_smooth = None
+        self._diag_spec_smooth = None
+        self._diag_iq_scale = 0.0
+        self._sam_locked_out = False
+        self._sam_snr_db = None
+        self._dsb_last_iq = None
+        self._dsb_last_ratio = 0.0
+        self._wfm_last_snr = 0.0
+        self._wfm_last_blend = 0.0
+        with self._diag_lock:
+            self._diag_payload = None
 
         if mode == "WFM":
             self._audio_cutoff = 15_000.0
@@ -989,6 +1018,11 @@ class Demodulator:
 
         mode = self.mode
         ch_rate = self.ch_rate
+        diag_due = self._diag_due()
+        diag_iq = None
+        diag_mpx = None
+        diag_disc = None
+        diag_spec_sig = None
 
         if mode in ("AM", "SAM"):
             if self.channel_lpf is not None:
@@ -996,8 +1030,12 @@ class Demodulator:
             if mode == "SAM":
                 z, locked = self._sync_am_iq(y)
                 audio = z.real if locked else np.abs(y).astype(np.float32)
+                if diag_due:
+                    diag_iq = z if locked else y
             else:
                 audio = np.abs(y)
+                if diag_due:
+                    diag_iq = y
             audio = self.dcblock.process(audio)
             audio = self._audio_chain(audio)
 
@@ -1016,6 +1054,8 @@ class Demodulator:
                 audio = 2.0 * self.ssb_nco_up.process(filtered).real
             else:
                 audio = np.abs(y_track).astype(np.float32)
+            if diag_due:
+                diag_iq = z if locked else y_track
             audio = self.dcblock.process(audio)
             audio = self._audio_chain(audio, apply_lpf=False)
 
@@ -1023,6 +1063,8 @@ class Demodulator:
             if self.channel_lpf is not None:
                 y = self._sos(self.channel_lpf, y, "_zi_chan", complex_zi=True)
             audio = self._dsb(y)
+            if diag_due:
+                diag_iq = self._dsb_last_iq if self._dsb_last_iq is not None else y
             audio = self.dcblock.process(audio)
             audio = self._audio_chain(audio)
 
@@ -1032,6 +1074,8 @@ class Demodulator:
             filtered = self._sos(chan, down, "_zi_lpf", complex_zi=True)
             audio = 2.0 * self.ssb_nco_up.process(filtered).real
             audio = self._audio_chain(audio, apply_lpf=False)
+            if diag_due:
+                diag_spec_sig = audio
 
         elif mode == "CW":
             # narrow filter at baseband, then shift to a 700 Hz beat note
@@ -1039,6 +1083,8 @@ class Demodulator:
             filtered = self._sos(chan, y, "_zi_lpf", complex_zi=True)
             beat = 2.0 * self.cw_nco.process(filtered).real
             audio = self._audio_chain(beat, apply_lpf=False)
+            if diag_due:
+                diag_spec_sig = audio
 
         elif mode in ("WFM", "NFM"):
             if mode == "NFM" and self.channel_lpf is not None:
@@ -1054,6 +1100,9 @@ class Demodulator:
             self._have_last = True
 
             if mode == "NFM":
+                if diag_due:
+                    diag_disc = disc
+                    diag_iq = y
                 audio = disc * (ch_rate / (2.0 * np.pi)) / max(0.6 * self.bw, 1000.0)
                 audio = self.dcblock.process(audio)
                 if self.audio_lpf is not None and audio.size:
@@ -1070,6 +1119,8 @@ class Demodulator:
             else:
                 mpx = disc * (ch_rate / (2.0 * np.pi)) / 75_000.0
                 mpx = self.dcblock.process(mpx)
+                if diag_due:
+                    diag_mpx = mpx
                 audio = self._wfm(mpx.astype(np.float32))
 
         else:  # RAW: filtered IQ at audio_fs as an (n, 2) stereo block
@@ -1079,8 +1130,21 @@ class Demodulator:
             audio = np.empty((y.size, 2), dtype=np.float32)
             audio[:, 0] = y.real
             audio[:, 1] = y.imag
+            if diag_due:
+                diag_iq = y
+                diag_spec_sig = y
 
-        return np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
+        out = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
+        if diag_due:
+            self._capture_diag(
+                mode,
+                diag_iq=diag_iq,
+                mpx=diag_mpx,
+                disc=diag_disc,
+                spec_sig=diag_spec_sig,
+                audio=out,
+            )
+        return out
 
     def _sync_am(self, y: np.ndarray) -> np.ndarray:
         z, locked = self._sync_am_iq(y)
@@ -1123,6 +1187,8 @@ class Demodulator:
             self._sam_phase = float(
                 (self._sam_phase + self._sam_omega * n) % (2.0 * np.pi)
             )
+            self._sam_locked_out = False
+            self._sam_snr_db = None
             return None, False
 
         # ------------------------------------------------------- phase tracking
@@ -1168,6 +1234,12 @@ class Demodulator:
             self._sam_weak = 0
             z = (y * np.exp(-1j * (ph + theta))).astype(np.complex64)
             locked_out = True
+            if self._diag_due():
+                c_ang = float(np.angle(mc))
+                ref_rot = ref * np.exp(-1j * c_ang)
+                q_var = float(np.var(ref_rot.imag)) + 1e-12
+                c_pow = float(abs(mc) ** 2)
+                self._sam_snr_db = float(np.clip(10.0 * np.log10(max(c_pow, 1e-12) / q_var), -10.0, 60.0))
         else:
             # fade / no carrier: flywheel, and fall back to the envelope if it
             # stays that way (SAM must never be worse than plain AM)
@@ -1182,6 +1254,9 @@ class Demodulator:
         self._sam_phase = float(
             (self._sam_phase + self._sam_omega * n) % (2.0 * np.pi)
         )
+        self._sam_locked_out = locked_out
+        if not locked_out:
+            self._sam_snr_db = None
         return z, locked_out
 
     #: carrier reference low pass bandwidth (Hz) - a few Hz: the modulation's
@@ -1277,6 +1352,9 @@ class Demodulator:
             self._dsb_phase = float(
                 (self._dsb_phase + self._dsb_omega * n) % (2.0 * np.pi)
             )
+            self._dsb_last_ratio = 0.0
+            if self._diag_due():
+                self._dsb_last_iq = y
             return audio.astype(np.float32)
 
         a = 1.0 - np.exp(-2.0 * np.pi * self.DSB_BW / fs)
@@ -1290,6 +1368,7 @@ class Demodulator:
         mc2 = complex(np.mean(ref2))
         level2 = float(np.mean(z.real * z.real + z.imag * z.imag)) + 1e-30
         ratio = abs(mc2) / level2
+        self._dsb_last_ratio = float(ratio)
 
         if ratio > 0.15:
             rate2 = 0.0
@@ -1306,7 +1385,10 @@ class Demodulator:
             self._dsb_theta2 = (theta2_mid + (1.0 - self.DSB_KF) * rate2 * n) % (4.0 * np.pi)
             theta = 0.5 * theta2_mid + 0.5 * rate2 * (idx - 0.5 * (n - 1) + tau)
             self._dsb_weak = 0
-            audio = (z * np.exp(-1j * theta)).real
+            z_locked = z * np.exp(-1j * theta)
+            if self._diag_due():
+                self._dsb_last_iq = z_locked.astype(np.complex64)
+            audio = z_locked.real
         else:
             # pause in speech / fade: flywheel coherently without rectifying
             self._dsb_weak += 1
@@ -1314,7 +1396,10 @@ class Demodulator:
                 self._dsb_locked = False
                 self._dsb_acq = np.zeros(0, dtype=np.complex64)
                 self._dsb_weak = 0
-            audio = (z * np.exp(-1j * (0.5 * self._dsb_theta2))).real
+            z_fly = z * np.exp(-1j * (0.5 * self._dsb_theta2))
+            if self._diag_due():
+                self._dsb_last_iq = z_fly.astype(np.complex64)
+            audio = z_fly.real
 
         self._dsb_phase = float(
             (self._dsb_phase + self._dsb_omega * n) % (2.0 * np.pi)
@@ -1348,6 +1433,8 @@ class Demodulator:
         # smooth stereo blend: full separation when pilot SNR >= ~24 dB,
         # gradually narrows L-R on noisy signals to keep 38 kHz hiss low
         blend = float(np.clip((pilot_snr - 16.0) / 500.0, 0.0, 1.0)) ** 0.5
+        self._wfm_last_snr = float(pilot_snr)
+        self._wfm_last_blend = float(blend if stereo else 0.0)
 
         # ---- L+R and L-R -------------------------------------------------
         mono = self._sos(self.mono_lpf, mpx, "_zi_mono")
@@ -1392,6 +1479,393 @@ class Demodulator:
         if self.audio_agc is not None and out.size:
             out = self.audio_agc.process(out)
         return out.astype(np.float32, copy=False)
+
+    # -- decoder telemetry (on-demand data-driven widgets) ----------------
+    DIAG_INTERVAL = 0.08
+    _MODE_TITLES = {
+        "AM": "AM · Envelope",
+        "SAM": "SAM · Synchronous AM",
+        "SAM-U": "SAM-U · Upper Sync AM",
+        "SAM-L": "SAM-L · Lower Sync AM",
+        "DSB": "DSB · Suppressed Carrier",
+        "USB": "USB · Upper Sideband",
+        "LSB": "LSB · Lower Sideband",
+        "CW": "CW · Morse",
+        "NFM": "NFM · Narrow FM",
+        "WFM": "WFM · Broadcast FM",
+        "RAW": "RAW · Baseband IQ",
+    }
+
+    def enable_diagnostics(self, ttl: float = 2.0) -> None:
+        self._diag_until = max(self._diag_until, time.monotonic() + float(ttl))
+
+    def disable_diagnostics(self) -> None:
+        self._diag_until = 0.0
+
+    def _diag_due(self) -> bool:
+        now = time.monotonic()
+        return now < self._diag_until and (now - self._diag_last_ts) >= self.DIAG_INTERVAL
+
+    def _build_constellation(self, samples: np.ndarray, label: str = "Baseband IQ",
+                             max_pts: int = 128) -> Dict[str, object]:
+        arr = np.asarray(samples)
+        if arr.size == 0:
+            return {"id": "iq", "type": "constellation", "label": label,
+                    "points": [], "scale": 1.0, "axes": ["I", "Q"]}
+        if arr.size > max_pts:
+            idx = np.linspace(0, arr.size - 1, max_pts, dtype=np.int32)
+            pts = arr[idx]
+        else:
+            pts = arr
+        mags = np.abs(pts)
+        peak = float(np.percentile(mags, 98)) if mags.size >= 8 else float(np.max(mags))
+        peak = max(peak, 1e-6)
+        if self._diag_iq_scale <= 0.0:
+            self._diag_iq_scale = peak
+        else:
+            self._diag_iq_scale = 0.75 * self._diag_iq_scale + 0.25 * peak
+        scale = max(self._diag_iq_scale * 1.15, 1e-6)
+        coords = [[round(float(z.real), 3), round(float(z.imag), 3)] for z in pts]
+        return {
+            "id": "iq",
+            "type": "constellation",
+            "label": label,
+            "points": coords,
+            "scale": round(float(scale), 4),
+            "axes": ["I", "Q"],
+        }
+
+    def _build_spectrum(
+        self,
+        samples: np.ndarray,
+        fs: float,
+        min_hz: float,
+        max_hz: float,
+        *,
+        label: str,
+        x_unit: str = "kHz",
+        x_scale: float = 1000.0,
+        n_bins: int = 160,
+        complex_in: bool = False,
+        smooth_attr: str = "_diag_spec_smooth",
+        markers: Optional[List[Dict[str, object]]] = None,
+        y_min: float = -85.0,
+        y_max: float = 5.0,
+    ) -> Dict[str, object]:
+        x = np.asarray(samples)
+        if x.ndim > 1:
+            x = x[:, 0]
+        nfft = 2048 if x.size >= 2048 else (1024 if x.size >= 1024 else 512)
+        if x.size < nfft:
+            pad = np.zeros(nfft, dtype=x.dtype)
+            pad[-x.size:] = x
+            seg = pad
+        else:
+            seg = x[-nfft:]
+        win = np.hanning(nfft).astype(np.float32)
+        norm = float(np.sum(win)) * 0.5
+        if complex_in:
+            spec = np.fft.fftshift(np.fft.fft(seg * win)) / max(norm, 1e-12)
+            freqs = np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / fs))
+        else:
+            spec = np.fft.rfft(seg.astype(np.float32) * win) / max(norm, 1e-12)
+            freqs = np.fft.rfftfreq(nfft, 1.0 / fs)
+
+        mask = (freqs >= min_hz) & (freqs <= max_hz)
+        if not mask.any():
+            vals = np.full(n_bins, y_min, dtype=np.float32)
+        else:
+            db = 20.0 * np.log10(np.abs(spec[mask]) + 1e-9)
+            if db.size >= n_bins:
+                edges = np.linspace(0, db.size, n_bins + 1, dtype=np.int32)
+                vals = np.array([
+                    float(np.max(db[edges[i]:max(edges[i] + 1, edges[i + 1])]))
+                    for i in range(n_bins)
+                ], dtype=np.float32)
+            else:
+                src_x = np.linspace(0.0, 1.0, db.size)
+                dst_x = np.linspace(0.0, 1.0, n_bins)
+                vals = np.interp(dst_x, src_x, db).astype(np.float32)
+
+        prev = getattr(self, smooth_attr, None)
+        if prev is not None and prev.shape == vals.shape:
+            vals = 0.6 * prev + 0.4 * vals
+        setattr(self, smooth_attr, vals)
+
+        out_w: Dict[str, object] = {
+            "id": "spectrum",
+            "type": "spectrum",
+            "label": label,
+            "data": [round(float(v), 1) for v in vals],
+            "x_min": round(min_hz / x_scale, 2),
+            "x_max": round(max_hz / x_scale, 2),
+            "x_unit": x_unit,
+            "y_min": y_min,
+            "y_max": y_max,
+            "y_unit": "dB",
+        }
+        if markers:
+            out_w["markers"] = markers
+        return out_w
+
+    def _capture_diag(
+        self,
+        mode: str,
+        *,
+        diag_iq: Optional[np.ndarray] = None,
+        mpx: Optional[np.ndarray] = None,
+        disc: Optional[np.ndarray] = None,
+        spec_sig: Optional[np.ndarray] = None,
+        audio: Optional[np.ndarray] = None,
+    ) -> None:
+        now = time.monotonic()
+        self._diag_last_ts = now
+        agc_gain = float(getattr(self.audio_agc, "gain", 1.0) or 1.0) if self.audio_agc else 1.0
+        agc_db = 20.0 * np.log10(max(agc_gain, 1e-6))
+
+        audio_arr = np.asarray(audio, dtype=np.float32) if audio is not None else np.zeros(0, dtype=np.float32)
+        rms = float(np.sqrt(np.mean(audio_arr * audio_arr))) if audio_arr.size else 0.0
+        rms_db = float(20.0 * np.log10(max(rms, 1e-6)))
+
+        widgets: List[Dict[str, object]] = []
+
+        if mode in ("SAM", "SAM-U", "SAM-L"):
+            locked = bool(self._sam_locked_out)
+            freq_hz = float(self._sam_omega * self.ch_rate / (2.0 * np.pi))
+            ratio = float(np.clip(self._sam_ratio, 0.0, 1.0))
+            widgets.append({
+                "id": "lock", "type": "badge", "label": "Carrier",
+                "value": "LOCKED" if locked else ("TRACKING" if self._sam_locked else "ACQUIRING"),
+                "tone": "ok" if locked else "warn",
+            })
+            widgets.append({
+                "id": "offset", "type": "metric", "label": "Offset",
+                "value": f"{freq_hz:+.1f}" if self._sam_locked else "--",
+                "unit": "Hz",
+            })
+            widgets.append({
+                "id": "snr", "type": "metric", "label": "Carrier SNR",
+                "value": f"{self._sam_snr_db:.1f}" if self._sam_snr_db is not None else "--",
+                "unit": "dB",
+            })
+            widgets.append({
+                "id": "agc", "type": "metric", "label": "AGC",
+                "value": f"{agc_db:+.1f}", "unit": "dB",
+            })
+            widgets.append({
+                "id": "coherence", "type": "meter", "label": "Coherence",
+                "value": round(ratio, 3), "min": 0.0, "max": 1.0,
+                "display": f"{ratio * 100:.0f}%",
+                "tone": "ok" if ratio > 0.2 else "warn",
+            })
+            if diag_iq is not None:
+                widgets.append(self._build_constellation(diag_iq, label="Baseband IQ"))
+
+        elif mode == "DSB":
+            locked = bool(self._dsb_locked)
+            freq_hz = float(self._dsb_omega * self.ch_rate / (2.0 * np.pi))
+            ratio = float(np.clip(self._dsb_last_ratio, 0.0, 1.0))
+            widgets.append({
+                "id": "lock", "type": "badge", "label": "Carrier",
+                "value": "LOCKED" if (locked and ratio > 0.15) else ("FLYWHEEL" if locked else "ACQUIRING"),
+                "tone": "ok" if (locked and ratio > 0.15) else "warn",
+            })
+            widgets.append({
+                "id": "offset", "type": "metric", "label": "Offset",
+                "value": f"{freq_hz:+.1f}" if locked else "--",
+                "unit": "Hz",
+            })
+            widgets.append({
+                "id": "agc", "type": "metric", "label": "AGC",
+                "value": f"{agc_db:+.1f}", "unit": "dB",
+            })
+            widgets.append({
+                "id": "coherence", "type": "meter", "label": "Squaring lock",
+                "value": round(ratio, 3), "min": 0.0, "max": 1.0,
+                "display": f"{ratio * 100:.0f}%",
+                "tone": "ok" if ratio > 0.2 else "warn",
+            })
+            if diag_iq is not None:
+                widgets.append(self._build_constellation(diag_iq, label="Baseband IQ"))
+
+        elif mode == "WFM":
+            stereo = bool(self.stereo)
+            snr_db = float(10.0 * np.log10(max(self._wfm_last_snr, 1e-6)))
+            blend = float(np.clip(self._wfm_last_blend, 0.0, 1.0))
+            widgets.append({
+                "id": "stereo", "type": "badge", "label": "Output",
+                "value": "STEREO" if stereo else "MONO",
+                "tone": "ok" if stereo else "neutral",
+            })
+            widgets.append({
+                "id": "pilot_snr", "type": "metric", "label": "Pilot SNR",
+                "value": f"{snr_db:.1f}", "unit": "dB",
+            })
+            widgets.append({
+                "id": "pilot", "type": "metric", "label": "19k Pilot",
+                "value": f"{self._pilot_amp:.3f}", "unit": "",
+            })
+            widgets.append({
+                "id": "agc", "type": "metric", "label": "AGC",
+                "value": f"{agc_db:+.1f}", "unit": "dB",
+            })
+            widgets.append({
+                "id": "blend", "type": "meter", "label": "Stereo blend",
+                "value": round(blend, 3), "min": 0.0, "max": 1.0,
+                "display": f"{blend * 100:.0f}%",
+                "tone": "ok" if stereo else "neutral",
+            })
+            if mpx is not None and mpx.size:
+                max_khz = min(76.0, 0.48 * self.ch_rate / 1000.0)
+                markers = [
+                    {"x": 19.0, "label": "19k", "color": "#facc15"},
+                    {"x": 38.0, "label": "38k", "color": "#34d399"},
+                ]
+                if max_khz >= 58.0:
+                    markers.append({"x": 57.0, "label": "57k", "color": "#c084fc"})
+                widgets.append(self._build_spectrum(
+                    mpx, self.ch_rate, 0.0, max_khz * 1000.0,
+                    label="FM MPX Spectrum", x_unit="kHz", x_scale=1000.0,
+                    smooth_attr="_diag_mpx_smooth", markers=markers,
+                    y_min=-80.0, y_max=5.0,
+                ))
+
+        elif mode == "AM":
+            env = np.abs(diag_iq) if diag_iq is not None and diag_iq.size else np.zeros(1, dtype=np.float32)
+            env_mean = float(np.mean(env)) + 1e-9
+            mod_depth = float(np.clip(np.std(env) / env_mean, 0.0, 1.5))
+            iq_rms = float(np.sqrt(np.mean(np.abs(diag_iq) ** 2))) if diag_iq is not None and diag_iq.size else 0.0
+            iq_db = 20.0 * np.log10(max(iq_rms, 1e-6))
+            widgets.append({"id": "det", "type": "badge", "label": "Detector", "value": "ENVELOPE", "tone": "info"})
+            widgets.append({"id": "level", "type": "metric", "label": "IF Level", "value": f"{iq_db:.1f}", "unit": "dBFS"})
+            widgets.append({"id": "mod", "type": "metric", "label": "Mod Depth", "value": f"{mod_depth * 100:.0f}", "unit": "%"})
+            widgets.append({"id": "agc", "type": "metric", "label": "AGC", "value": f"{agc_db:+.1f}", "unit": "dB"})
+            if diag_iq is not None:
+                widgets.append(self._build_constellation(diag_iq, label="Passband IQ"))
+
+        elif mode == "NFM":
+            if disc is not None and disc.size:
+                freq_inst = disc * (self.ch_rate / (2.0 * np.pi))
+                dc_hz = float(np.mean(freq_inst))
+                dev_khz = float(np.percentile(np.abs(freq_inst - dc_hz), 98)) / 1000.0
+            else:
+                dc_hz, dev_khz = 0.0, 0.0
+            iq_rms = float(np.sqrt(np.mean(np.abs(diag_iq) ** 2))) if diag_iq is not None and diag_iq.size else 0.0
+            iq_db = 20.0 * np.log10(max(iq_rms, 1e-6))
+            widgets.append({"id": "det", "type": "badge", "label": "Detector", "value": "FM DISC", "tone": "info"})
+            widgets.append({"id": "err", "type": "metric", "label": "Tuning Err", "value": f"{dc_hz:+.0f}", "unit": "Hz"})
+            widgets.append({"id": "dev", "type": "metric", "label": "Peak Dev", "value": f"{dev_khz:.2f}", "unit": "kHz"})
+            widgets.append({"id": "level", "type": "metric", "label": "IF Level", "value": f"{iq_db:.1f}", "unit": "dBFS"})
+            widgets.append({"id": "agc", "type": "metric", "label": "AGC", "value": f"{agc_db:+.1f}", "unit": "dB"})
+            if diag_iq is not None:
+                widgets.append(self._build_constellation(diag_iq, label="Phasor IQ"))
+
+        elif mode in ("USB", "LSB", "CW"):
+            widgets.append({"id": "det", "type": "badge", "label": "Filter", "value": mode, "tone": "info"})
+            widgets.append({"id": "bw", "type": "metric", "label": "Width", "value": f"{self.bw / 1000:.2f}" if self.bw >= 1000 else f"{self.bw:.0f}", "unit": "kHz" if self.bw >= 1000 else "Hz"})
+            widgets.append({"id": "audio_rms", "type": "metric", "label": "Audio RMS", "value": f"{rms_db:.1f}", "unit": "dBFS"})
+            widgets.append({"id": "agc", "type": "metric", "label": "AGC", "value": f"{agc_db:+.1f}", "unit": "dB"})
+            if spec_sig is not None and spec_sig.size:
+                if mode == "CW":
+                    max_hz = 2000.0
+                    markers = [{"x": 700.0, "label": "700 Hz", "color": "#38bdf8"}]
+                    x_unit, x_scale = "Hz", 1.0
+                else:
+                    max_hz = min(max(self.bw * 1.2, 3200.0), 6000.0)
+                    markers = None
+                    x_unit, x_scale = "kHz", 1000.0
+                widgets.append(self._build_spectrum(
+                    spec_sig, float(self.out_fs), 0.0, max_hz,
+                    label="Audio Spectrum", x_unit=x_unit, x_scale=x_scale,
+                    markers=markers, y_min=-80.0, y_max=5.0,
+                ))
+
+        else:  # RAW
+            iq_rms = float(np.sqrt(np.mean(np.abs(diag_iq) ** 2))) if diag_iq is not None and diag_iq.size else 0.0
+            iq_db = 20.0 * np.log10(max(iq_rms, 1e-6))
+            widgets.append({"id": "det", "type": "badge", "label": "Stream", "value": "IQ PASSTHROUGH", "tone": "info"})
+            widgets.append({"id": "rate", "type": "metric", "label": "Out Rate", "value": f"{self.out_fs / 1000:.1f}", "unit": "kS/s"})
+            widgets.append({"id": "level", "type": "metric", "label": "IQ RMS", "value": f"{iq_db:.1f}", "unit": "dBFS"})
+            if diag_iq is not None:
+                widgets.append(self._build_constellation(diag_iq, label="Baseband IQ"))
+            if spec_sig is not None and spec_sig.size:
+                half_khz = 0.5 * self.out_fs / 1000.0
+                widgets.append(self._build_spectrum(
+                    spec_sig, float(self.out_fs), -half_khz * 1000.0, half_khz * 1000.0,
+                    label="IQ Spectrum", x_unit="kHz", x_scale=1000.0,
+                    complex_in=True, y_min=-90.0, y_max=5.0,
+                ))
+
+        self._capture_diag_commit(mode, widgets)
+
+    _SCHEMA_KEYS = (
+        "id", "type", "label", "unit", "min", "max", "axes", "ref",
+        "x_min", "x_max", "x_unit", "y_min", "y_max", "y_unit",
+        "markers", "mono",
+    )
+
+    @classmethod
+    def _pack_diag(
+        cls, mode: str, title: str, active: bool, seq: int,
+        widgets: List[Dict[str, object]],
+    ) -> Dict[str, object]:
+        schema_widgets: List[Dict[str, object]] = []
+        values: Dict[str, Dict[str, object]] = {}
+        for idx, w in enumerate(widgets):
+            wid = str(w.get("id") or f"w{idx}")
+            sw = {k: w[k] for k in cls._SCHEMA_KEYS if k in w}
+            sw["id"] = wid
+            vw = {k: v for k, v in w.items() if k not in cls._SCHEMA_KEYS}
+            schema_widgets.append(sw)
+            values[wid] = vw
+
+        schema_core = {
+            "mode": mode,
+            "title": title,
+            "active": active,
+            "widgets": schema_widgets,
+        }
+        raw = json.dumps(schema_core, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        schema_id = f"{mode}:{int(active)}:{zlib.crc32(raw):08x}"
+        schema = dict(schema_core, schema_id=schema_id)
+        data = {"schema_id": schema_id, "values": values}
+        return {
+            "schema_id": schema_id,
+            "mode": mode,
+            "active": active,
+            "seq": seq,
+            "schema": schema,
+            "data": data,
+            "widgets": widgets,
+        }
+
+    def _capture_diag_commit(self, mode: str, widgets: List[Dict[str, object]]) -> None:
+        title = self._MODE_TITLES.get(mode, mode)
+        with self._diag_lock:
+            self._diag_seq += 1
+            self._diag_payload = self._pack_diag(mode, title, True, self._diag_seq, widgets)
+
+    def diagnostics(self, mode: Optional[str] = None, bw: Optional[float] = None) -> Dict[str, object]:
+        cur_mode = (mode or self.mode).upper()
+        cur_bw = float(bw if bw is not None else self.bw)
+        with self._diag_lock:
+            payload = self._diag_payload
+            seq = self._diag_seq
+        recent = (time.monotonic() - self._diag_last_ts) < 1.0
+        if payload is not None and recent and payload.get("mode") == cur_mode:
+            return payload
+        bw_str = f"{cur_bw / 1000:.2f} kHz" if cur_bw >= 1000 else f"{cur_bw:.0f} Hz"
+        return self._pack_diag(
+            cur_mode,
+            self._MODE_TITLES.get(cur_mode, cur_mode),
+            False,
+            seq,
+            [
+                {"id": "state", "type": "badge", "label": "Decoder", "value": "IDLE", "tone": "neutral"},
+                {"id": "bw", "type": "metric", "label": "Filter", "value": bw_str, "unit": ""},
+                {"id": "hint", "type": "text", "label": "Status", "value": "Start audio to stream live decoder telemetry."},
+            ],
+        )
 
 
 # ---------------------------------------------------------------------------
