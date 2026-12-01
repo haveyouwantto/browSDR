@@ -578,6 +578,15 @@ input[type="checkbox"] { accent-color: var(--primary); width: 16px; height: 16px
 .mem-del { width: 28px; height: 28px; padding: 0; background: transparent; color: var(--dim); font-size: 1.1rem; line-height: 1; }
 .mem-del:hover { color: var(--error); background: var(--hover); }
 
+/* recording */
+.rec-btn.recording { background: #b91c1c; color: #fff; }
+.rec-btn.recording:hover { background: #dc2626; }
+#rec-status { font-family: var(--font-mono); font-size: 0.78rem; color: var(--on-surface); text-align: right; }
+.rec-live { color: #f87171; font-weight: 600; }
+.rec-item { cursor: default; }
+.rec-dl { height: 26px; padding: 0 9px; font-size: 0.7rem; background: var(--surface-3); color: var(--primary); }
+.rec-dl:hover { background: var(--surface-4); }
+
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
 
 /* Material assist chips */

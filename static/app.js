@@ -1775,6 +1775,7 @@ demodModeSelect.onchange = () => {
     if (stereoIndicator) stereoIndicator.innerText = 'Stereo: -';
     scheduleSavePrefs();
     updateDisplay();
+    if (typeof updateRecordingUi === 'function') updateRecordingUi();
     if (audioStreaming && (mode === 'RAW') !== activeAudioRaw) {
         ctrlPromise.then(() => {
             if (!audioStreaming) return;
@@ -2285,6 +2286,7 @@ let pcmCtx = null;
 let pcmGain = null;
 let pcmNextTime = 0;
 let pcmSources = [];
+let pcmStreamRate = 48000;
 let outputVolume = 1.0;
 let outputMuted = false;
 
@@ -2494,6 +2496,8 @@ async function startAudioPCM() {
         const fmt = (response.headers.get('X-Audio-Format') || 's16le').toLowerCase();
         const isS16 = fmt !== 'f32le';
         const FRAME_BYTES = isS16 ? 4 : 8; // 2 channels * (int16 or float32)
+        pcmStreamRate = streamRate;
+        if (recording && recIsRaw) recSampleRate = streamRate;
 
         pcmCtx = new AudioCtx();
         if (pcmCtx.sampleRate > 0) browserAudioRate = pcmCtx.sampleRate;
@@ -2559,6 +2563,18 @@ async function startAudioPCM() {
 
             const nFrames = usable / FRAME_BYTES;
             const aligned = merged.slice(0, usable);
+            if (recording && recIsRaw) {
+                if (isS16) {
+                    recFeedChunk(aligned);
+                } else {
+                    const f32 = new Float32Array(aligned.buffer);
+                    const i16 = new Int16Array(f32.length);
+                    for (let i = 0; i < f32.length; i++) {
+                        i16[i] = Math.max(-32768, Math.min(32767, Math.round(f32[i] * 32768)));
+                    }
+                    recFeedChunk(new Uint8Array(i16.buffer));
+                }
+            }
             const outFrames = decimate > 1 ? Math.floor(nFrames / decimate) : nFrames;
             if (outFrames <= 0) continue;
             const abuf = pcmCtx.createBuffer(2, outFrames, streamRate / decimate);
@@ -2649,6 +2665,9 @@ async function startAudioMSE() {
             for (; ;) {
                 const { done, value } = await reader.read();
                 if (done || audioStopped) break;
+                if (recording && !recIsRaw && value && value.length) {
+                    recFeedChunk(value);
+                }
                 if (sourceBuffer.updating || bufferQueue.length > 0) {
                     // keep the queue bounded
                     if (bufferQueue.length > 100) bufferQueue.shift();
@@ -2668,6 +2687,7 @@ async function startAudioMSE() {
 
 /** Tear the stream down and reset everything, so a restart works cleanly. */
 function stopAudioMSE() {
+    if (recording) stopRecording();
     audioStopped = true;
     audioStreaming = false;
     audioBuffering = false;
@@ -2729,6 +2749,254 @@ function updateBufferStatus(bufferLength, state = null, rate = 1.0) {
 
 document.getElementById('start-audio-btn').onclick = () => toggleAudioMse();
 
+/* ----------------------------------------------------- browser recording */
+
+const recToggleBtn = document.getElementById('rec-toggle-btn');
+const recStatusEl = document.getElementById('rec-status');
+const recListEl = document.getElementById('rec-list');
+const recCountEl = document.getElementById('rec-count');
+
+let recording = false;
+let recIsRaw = false;
+let recSampleRate = 48000;
+let recChunks = [];
+let recBytes = 0;
+let recStartTs = 0;
+let recStartFreq = 0;
+let recStartMode = 'AM';
+let recTimer = null;
+let recordings = [];
+
+function fmtBytes(n) {
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+    if (n >= 1024) return (n / 1024).toFixed(0) + ' KB';
+    return n + ' B';
+}
+
+function fmtDuration(sec) {
+    const s = Math.max(0, Math.floor(sec));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    const pad = (v) => String(v).padStart(2, '0');
+    return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
+}
+
+function recFilename(freqHz, mode, isRaw, sampleRate) {
+    const d = new Date(recStartTs || Date.now());
+    const p = (v) => String(v).padStart(2, '0');
+    const ts = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+    let fTag;
+    if (freqHz >= 1e9) fTag = (freqHz / 1e9).toFixed(4).replace(/\.?0+$/, '') + 'GHz';
+    else if (freqHz >= 1e6) fTag = (freqHz / 1e6).toFixed(4).replace(/\.?0+$/, '') + 'MHz';
+    else if (freqHz >= 1e3) fTag = (freqHz / 1e3).toFixed(2).replace(/\.?0+$/, '') + 'kHz';
+    else fTag = Math.round(freqHz) + 'Hz';
+    const safeMode = String(mode || 'AM').replace(/[^A-Za-z0-9_-]/g, '');
+    if (isRaw) {
+        const rateK = Math.round((sampleRate || 48000) / 1000) + 'k';
+        return `browSDR_${ts}_${fTag}_RAW_${rateK}.wav`;
+    }
+    return `browSDR_${ts}_${fTag}_${safeMode}.mp3`;
+}
+
+function findMp3Sync(buf) {
+    for (let i = 0; i + 2 < buf.length; i++) {
+        if (buf[i] === 0xff &&
+            (buf[i + 1] & 0xe6) === 0xe2 &&
+            (buf[i + 1] & 0x18) !== 0x08 &&
+            (buf[i + 2] & 0xf0) !== 0xf0 &&
+            (buf[i + 2] & 0x0c) !== 0x0c) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+function buildWavHeader(dataBytes, sampleRate, channels = 2) {
+    const buf = new ArrayBuffer(44);
+    const v = new DataView(buf);
+    const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+    const bits = 16;
+    const blockAlign = channels * (bits / 8);
+    const byteRate = sampleRate * blockAlign;
+    const riffSize = Math.min(0xffffffff, 36 + dataBytes);
+    const subData = Math.min(0xffffffff, dataBytes);
+    writeStr(0, 'RIFF');
+    v.setUint32(4, riffSize, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    v.setUint32(16, 16, true);
+    v.setUint16(20, 1, true);
+    v.setUint16(22, channels, true);
+    v.setUint32(24, sampleRate, true);
+    v.setUint32(28, byteRate, true);
+    v.setUint16(32, blockAlign, true);
+    v.setUint16(34, bits, true);
+    writeStr(36, 'data');
+    v.setUint32(40, subData, true);
+    return new Uint8Array(buf);
+}
+
+function recFeedChunk(chunk) {
+    if (!recording || !chunk || !chunk.length) return;
+    let slice = chunk;
+    if (!recIsRaw && recBytes === 0) {
+        const off = findMp3Sync(slice);
+        if (off > 0) slice = slice.subarray(off);
+        if (!slice.length) return;
+    }
+    recChunks.push(new Uint8Array(slice));
+    recBytes += slice.length;
+}
+
+function triggerDownload(url, filename) {
+    if (!document.body) return;
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+}
+
+function updateRecordingUi() {
+    if (recToggleBtn) {
+        recToggleBtn.innerText = recording ? 'STOP RECORDING' : 'START RECORDING';
+        recToggleBtn.classList.toggle('recording', recording);
+    }
+    if (recStatusEl) {
+        if (recording) {
+            const elapsed = (Date.now() - recStartTs) / 1000;
+            const fmtLabel = recIsRaw ? `WAV ${Math.round(recSampleRate / 1000)}k` : 'MP3';
+            recStatusEl.innerHTML = `<span class="rec-live">● REC ${fmtDuration(elapsed)}</span> · ${fmtLabel} · ${fmtBytes(recBytes)}`;
+        } else {
+            const isRawNow = demodModeSelect && demodModeSelect.value === 'RAW';
+            recStatusEl.innerHTML = `<span class="muted-text">Idle (${isRawNow ? 'WAV IQ' : 'MP3'})</span>`;
+        }
+    }
+    if (recCountEl) {
+        recCountEl.textContent = recordings.length ? String(recordings.length) : '';
+    }
+}
+
+function renderRecordingsList() {
+    if (!recListEl) return;
+    recListEl.innerHTML = '';
+    for (const item of recordings) {
+        const li = document.createElement('li');
+        li.className = 'mem-item rec-item';
+        const main = document.createElement('div');
+        main.className = 'mem-main';
+        const name = document.createElement('span');
+        name.className = 'mem-name';
+        name.textContent = item.filename;
+        name.title = item.filename;
+        const sub = document.createElement('span');
+        sub.className = 'mem-sub';
+        sub.textContent = `${fmtDuration(item.duration)} · ${fmtBytes(item.size)} · ${item.format}`;
+        main.appendChild(name);
+        main.appendChild(sub);
+
+        const dl = document.createElement('button');
+        dl.type = 'button';
+        dl.className = 'rec-dl';
+        dl.textContent = 'Save';
+        dl.title = 'Download recording';
+        dl.onclick = () => triggerDownload(item.url, item.filename);
+
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'mem-del';
+        del.textContent = '\u00d7';
+        del.title = 'Remove recording';
+        del.onclick = () => {
+            try { URL.revokeObjectURL(item.url); } catch (e) { /* ignore */ }
+            recordings = recordings.filter((x) => x.id !== item.id);
+            renderRecordingsList();
+            updateRecordingUi();
+        };
+
+        li.appendChild(main);
+        li.appendChild(dl);
+        li.appendChild(del);
+        recListEl.appendChild(li);
+    }
+    updateRecordingUi();
+}
+
+function startRecording() {
+    if (recording) return;
+    const modeNow = demodModeSelect ? demodModeSelect.value : 'AM';
+    recIsRaw = audioStreaming ? activeAudioRaw : (modeNow === 'RAW');
+    recSampleRate = recIsRaw ? (audioStreaming ? pcmStreamRate : (demodBw || 48000)) : 48000;
+    recChunks = [];
+    recBytes = 0;
+    recStartTs = Date.now();
+    recStartFreq = demodFreq;
+    recStartMode = modeNow;
+    recording = true;
+    if (recTimer) clearInterval(recTimer);
+    recTimer = setInterval(updateRecordingUi, 500);
+    updateRecordingUi();
+    if (!audioStreaming) startAudioMSE();
+    if (typeof browsdrUi !== 'undefined' && browsdrUi.toast) {
+        browsdrUi.toast(`Recording started (${recIsRaw ? 'WAV IQ' : 'MP3'})`, 'ok');
+    }
+}
+
+function stopRecording() {
+    if (!recording) return null;
+    recording = false;
+    if (recTimer) {
+        clearInterval(recTimer);
+        recTimer = null;
+    }
+    const totalBytes = recBytes;
+    const chunks = recChunks;
+    recChunks = [];
+    recBytes = 0;
+
+    if (!totalBytes || !chunks.length) {
+        updateRecordingUi();
+        return null;
+    }
+
+    const duration = recIsRaw
+        ? totalBytes / (Math.max(8000, recSampleRate) * 4)
+        : Math.max(0, (Date.now() - recStartTs) / 1000);
+    const filename = recFilename(recStartFreq, recStartMode, recIsRaw, recSampleRate);
+    let blob;
+    if (recIsRaw) {
+        const hdr = buildWavHeader(totalBytes, recSampleRate, 2);
+        blob = new Blob([hdr, ...chunks], { type: 'audio/wav' });
+    } else {
+        blob = new Blob(chunks, { type: 'audio/mpeg' });
+    }
+    const url = URL.createObjectURL(blob);
+    const entry = {
+        id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+        filename,
+        url,
+        size: blob.size,
+        duration,
+        format: recIsRaw ? `WAV ${Math.round(recSampleRate / 1000)}k` : 'MP3',
+    };
+    recordings.unshift(entry);
+    renderRecordingsList();
+    try { triggerDownload(url, filename); } catch (e) { /* ignore in headless tests */ }
+    if (typeof browsdrUi !== 'undefined' && browsdrUi.toast) {
+        browsdrUi.toast(`Saved ${filename}`, 'ok');
+    }
+    return entry;
+}
+
+function toggleRecording() {
+    if (recording) stopRecording();
+    else startRecording();
+}
+
+if (recToggleBtn) recToggleBtn.onclick = () => toggleRecording();
+
 /* --------------------------------------------------------------- sidebar */
 
 const sidebar = document.getElementById('sidebar');
@@ -2761,6 +3029,7 @@ if (typeof window !== 'undefined' && window.addEventListener) {
 applyStickyStep(true);
 setAudioUi();
 updateBufferStatus(null);
+updateRecordingUi();
 register().catch(e => console.error('register failed', e));
 
 // keep device/status in sync (rate changes, errors, ...)
