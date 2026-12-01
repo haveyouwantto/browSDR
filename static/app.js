@@ -466,7 +466,7 @@ function resizeCanvas() {
         canvas.height = wfH;
         wfBuffer.width = wfW;
         wfBuffer.height = wfH;
-        wfCtx.fillStyle = '#000';
+        wfCtx.fillStyle = '#0f1115';
         wfCtx.fillRect(0, 0, wfW, wfH);
         wfView = null;
         wfSnapView = null;
@@ -588,7 +588,7 @@ async function switchDevice(deviceId) {
         autoRangeDone = false;
         firstFFTTime = null;
         hwFreqRange = null;
-        wfCtx.fillStyle = '#000';
+        wfCtx.fillStyle = '#0f1115';
         wfCtx.fillRect(0, 0, wfBuffer.width, wfBuffer.height);
 
         hwCenterFreq = data.center_freq;
@@ -1135,22 +1135,33 @@ function triggerAutoRange(fft) {
 
 /* ------------------------------------------------------------- rendering */
 
+/* Material dark-slate SDR palette matching style.css surface/accent tokens */
+const WATERFALL_STOPS = [
+    [0,   15,  17,  21],   // #0f1115 canvas floor
+    [48,  22,  36,  62],   // #16243e deep slate-navy
+    [104, 42,  92,  152],  // #2a5c98 cobalt
+    [156, 118, 178, 246],  // #76b2f6 Material blue (--primary)
+    [200, 240, 195, 109],  // #f0c36d warm amber (--warn)
+    [232, 242, 138, 132],  // #f28a84 coral (--error)
+    [255, 252, 244, 232],  // #fcf4e8 peak highlight
+];
+
 function getHotColor(v) {
-    let r = 0, g = 0, b = 0;
-    if (v < 64) {
-        b = 4 * v;
-    } else if (v < 128) {
-        g = 4 * (v - 64);
-        b = 255;
-    } else if (v < 192) {
-        r = 4 * (v - 128);
-        g = 255;
-        b = 255 - 4 * (v - 128);
-    } else {
-        r = 255;
-        g = 255 - 4 * (v - 192);
+    const x = Math.max(0, Math.min(255, v));
+    for (let i = 1; i < WATERFALL_STOPS.length; i++) {
+        const b = WATERFALL_STOPS[i];
+        if (x <= b[0]) {
+            const a = WATERFALL_STOPS[i - 1];
+            const t = (x - a[0]) / Math.max(1, b[0] - a[0]);
+            return [
+                Math.round(a[1] + (b[1] - a[1]) * t),
+                Math.round(a[2] + (b[2] - a[2]) * t),
+                Math.round(a[3] + (b[3] - a[3]) * t),
+            ];
+        }
     }
-    return [r, g, b];
+    const last = WATERFALL_STOPS[WATERFALL_STOPS.length - 1];
+    return [last[1], last[2], last[3]];
 }
 
 /* precomputed 256 entry colour lookup table */
@@ -1226,7 +1237,7 @@ function rebuildFromSnapshot() {
     const dx = Math.abs(t.xScale - 1) < 1e-3 ? Math.round(t.dx) : t.dx;
 
     wfCtx.globalCompositeOperation = 'copy';
-    wfCtx.fillStyle = '#000';
+    wfCtx.fillStyle = '#0f1115';
     wfCtx.fillRect(0, 0, w, h);
     wfCtx.globalCompositeOperation = 'source-over';
     // vertical extent unchanged: rows stay where they are, only time scrolls
@@ -1307,8 +1318,8 @@ function drawFrequencyScale() {
 
     // ticks and frequency labels only (band ribbon lives on top of spectrum)
     const y0 = 0;
-    sctx.strokeStyle = '#64748b';
-    sctx.fillStyle = '#cbd5e1';
+    sctx.strokeStyle = 'rgba(148, 163, 184, 0.42)';
+    sctx.fillStyle = '#a8aebc';
     sctx.font = `500 ${mobile ? '13.5px' : '12.5px'} ${CANVAS_FONT_MONO}`;
     sctx.textAlign = 'center';
 
@@ -1541,7 +1552,7 @@ function renderSpectrum(fft) {
     const targetFTicks = Math.max(3, Math.floor(wLogical / (mobile ? 130 : TICK_PX)));
     const fInterval = getNiceInterval(span, targetFTicks);
     const firstFTick = Math.ceil(startFreq / fInterval) * fInterval;
-    tctx.strokeStyle = 'rgba(107, 107, 107, 0.6)';
+    tctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
     tctx.lineWidth = 1;
     for (let f = firstFTick; f <= endFreq; f += fInterval) {
         if (f < 0) continue;
@@ -1556,13 +1567,13 @@ function renderSpectrum(fft) {
     const dBRange = Math.max(1, fftMax - fftMin);
     const aInterval = getNiceInterval(dBRange, Math.max(4, Math.floor(hLogical / 42)));
     const firstATick = Math.ceil(fftMin / aInterval) * aInterval;
-    tctx.fillStyle = 'rgba(203, 213, 225, 0.88)';
+    tctx.fillStyle = 'rgba(168, 174, 188, 0.84)';
     tctx.font = `500 ${mobile ? '13px' : '12px'} ${CANVAS_FONT_MONO}`;
     tctx.textAlign = 'left';
     for (let db = firstATick; db <= fftMax; db += aInterval) {
         const y = hLogical - ((db - fftMin) / dBRange) * hLogical;
         tctx.beginPath();
-        tctx.strokeStyle = 'rgba(107, 107, 107, 0.6)';
+        tctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
         tctx.moveTo(0, y);
         tctx.lineTo(wLogical, y);
         tctx.stroke();
@@ -1577,7 +1588,7 @@ function renderSpectrum(fft) {
         ? specSmooth : fft;
     if (trace && trace.length > 0) {
         tctx.beginPath();
-        tctx.strokeStyle = '#38bdf8';
+        tctx.strokeStyle = '#8ab4f8';
         tctx.lineWidth = 1.5;
         const n = trace.length;
         for (let i = 0; i < n; i++) {
@@ -1587,6 +1598,12 @@ function renderSpectrum(fft) {
             else tctx.lineTo(x, y);
         }
         tctx.stroke();
+
+        tctx.lineTo(wLogical, hLogical);
+        tctx.lineTo(0, hLogical);
+        tctx.closePath();
+        tctx.fillStyle = 'rgba(138, 180, 248, 0.13)';
+        tctx.fill();
     }
 
     // demodulator passband overlay
@@ -1597,11 +1614,11 @@ function renderSpectrum(fft) {
     // USB/LSB/SAM-U/SAM-L are one-sided in frequency; AM/SAM/DSB/CW/NFM/WFM/RAW
     // are symmetric.  Draw that passband over the full canvas height; the
     // tuner centre is the demodulator frequency and gets a distinct colour.
-    tctx.fillStyle = 'rgba(255, 255, 255, 0.18)';
+    tctx.fillStyle = 'rgba(138, 180, 248, 0.16)';
     tctx.fillRect(x1, 0, x2 - x1, hLogical);
 
     const cx = ((demodFreq - startFreq) / span) * wLogical;
-    tctx.fillStyle = '#f59e0b';
+    tctx.fillStyle = '#f0c36d';
     tctx.fillRect(cx - 1, 0, 2, hLogical);
 
     drawSpectrumBookmarks(startFreq, endFreq, span, wLogical, hLogical);
@@ -3342,7 +3359,7 @@ function drawConstellationWidget(canvas, w) {
         }
     }
 
-    c.fillStyle = 'rgba(56, 189, 248, 0.85)';
+    c.fillStyle = 'rgba(138, 180, 248, 0.88)';
     if (w.points_f32 && w.points_f32.length >= 2) {
         const arr = w.points_f32;
         for (let i = 0; i + 1 < arr.length; i += 2) {
@@ -3437,14 +3454,14 @@ function drawSpectrumWidget(canvas, w) {
             if (i === 0) c.moveTo(x, y);
             else c.lineTo(x, y);
         }
-        c.strokeStyle = '#38bdf8';
+        c.strokeStyle = '#8ab4f8';
         c.lineWidth = 1.4;
         c.stroke();
 
         c.lineTo(padL + plotW, padT + plotH);
         c.lineTo(padL, padT + plotH);
         c.closePath();
-        c.fillStyle = 'rgba(56, 189, 248, 0.14)';
+        c.fillStyle = 'rgba(138, 180, 248, 0.14)';
         c.fill();
     }
 
