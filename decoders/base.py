@@ -255,37 +255,52 @@ class BaseDecoder(ABC):
         x = np.asarray(samples)
         if x.ndim > 1:
             x = x[:, 0]
-        nfft = 2048 if x.size >= 2048 else (1024 if x.size >= 1024 else 512)
-        if x.size < nfft:
-            pad = np.zeros(nfft, dtype=x.dtype)
-            pad[-x.size:] = x
-            seg = pad
-        else:
-            seg = x[-nfft:]
-        win = np.hanning(nfft).astype(np.float32)
-        norm = float(np.sum(win)) * 0.5
-        if complex_in:
-            spec = np.fft.fftshift(np.fft.fft(seg * win)) / max(norm, 1e-12)
-            freqs = np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / fs))
-        else:
-            spec = np.fft.rfft(seg.astype(np.float32) * win) / max(norm, 1e-12)
-            freqs = np.fft.rfftfreq(nfft, 1.0 / fs)
-
-        mask = (freqs >= min_hz) & (freqs <= max_hz)
-        if not mask.any():
+        n_seg = min(int(x.size), 2048)
+        nfft = 2048
+        if n_seg == 0:
             vals = np.full(n_bins, y_min, dtype=np.float32)
         else:
-            db = 20.0 * np.log10(np.abs(spec[mask]) + 1e-9)
-            if db.size >= n_bins:
-                edges = np.linspace(0, db.size, n_bins + 1, dtype=np.int32)
-                vals = np.array([
-                    float(np.max(db[edges[i]:max(edges[i] + 1, edges[i + 1])]))
-                    for i in range(n_bins)
-                ], dtype=np.float32)
+            seg = x[-n_seg:]
+            win = np.hanning(n_seg).astype(np.float32)
+            norm = float(np.sum(win)) * 0.5
+            w_seg = seg * win if np.iscomplexobj(seg) else seg.astype(np.float32) * win
+            if n_seg < nfft:
+                pad = np.zeros(nfft, dtype=w_seg.dtype)
+                pad[:n_seg] = w_seg
+                w_seg = pad
+            if complex_in:
+                spec = np.fft.fftshift(np.fft.fft(w_seg)) / max(norm, 1e-12)
+                freqs = np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / fs))
             else:
-                src_x = np.linspace(0.0, 1.0, db.size)
-                dst_x = np.linspace(0.0, 1.0, n_bins)
-                vals = np.interp(dst_x, src_x, db).astype(np.float32)
+                spec = np.fft.rfft(w_seg.astype(np.float32, copy=False)) / max(norm, 1e-12)
+                freqs = np.fft.rfftfreq(nfft, 1.0 / fs)
+
+            span_hz = max(float(max_hz - min_hz), 1e-6)
+            df = float(fs) / float(nfft)
+            mask = (freqs >= min_hz - df) & (freqs <= max_hz + df)
+            if not mask.any():
+                vals = np.full(n_bins, y_min, dtype=np.float32)
+            else:
+                f_src = freqs[mask]
+                amp_src = np.abs(spec[mask]).astype(np.float64, copy=False)
+                in_span = (f_src >= min_hz) & (f_src <= max_hz)
+                n_in = int(np.sum(in_span))
+                if n_in >= n_bins and n_bins >= 2:
+                    f_in = f_src[in_span]
+                    a_in = amp_src[in_span]
+                    bi = np.rint((f_in - min_hz) / span_hz * (n_bins - 1)).astype(np.int32)
+                    bi = np.clip(bi, 0, n_bins - 1)
+                    amp_bins = np.zeros(n_bins, dtype=np.float64)
+                    hit = np.zeros(n_bins, dtype=bool)
+                    np.maximum.at(amp_bins, bi, a_in)
+                    hit[bi] = True
+                    if not hit.all() and hit.any():
+                        idx_all = np.arange(n_bins)
+                        amp_bins[~hit] = np.interp(idx_all[~hit], idx_all[hit], amp_bins[hit])
+                else:
+                    f_dst = np.linspace(min_hz, max_hz, n_bins)
+                    amp_bins = np.interp(f_dst, f_src, amp_src)
+                vals = (20.0 * np.log10(amp_bins + 1e-9)).astype(np.float32)
 
         prev = getattr(self, smooth_attr, None)
         if prev is not None and prev.shape == vals.shape:

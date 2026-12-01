@@ -3326,6 +3326,7 @@ let decoderUpdaters = [];
 let decoderSlotsById = {};
 let decoderLastPayload = null;
 const decoderSpecBuf = new Float32Array(512);
+const decoderSpecLin = new Float32Array(512);
 const decoderTextDec = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
 const DECODER_TONES = ['neutral', 'ok', 'warn', 'bad', 'info'];
 
@@ -3494,15 +3495,51 @@ function drawSpectrumWidget(canvas, w) {
         }
     }
 
-    // spectrum trace
+    // spectrum trace: dB -> linear magnitude -> Lanczos-3 sinc interpolation -> dB
     const data = w.data && typeof w.data.length === 'number' ? w.data : null;
     if (data && data.length >= 2) {
+        const n = Math.min(data.length, decoderSpecLin.length);
+        for (let i = 0; i < n; i++) {
+            decoderSpecLin[i] = Math.pow(10, data[i] * 0.05);
+        }
+        const a = 3;
+        const floorLin = Math.pow(10, (yMin - 6) * 0.05);
+        const steps = Math.max(n, Math.min(480, Math.round(plotW * 1.5)));
+        const invLn10 = 1.0 / Math.LN10;
+
         c.beginPath();
-        for (let i = 0; i < data.length; i++) {
-            const x = padL + (i / (data.length - 1)) * plotW;
-            const frac = Math.max(0, Math.min(1, (data[i] - yMin) / ySpan));
+        for (let s = 0; s < steps; s++) {
+            const u = (s / (steps - 1)) * (n - 1);
+            const k0 = Math.floor(u);
+            let amp;
+            if (Math.abs(u - k0) < 1e-6) {
+                amp = decoderSpecLin[k0];
+            } else {
+                let acc = 0.0;
+                let wsum = 0.0;
+                const jEnd = k0 + a;
+                for (let j = k0 - a + 1; j <= jEnd; j++) {
+                    const jj = j < 0 ? 0 : (j >= n ? n - 1 : j);
+                    const dx = u - j;
+                    let wgt;
+                    if (Math.abs(dx) < 1e-6) {
+                        wgt = 1.0;
+                    } else {
+                        const px = Math.PI * dx;
+                        const pxa = px / a;
+                        wgt = (Math.sin(px) / px) * (Math.sin(pxa) / pxa);
+                    }
+                    acc += decoderSpecLin[jj] * wgt;
+                    wsum += wgt;
+                }
+                amp = wsum > 0 ? (acc / wsum) : decoderSpecLin[k0];
+            }
+            if (!(amp > floorLin)) amp = floorLin;
+            const db = 20.0 * Math.log(amp) * invLn10;
+            const x = padL + (s / (steps - 1)) * plotW;
+            const frac = Math.max(0, Math.min(1, (db - yMin) / ySpan));
             const y = padT + (1 - frac) * plotH;
-            if (i === 0) c.moveTo(x, y);
+            if (s === 0) c.moveTo(x, y);
             else c.lineTo(x, y);
         }
         c.strokeStyle = '#8ab4f8';
