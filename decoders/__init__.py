@@ -10,8 +10,10 @@ from .cw import CWDecoder
 from .dsb import DSBDecoder
 from .nfm import NFMDecoder
 from .psk import BpskDemodulator, normalize_constellation, rrc_taps
+from .psk31 import PSK31Decoder
 from .raw import RAWDecoder
 from .rds import RdsDecoder
+from .rtty import RTTYDecoder
 from .sam import SAMDecoder
 from .ssb import SSBDecoder
 from .wfm import WFMDecoder
@@ -38,6 +40,8 @@ for _cls in (
     NFMDecoder,
     WFMDecoder,
     RAWDecoder,
+    PSK31Decoder,
+    RTTYDecoder,
 ):
     register_decoder(_cls)
 
@@ -64,7 +68,9 @@ __all__ = [
     "DecoderContext",
     "MODES",
     "NFMDecoder",
+    "PSK31Decoder",
     "RAWDecoder",
+    "RTTYDecoder",
     "RdsDecoder",
     "SAMDecoder",
     "SSBDecoder",

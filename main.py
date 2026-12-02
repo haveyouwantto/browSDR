@@ -673,7 +673,9 @@ async def decoder_stream(session_id: str):
                 if data_changed and snap.get("data") is not None:
                     last_seq = seq
                     last_idle_key = idle_key
-                    raw_chunk += _frame(dsp.encode_decoder_data(snap, prev_scalars))
+                    raw_chunk += _frame(
+                        dsp.encode_decoder_data(snap, prev_scalars, send_full=schema_changed)
+                    )
 
                 if raw_chunk:
                     last_emit = now

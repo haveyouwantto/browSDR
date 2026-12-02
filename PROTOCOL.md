@@ -105,9 +105,10 @@ Struct format for header: `<dddff` (32 bytes).
   - `title`: display title (e.g. `"SAM · Synchronous AM"`)
   - `active`: boolean (`false` when audio is stopped / idle)
   - `widgets`: ordered array (up to 256 entries), each assigned a sequential `slot` (`0..255`):
-    - Common: `slot` (`0..255`), `id` (string), `type` (`"badge" | "metric" | "text" | "meter" | "constellation" | "spectrum"`), `label` (string)
+    - Common: `slot` (`0..255`), `id` (string), `type` (`"badge" | "metric" | "text" | "mltext_inc" | "meter" | "constellation" | "spectrum"`), `label` (string)
     - `metric`: `unit` (string)
     - `text`: `mono` (optional bool)
+    - `mltext_inc`: `mono` (optional bool), `max_lines` (optional int)
     - `meter`: `min` (float), `max` (float)
     - `constellation`: `axes` (`[string, string]`), `ref` (optional `[[x, y], ...]` ideal grid)
     - `spectrum`: `x_min`, `x_max`, `x_unit`, `y_min`, `y_max`, `y_unit`, `markers` (optional `[{x, label, color?}]`)
@@ -132,6 +133,10 @@ After `[0x02][schema_uid: uint32 LE]`, the remainder of the packet is a sequence
   `[slot: u8][tone: u8][len: u8][value: UTF-8 (len bytes, max 255)]`
 - **`text`** (and fallback for unknown types):
   `[slot: u8][len: u16 LE][value: UTF-8 (len bytes, max 65535)]`
+- **`mltext_inc`** (incremental multiline text log; omitted when neither `clear` nor new delta text is pending):
+  `[slot: u8][flags: u8][len: u16 LE][delta: UTF-8 (len bytes, max 65535)]`
+  - `flags & 0x01 == 0`: append `delta` to the widget log (capped at `max_lines` / `16384` chars).
+  - `flags & 0x01 == 1`: replace/reset the widget log with `delta` (sent on initial snapshot after `0x01` or explicit clear).
 - **`meter`**:
   `[slot: u8][tone: u8][value: float32 LE][disp_len: u8][display: UTF-8 (disp_len bytes, max 255)]`
 - **`constellation`**:

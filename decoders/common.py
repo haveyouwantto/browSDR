@@ -347,6 +347,8 @@ class LinearResampler:
         self.have_prev = False
         self.in_count = 0
         self.out_count = 0
+        if self._imag is not None:
+            self._imag.reset()
 
     def process(self, x: np.ndarray) -> np.ndarray:
         x = np.asarray(x)
@@ -436,3 +438,52 @@ class DcBlocker:
 
     def reset(self) -> None:
         self.zi = np.zeros(1, dtype=np.float32)
+
+
+class IncrementalTextLog:
+    """Bounded rolling log producing per-tick incremental deltas for ``mltext_inc``."""
+
+    def __init__(self, max_chars: int = 8192, max_lines: int = 200) -> None:
+        self.max_chars = max(256, int(max_chars))
+        self.max_lines = max(10, int(max_lines))
+        self._full: str = ""
+        self._pending: str = ""
+        self._cleared: bool = False
+
+    def reset(self) -> None:
+        self._full = ""
+        self._pending = ""
+        self._cleared = True
+
+    def append(self, text: str) -> None:
+        if not text:
+            return
+        self._pending += text
+        self._full += text
+        if len(self._full) > self.max_chars:
+            self._full = self._full[-self.max_chars:]
+        lines = self._full.splitlines(keepends=True)
+        if len(lines) > self.max_lines:
+            self._full = "".join(lines[-self.max_lines:])
+
+    def widget(
+        self,
+        wid: str,
+        label: str,
+        *,
+        mono: bool = True,
+    ) -> Dict[str, object]:
+        delta = self._pending
+        self._pending = ""
+        cleared = self._cleared
+        self._cleared = False
+        return {
+            "id": wid,
+            "type": "mltext_inc",
+            "label": label,
+            "value": delta,
+            "full": self._full,
+            "clear": cleared,
+            "mono": mono,
+            "max_lines": self.max_lines,
+        }

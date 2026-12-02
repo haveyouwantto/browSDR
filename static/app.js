@@ -180,7 +180,27 @@ const MODE_GROUPS = {
     AM: ['AM', 'SAM', 'SAM-U', 'SAM-L'],
     USB: ['USB', 'LSB', 'DSB'],
 };
-const FAB_MODES = ['AM', 'USB', 'CW', 'NFM', 'WFM', 'RAW'];
+const ADV_DECODERS = [
+    {
+        mode: 'PSK31',
+        name: 'PSK31',
+        badge: '31.25 Bd · BPSK',
+        desc: 'Narrowband HF keyboard chat (G3PLX Varicode)',
+    },
+    {
+        mode: 'RTTY',
+        name: 'RTTY',
+        badge: '45.45 Bd · 170 Hz',
+        desc: 'Classic FSK radioteletype (ITA2 Baudot)',
+    },
+];
+const ADV_MODES = ADV_DECODERS.map(d => d.mode);
+const FAB_MODES = ['AM', 'USB', 'CW', 'NFM', 'WFM', 'RAW', 'ADV'];
+
+const advModal = document.getElementById('adv-modal');
+const advCloseBtn = document.getElementById('adv-close');
+const advSearchInput = document.getElementById('adv-search');
+const advListEl = document.getElementById('adv-list');
 let fabOpen = false;
 let fabDigits = '';
 let fabRepeatDelay = null;
@@ -242,8 +262,86 @@ document.addEventListener('pointerdown', (e) => {
     setFabOpen(false);
 });
 document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && fabOpen) setFabOpen(false);
+    if (e.key === 'Escape') {
+        if (advModal && !advModal.hidden) { closeAdvModal(); return; }
+        if (fabOpen) setFabOpen(false);
+    }
 });
+
+function renderAdvList() {
+    if (!advListEl) return;
+    const q = (advSearchInput ? advSearchInput.value : '').trim().toLowerCase();
+    const cur = demodModeSelect ? demodModeSelect.value : '';
+    const items = ADV_DECODERS.filter(d => !q
+        || d.name.toLowerCase().includes(q)
+        || d.badge.toLowerCase().includes(q)
+        || d.desc.toLowerCase().includes(q));
+    advListEl.innerHTML = '';
+    if (!items.length) {
+        const empty = document.createElement('div');
+        empty.className = 'adv-empty';
+        empty.textContent = 'No matching decoders';
+        advListEl.appendChild(empty);
+        return;
+    }
+    for (const d of items) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `adv-item${cur === d.mode ? ' active' : ''}`;
+        btn.dataset.advMode = d.mode;
+
+        const top = document.createElement('div');
+        top.className = 'adv-item-top';
+        const name = document.createElement('span');
+        name.className = 'adv-item-name';
+        name.textContent = d.name;
+        const badge = document.createElement('span');
+        badge.className = 'adv-item-badge';
+        badge.textContent = d.badge;
+        top.appendChild(name);
+        top.appendChild(badge);
+
+        const desc = document.createElement('div');
+        desc.className = 'adv-item-desc';
+        desc.textContent = d.desc;
+
+        btn.appendChild(top);
+        btn.appendChild(desc);
+        btn.onclick = () => selectAdvDecoder(d.mode);
+        advListEl.appendChild(btn);
+    }
+}
+
+function openAdvModal() {
+    if (!advModal) return;
+    if (advSearchInput) advSearchInput.value = '';
+    renderAdvList();
+    advModal.hidden = false;
+    if (advSearchInput && typeof advSearchInput.focus === 'function') {
+        advSearchInput.focus();
+    }
+}
+
+function closeAdvModal() {
+    if (advModal) advModal.hidden = true;
+}
+
+function selectAdvDecoder(mode) {
+    if (!mode || !demodModeSelect) return;
+    demodModeSelect.value = mode;
+    demodModeSelect.onchange();
+    renderFab(true);
+    closeAdvModal();
+    if (typeof openDecoderPanel === 'function') openDecoderPanel();
+}
+
+if (advCloseBtn) advCloseBtn.addEventListener('click', closeAdvModal);
+if (advSearchInput) advSearchInput.addEventListener('input', renderAdvList);
+if (advModal) {
+    advModal.addEventListener('click', (e) => {
+        if (e.target === advModal) closeAdvModal();
+    });
+}
 if (typeof document !== 'undefined' && document.addEventListener) {
     const blockPageGesture = (e) => { if (e && e.preventDefault) e.preventDefault(); };
     document.addEventListener('gesturestart', blockPageGesture, { passive: false });
@@ -364,6 +462,11 @@ function fabModeButton(mode) {
     b.className = 'wide';
     b.dataset.mode = mode;
     b.textContent = mode;
+    if (mode === 'ADV') {
+        b.title = 'Advanced digital decoders';
+        b.onclick = () => openAdvModal();
+        return b;
+    }
     if (MODE_GROUPS[mode]) {
         b.title = `${MODE_GROUPS[mode].join(' / ')} - click to cycle`;
     }
@@ -406,8 +509,15 @@ function renderFab(force) {
         FAB_MODES.forEach((m) => fabModesEl.appendChild(fabModeButton(m)));
     }
     const curMode = demodModeSelect.value;
+    const isAdv = ADV_MODES.includes(curMode);
     for (const b of fabModesEl.children) {
         const m = b.dataset.mode;
+        if (m === 'ADV') {
+            b.textContent = isAdv ? curMode : 'ADV';
+            b.classList.toggle('active', isAdv);
+            b.classList.remove('sync');
+            continue;
+        }
         const group = MODE_GROUPS[m];
         if (group) {
             const inGroup = group.includes(curMode);
@@ -1775,7 +1885,9 @@ const bwPresets = {
     'CW': [250, 500, 1000],
     'NFM': [12500, 15000, 25000],
     'WFM': [180000, 200000, 250000],
-    'RAW': [24000, 48000, 96000, 192000, 384000]
+    'RAW': [24000, 48000, 96000, 192000, 384000],
+    'PSK31': [250, 500, 1000],
+    'RTTY': [500, 1000, 2400],
 };
 
 /* ------------------------------------------------------- sticky tuning */
@@ -1799,6 +1911,7 @@ function isAmMode(mode) {
 /** Default tuning step for a mode, with the AM/SAM MW exception. */
 function stickyStep(mode, freq) {
     if (isAmMode(mode)) return isMwFreq(freq) ? 9000 : 5000;
+    if (mode === 'PSK31' || mode === 'RTTY') return 100;
     if (mode === 'USB' || mode === 'LSB' || mode === 'DSB' || mode === 'CW') return 1000;
     if (mode === 'WFM') return 100000;
     if (mode === 'NFM') return 12500;
@@ -3678,6 +3791,60 @@ function createDecoderSlot(w) {
             },
         };
     }
+    if (type === 'mltext_inc') {
+        const el = document.createElement('div');
+        el.className = 'dec-mltext';
+        const head = document.createElement('div');
+        head.className = 'dec-mltext-head';
+        const lbl = document.createElement('span');
+        const clearBtn = document.createElement('button');
+        clearBtn.type = 'button';
+        clearBtn.className = 'dec-mltext-clear';
+        clearBtn.textContent = 'Clear';
+        head.appendChild(lbl);
+        head.appendChild(clearBtn);
+        const body = document.createElement('pre');
+        body.className = 'dec-mltext-body';
+        el.appendChild(head);
+        el.appendChild(body);
+        const maxLines = Math.max(20, Number(w.max_lines) || 200);
+        const maxChars = 16384;
+        let bufText = '';
+        clearBtn.onclick = () => {
+            bufText = '';
+            body.textContent = '';
+        };
+        return {
+            el,
+            update(nw) {
+                lbl.textContent = nw.label || '';
+                const nearBottom = (body.scrollHeight - body.scrollTop - body.clientHeight) < 28;
+                let changed = false;
+                if (nw.clear) {
+                    const nextText = nw.value !== undefined ? String(nw.value) : '';
+                    if (nextText !== bufText) {
+                        bufText = nextText;
+                        changed = true;
+                    }
+                } else if (nw.value !== undefined && nw.value !== '') {
+                    bufText += String(nw.value);
+                    changed = true;
+                }
+                if (changed) {
+                    if (bufText.length > maxChars) {
+                        bufText = bufText.slice(bufText.length - maxChars);
+                    }
+                    const nl = String.fromCharCode(10);
+                    const lines = bufText.split(nl);
+                    if (lines.length > maxLines) {
+                        bufText = lines.slice(lines.length - maxLines).join(nl);
+                    }
+                    body.textContent = bufText;
+                    if (nearBottom) body.scrollTop = body.scrollHeight;
+                }
+            },
+        };
+    }
     // 'text' and fallback for any unknown widget type
     const el = document.createElement('div');
     el.className = 'dec-text';
@@ -3852,6 +4019,15 @@ function handleDecoderPacket(packet) {
             const count = decodeSpectrumDb(packet.subarray(pos, pos + encLen), decoderSpecBuf);
             pos += encLen;
             delta = { data: decoderSpecBuf.subarray(0, count) };
+        } else if (wtype === 'mltext_inc') {
+            if (pos + 3 > packet.length) break;
+            const flags = packet[pos++];
+            const slen = dv.getUint16(pos, true);
+            pos += 2;
+            if (pos + slen > packet.length) break;
+            const val = decodeUtf8(packet.subarray(pos, pos + slen));
+            pos += slen;
+            delta = { value: val, clear: Boolean(flags & 0x01) };
         } else {
             if (pos + 2 > packet.length) break;
             const slen = dv.getUint16(pos, true);

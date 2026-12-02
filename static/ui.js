@@ -32,7 +32,7 @@
         muted: 'browSDR.muted',
     };
 
-    const MODES = ['AM', 'SAM', 'SAM-U', 'SAM-L', 'DSB', 'USB', 'LSB', 'CW', 'NFM', 'WFM', 'RAW'];
+    const MODES = ['AM', 'SAM', 'SAM-U', 'SAM-L', 'DSB', 'USB', 'LSB', 'CW', 'NFM', 'WFM', 'RAW', 'PSK31', 'RTTY'];
     const RECENT_MAX = 10;
     const TOP_MAX = 5;
     const DWELL_MS = 3000;          // a frequency counts as "used" after this long

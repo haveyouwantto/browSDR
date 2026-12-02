@@ -209,6 +209,10 @@
                                         <option value="NFM">NFM</option>
                                         <option value="WFM">WFM</option>
                                         <option value="RAW">RAW</option>
+                                        <optgroup label="Advanced">
+                                            <option value="PSK31">PSK31</option>
+                                            <option value="RTTY">RTTY</option>
+                                        </optgroup>
                                     </select>
                                     <select id="demod-bw" class="sidebar-select"></select>
                                 </div>
@@ -389,6 +393,17 @@
                 <tr><td><kbd>?</kbd></td><td>this help</td></tr>
             </table>
             <p class="hint">Band ribbon: click tunes, double-click zooms to the band, hover for details.</p>
+        </div>
+    </div>
+
+    <div id="adv-modal" class="modal" hidden>
+        <div class="modal-card adv-modal-card" role="dialog" aria-label="Advanced decoders">
+            <div class="modal-head">
+                <strong>Advanced Decoders</strong>
+                <button id="adv-close" class="icon-btn" type="button" aria-label="Close">&times;</button>
+            </div>
+            <input id="adv-search" class="adv-search" type="search" placeholder="Filter decoders (PSK31, RTTY...)" autocomplete="off">
+            <div id="adv-list" class="adv-grid"></div>
         </div>
     </div>
 

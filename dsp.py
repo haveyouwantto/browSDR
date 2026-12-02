@@ -244,7 +244,7 @@ class Demodulator:
     _SCHEMA_KEYS = (
         "id", "type", "label", "unit", "min", "max", "axes", "ref",
         "x_min", "x_max", "x_unit", "y_min", "y_max", "y_unit",
-        "markers", "mono",
+        "markers", "mono", "max_lines",
     )
 
     def __init__(self, fs: float, audio_fs: int = AUDIO_FS):
@@ -652,6 +652,7 @@ def encode_decoder_schema(snap: Dict[str, object]) -> bytes:
 def encode_decoder_data(
     snap: Dict[str, object],
     prev_scalars: Optional[Dict[int, Dict[str, object]]] = None,
+    send_full: bool = False,
 ) -> bytes:
     """Frame 0x02: ``[0x02][schema_uid: u32 LE]`` followed by sequential slot records."""
     schema = snap["schema"]
@@ -708,6 +709,21 @@ def encode_decoder_data(
                 enc = enc[:65535]
             out += struct.pack("<BH", slot, len(enc))
             out += enc
+        elif wtype == "mltext_inc":
+            if send_full:
+                text_s = str(val.get("full") if val.get("full") is not None else val.get("value", ""))
+                flags = 0x01
+            else:
+                cleared = bool(val.get("clear", False))
+                text_s = str(val.get("value", ""))
+                if not cleared and not text_s:
+                    continue
+                flags = 0x01 if cleared else 0x00
+            raw_s = text_s.encode("utf-8")[-65535:] if len(text_s) > 65535 else text_s.encode("utf-8")
+            if len(raw_s) > 65535:
+                raw_s = raw_s[-65535:]
+            out += struct.pack("<BBH", slot, flags, len(raw_s))
+            out += raw_s
         else:  # text / fallback
             raw_s = str(val.get("value", "")).encode("utf-8")[:65535]
             out += struct.pack("<BH", slot, len(raw_s))
@@ -727,5 +743,8 @@ def decoder_widgets_for_json(widgets: List[Dict[str, object]]) -> List[Dict[str,
             item["points"] = np.round(q.astype(np.float32) * (sc / 127.0), 6).tolist()
         if "data" in item and isinstance(item["data"], np.ndarray):
             item["data"] = [round(float(v), 1) for v in item["data"]]
+        if item.get("type") == "mltext_inc":
+            item["value"] = str(item.pop("full", item.get("value", "")))
+            item.pop("clear", None)
         out.append(item)
     return out
