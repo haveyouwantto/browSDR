@@ -1,0 +1,106 @@
+export const $ = (id) => document.getElementById(id);
+
+export function getUi() {
+    if (typeof globalThis !== 'undefined' && globalThis.browsdrUi) return globalThis.browsdrUi;
+    if (typeof window !== 'undefined' && window.browsdrUi) return window.browsdrUi;
+    return null;
+}
+
+export const store = {
+    get(key, fallback) {
+        try {
+            if (typeof localStorage === 'undefined') return fallback;
+            const raw = localStorage.getItem(key);
+            return raw === null ? fallback : JSON.parse(raw);
+        } catch (e) { return fallback; }
+    },
+    set(key, value) {
+        try {
+            if (typeof localStorage === 'undefined') return;
+            localStorage.setItem(key, JSON.stringify(value));
+        } catch (e) { /* ignore */ }
+    },
+};
+
+export function readStorageJson(key, fallback) {
+    return store.get(key, fallback);
+}
+
+export function writeStorageJson(key, value) {
+    store.set(key, value);
+}
+
+export function clamp01(v) {
+    return v < 0 ? 0 : (v > 1 ? 1 : v);
+}
+
+export function isMobileViewport() {
+    return typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth <= 768;
+}
+
+export function scaleHeight() {
+    return isMobileViewport() ? 26 : 24;
+}
+
+export function formatFreq(hz) {
+    hz = Number(hz) || 0;
+    if (Math.abs(hz) >= 1e6) return (hz / 1e6).toFixed(6).replace(/\.?0+$/, '') + ' MHz';
+    if (Math.abs(hz) >= 1e3) return (hz / 1e3).toFixed(3).replace(/\.?0+$/, '') + ' kHz';
+    return Math.round(hz) + ' Hz';
+}
+
+export function formatScaleFreq(hz) {
+    hz = Number(hz) || 0;
+    if (Math.abs(hz) >= 1e9) return (hz / 1e9).toFixed(6).replace(/\.?0+$/, '') + ' G';
+    if (Math.abs(hz) >= 1e6) return (hz / 1e6).toFixed(6).replace(/\.?0+$/, '') + ' M';
+    if (Math.abs(hz) >= 1e3) return (hz / 1e3).toFixed(3).replace(/\.?0+$/, '') + ' k';
+    return String(Math.round(hz));
+}
+
+export function formatSpan(hz) {
+    if (hz >= 1e6) return (hz / 1e6).toFixed(3).replace(/\.?0+$/, '') + ' MHz';
+    if (hz >= 1e3) return (hz / 1e3).toFixed(1).replace(/\.?0+$/, '') + ' kHz';
+    return hz.toFixed(0) + ' Hz';
+}
+
+export function getNiceInterval(span, targetTicks) {
+    const raw = span / Math.max(1, targetTicks);
+    const exponent = Math.floor(Math.log10(raw));
+    const fraction = raw / Math.pow(10, exponent);
+    let nice = 10;
+    if (fraction < 1.5) nice = 1;
+    else if (fraction < 3) nice = 2;
+    else if (fraction < 7) nice = 5;
+    return nice * Math.pow(10, exponent);
+}
+
+export function bwLabel(bw) {
+    bw = Math.round(Number(bw) || 0);
+    if (bw < 1000) return String(bw);
+    const k = bw / 1000;
+    return (bw % 1000 ? k.toFixed(1) : k.toFixed(0)) + 'k';
+}
+
+export function fmtBytes(n) {
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+    if (n >= 1024) return (n / 1024).toFixed(0) + ' KB';
+    return n + ' B';
+}
+
+export function fmtDuration(sec) {
+    const s = Math.max(0, Math.floor(sec));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    const pad = (v) => String(v).padStart(2, '0');
+    return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
+}
+
+const textDec = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
+
+export function decodeUtf8(bytes) {
+    if (textDec) return textDec.decode(bytes);
+    let s = '';
+    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return s;
+}

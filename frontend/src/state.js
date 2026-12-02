@@ -1,0 +1,106 @@
+export const CANVAS_FONT_MONO = '"JetBrains Mono", "Cascadia Mono", "Consolas", "Roboto Mono", ui-monospace, monospace';
+
+export const MODES = ['AM', 'SAM', 'SAM-U', 'SAM-L', 'DSB', 'USB', 'LSB', 'CW', 'NFM', 'WFM', 'RAW', 'PSK31', 'RTTY', 'NAVTEX'];
+
+export const MODE_GROUPS = {
+    AM: ['AM', 'SAM', 'SAM-U', 'SAM-L'],
+    USB: ['USB', 'LSB', 'DSB'],
+};
+
+export const ADV_DECODERS = [
+    {
+        mode: 'PSK31',
+        name: 'PSK31',
+        badge: '31.25 Bd · BPSK',
+        desc: 'Narrowband HF keyboard chat (G3PLX Varicode)',
+    },
+    {
+        mode: 'RTTY',
+        name: 'RTTY',
+        badge: '45.45 Bd · 170 Hz',
+        desc: 'Classic FSK radioteletype (ITA2 Baudot)',
+    },
+    {
+        mode: 'NAVTEX',
+        name: 'NAVTEX',
+        badge: '100 Bd · CCIR 476',
+        desc: 'Maritime safety / SITOR-B FEC (170 / 200 Hz)',
+    },
+];
+
+export const ADV_MODES = ADV_DECODERS.map(d => d.mode);
+export const FAB_MODES = ['AM', 'USB', 'CW', 'NFM', 'WFM', 'RAW', 'ADV'];
+
+export const bwPresets = {
+    'AM': [3000, 6000, 9000, 12000],
+    'SAM': [3000, 6000, 9000, 12000],
+    'SAM-U': [2400, 3000, 4500, 6000],
+    'SAM-L': [2400, 3000, 4500, 6000],
+    'DSB': [3000, 5000, 6000, 9000],
+    'USB': [1800, 2400, 2700, 3000, 3200],
+    'LSB': [1800, 2400, 2700, 3000, 3200],
+    'CW': [250, 500, 1000],
+    'NFM': [12500, 15000, 25000],
+    'WFM': [180000, 200000, 250000],
+    'RAW': [24000, 48000, 96000, 192000, 384000],
+    'PSK31': [250, 500, 1000],
+    'RTTY': [500, 1000, 2400],
+    'NAVTEX': [500, 1000, 2400],
+};
+
+export const PREFS_KEY = 'browSDR.prefs';
+export const DEV_PREFS_KEY = 'browSDR.devPrefs';
+export const STICKY_KEY = 'browSDR.stickyTuning';
+export const TUNE_STEP_KEY = 'browSDR.tuneStep';
+export const BAND_AUTO_MODE_KEY = 'browSDR.bandAutoMode';
+
+export const MAX_FFT_INPUT = 1 << 21;
+export const TARGET_HZ_PER_BIN = 5;
+
+let initialBandAutoMode = true;
+try { initialBandAutoMode = localStorage.getItem(BAND_AUTO_MODE_KEY) !== '0'; } catch (e) { /* ignore */ }
+
+let initialSticky = true;
+try { initialSticky = localStorage.getItem(STICKY_KEY) !== '0'; } catch (e) { /* ignore */ }
+
+let initialTuneStep = 1000;
+try {
+    const saved = parseInt(localStorage.getItem(TUNE_STEP_KEY), 10);
+    if (Number.isFinite(saved) && saved > 0) initialTuneStep = saved;
+} catch (e) { /* ignore */ }
+
+export const S = {
+    sessionId: null,
+    centerFreq: 100000000,
+    demodFreq: 100000000,
+    hwCenterFreq: 100000000,
+    sampleRate: 2048000,
+    zoom: 1,
+    actualSpan: 2048000,
+    demodBw: 6000,
+    fftMin: -110,
+    fftMax: -20,
+    lastFFT: null,
+    autoRangeDone: false,
+    firstFFTTime: null,
+    status: null,
+    gainRange: { min: 0, max: 42, step: 0.1, value: 21, auto: true },
+    currentDeviceId: null,
+    devicesList: [],
+    hwFreqRange: null,
+    bandAutoMode: initialBandAutoMode,
+    stickyTuning: initialSticky,
+    tuneStep: initialTuneStep,
+    gestureGuardUntil: 0,
+    ppmTouchTs: 0,
+    prefsSaveReady: false,
+    prefsSaveTimer: null,
+    audioStreaming: false,
+    activeAudioRaw: false,
+    pcmStreamRate: 48000,
+    denoiseOn: false,
+    denoiseStrength: 1.0,
+    denoiseTouchTs: 0,
+    fabOpen: false,
+    bookmarkHits: [],
+};

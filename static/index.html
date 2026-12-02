@@ -1,415 +1,399 @@
-<!DOCTYPE html>
-<html lang="en">
-
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <meta name="theme-color" content="#111318">
-    <title>browSDR - Web SDR</title>
-    <link rel="stylesheet" href="static/style.css?v=1">
-</head>
-
-<body>
-    <div id="app">
-        <!-- ============================================== receiver bar
-             one line at every width: essentials here, quick controls in bottom-right panel -->
-        <header id="topbar">
-            <div class="brand-block">
-                <button id="sidebar-toggle" class="icon-btn" type="button" title="Panels (S)" aria-label="Panels">
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z" /></svg>
+<!doctype html><html lang=en><head><meta charset=UTF-8><meta name=viewport content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no,viewport-fit=cover"><meta name=theme-color content=#111318><title>browSDR - Web SDR</title><link rel=stylesheet href="static/style.css?v=1"></head><body>
+    <div id=app>
+        
+        <header id=topbar>
+            <div class=brand-block>
+                <button id=sidebar-toggle class=icon-btn type=button title="Panels (S)" aria-label=Panels>
+                    <svg width=24 height=24 viewBox="0 0 24 24" fill=currentColor><path d="M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z"/></svg>
                 </button>
-                <h1 class="brand">browSDR</h1>
-                <select id="device-select" class="device-select" title="Select SDR device" aria-label="SDR device" hidden></select>
-                <span id="conn-chip" class="chip chip-off" title="connection to the server and the radio">connecting</span>
-                <div id="mobile-status" class="mobile-status"></div>
+                <h1 class=brand>browSDR</h1>
+                <select id=device-select class=device-select title="Select SDR device" aria-label="SDR device" hidden></select>
+                <span id=conn-chip class="chip chip-off" title="connection to the server and the radio">connecting</span>
+                <div id=mobile-status class=mobile-status></div>
             </div>
 
-            <div id="slot-dial" class="bar-slot" hidden></div>
-            <div id="slot-modes" class="bar-slot" hidden></div>
+            <div id=slot-dial class=bar-slot hidden></div>
+            <div id=slot-modes class=bar-slot hidden></div>
 
-            <div class="tools-block">
-                <button id="fab-audio" class="filled-btn" type="button" title="start / stop audio (Space)">AUDIO</button>
+            <div class=tools-block>
+                <button id=fab-audio class=filled-btn type=button title="start / stop audio (Space)">AUDIO</button>
             </div>
         </header>
 
-        <!-- single unified bottom-right quick controls panel -->
-        <div id="fab-wrap" class="fab-wrap">
-            <div id="fab-panel" class="fab-panel" hidden role="dialog" aria-label="Quick controls">
-                <div class="fab-head">
-                    <span class="fab-label">Controls</span>
-                    <span class="fab-head-right">
-                        <span id="fab-info" class="fab-info">-</span>
-                        <button id="fab-decoder-btn" class="mini-btn" type="button" title="Inspect active decoder telemetry">Inspect</button>
+        
+        <div id=fab-wrap class=fab-wrap>
+            <div id=fab-panel class=fab-panel hidden role=dialog aria-label="Quick controls">
+                <div class=fab-head>
+                    <span class=fab-label>Controls</span>
+                    <span class=fab-head-right>
+                        <span id=fab-info class=fab-info>-</span>
+                        <button id=fab-decoder-btn class=mini-btn type=button title="Inspect active decoder telemetry">Inspect</button>
                     </span>
                 </div>
 
-                <div id="fab-dial-slot">
-                    <div id="tune-dial-row" class="tune-dial-row">
-                        <div id="tune-dial" class="tune-dial"
-                             title="click above a digit for +, below for - (hold to repeat)"></div>
-                        <span class="tune-unit">Hz</span>
+                <div id=fab-dial-slot>
+                    <div id=tune-dial-row class=tune-dial-row>
+                        <div id=tune-dial class=tune-dial title="click above a digit for +, below for - (hold to repeat)"></div>
+                        <span class=tune-unit>Hz</span>
                     </div>
                 </div>
 
-                <div id="fab-modes-slot">
-                    <div id="fab-modes" class="fab-buttons modes segmented"></div>
+                <div id=fab-modes-slot>
+                    <div id=fab-modes class="fab-buttons modes segmented"></div>
                 </div>
 
-                <div class="fab-controls">
-                    <div id="fab-bw" class="fab-buttons bw segmented">
-                        <button id="fab-bw-down" type="button" title="narrower filter ( [ )">&minus;</button>
-                        <span id="fab-bw-value" class="fab-value" title="filter bandwidth">9k</span>
-                        <button id="fab-bw-up" type="button" title="wider filter ( ] )">+</button>
+                <div class=fab-controls>
+                    <div id=fab-bw class="fab-buttons bw segmented">
+                        <button id=fab-bw-down type=button title="narrower filter ( [ )">−</button>
+                        <span id=fab-bw-value class=fab-value title="filter bandwidth">9k</span>
+                        <button id=fab-bw-up type=button title="wider filter ( ] )">+</button>
                     </div>
-                    <button id="fab-auto" class="text-btn" type="button" title="auto scale the spectrum (A)">Auto scale</button>
+                    <button id=fab-auto class=text-btn type=button title="auto scale the spectrum (A)">Auto scale</button>
                 </div>
 
                 <div class="menu-row gain-tool" title="RF gain">
-                    <span class="menu-label">Gain</span>
-                    <input type="range" id="gain-slider" min="0" max="42" step="0.1" value="21" aria-label="Gain">
-                    <span id="gain-display">21.0 dB</span>
-                    <label class="mini-check" title="automatic gain">
-                        <input type="checkbox" id="gain-auto" checked><span>Auto</span>
+                    <span class=menu-label>Gain</span>
+                    <input type=range id=gain-slider min=0 max=42 step=0.1 value=21 aria-label=Gain>
+                    <span id=gain-display>21.0 dB</span>
+                    <label class=mini-check title="automatic gain">
+                        <input type=checkbox id=gain-auto checked><span>Auto</span>
                     </label>
                 </div>
-                <div class="menu-row vol-tool" title="volume">
-                    <span class="menu-label">Volume</span>
-                    <input type="range" id="volume" min="0" max="1" step="0.01" value="1" aria-label="Volume">
-                    <button id="volume-btn" class="icon-btn small" type="button" aria-label="Mute (M)" title="Mute (M)">
-                        <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
-                            <path d="M3 9v6h4l5 5V4L7 9H3z" />
-                            <path id="volume-waves" d="M16.5 12A4.5 4.5 0 0 0 14 8v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1c2.9.9 5 3.5 5 6.7s-2.1 5.8-5 6.7v2.1c4-.9 7-4.5 7-8.8s-3-7.9-7-8.8z" />
+                <div class="menu-row vol-tool" title=volume>
+                    <span class=menu-label>Volume</span>
+                    <input type=range id=volume min=0 max=1 step=0.01 value=1 aria-label=Volume>
+                    <button id=volume-btn class="icon-btn small" type=button aria-label="Mute (M)" title="Mute (M)">
+                        <svg width=20 height=20 viewBox="0 0 24 24" fill=currentColor>
+                            <path d="M3 9v6h4l5 5V4L7 9H3z"/>
+                            <path id=volume-waves d="M16.5 12A4.5 4.5 0 0 0 14 8v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1c2.9.9 5 3.5 5 6.7s-2.1 5.8-5 6.7v2.1c4-.9 7-4.5 7-8.8s-3-7.9-7-8.8z"/>
                         </svg>
                     </button>
                 </div>
                 <div class="menu-row denoise-tool" title="Server-side Wiener noise reduction">
-                    <span class="menu-label">Denoise</span>
-                    <label class="mini-check" title="Enable Wiener noise reduction">
-                        <input type="checkbox" id="fab-denoise-enable"><span>On</span>
+                    <span class=menu-label>Denoise</span>
+                    <label class=mini-check title="Enable Wiener noise reduction">
+                        <input type=checkbox id=fab-denoise-enable><span>On</span>
                     </label>
-                    <input type="range" id="fab-denoise-strength" min="0" max="1" step="0.05" value="1" aria-label="Noise reduction strength">
-                    <span id="fab-denoise-value" class="denoise-val">100%</span>
+                    <input type=range id=fab-denoise-strength min=0 max=1 step=0.05 value=1 aria-label="Noise reduction strength">
+                    <span id=fab-denoise-value class=denoise-val>100%</span>
                 </div>
                 <div class="menu-row level-tool" title="peak level inside the filter (relative dB)">
-                    <span class="menu-label">Level</span>
-                    <div class="level"><div id="level-bar" class="level-bar"></div></div>
-                    <span id="level-text" class="level-text">--</span>
+                    <span class=menu-label>Level</span>
+                    <div class=level><div id=level-bar class=level-bar></div></div>
+                    <span id=level-text class=level-text>--</span>
                 </div>
-                <div class="menu-actions">
-                    <button id="bm-add" class="text-btn" type="button" title="Save this frequency (B)">&#9733; Save frequency</button>
-                    <button id="help-btn" class="text-btn" type="button" title="Keyboard shortcuts (?)">Shortcuts</button>
+                <div class=menu-actions>
+                    <button id=bm-add class=text-btn type=button title="Save this frequency (B)">★ Save frequency</button>
+                    <button id=help-btn class=text-btn type=button title="Keyboard shortcuts (?)">Shortcuts</button>
                 </div>
             </div>
 
-            <button id="fab-toggle" class="fab" type="button" aria-label="Quick controls" aria-expanded="false" aria-controls="fab-panel">
-                <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
-                    <path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z" />
+            <button id=fab-toggle class=fab type=button aria-label="Quick controls" aria-expanded=false aria-controls=fab-panel>
+                <svg width=24 height=24 viewBox="0 0 24 24" fill=currentColor>
+                    <path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/>
                 </svg>
             </button>
         </div>
 
-        <div id="sidebar-overlay"></div>
+        <div id=sidebar-overlay></div>
 
-        <div class="workspace">
-            <!-- ================================================= sidebar -->
-            <aside id="sidebar">
-                <div class="sidebar-header">
-                    <span class="sidebar-title">Panels</span>
-                    <button id="sidebar-close" class="icon-btn mobile-only" type="button" aria-label="Close">
-                        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                             stroke-width="2"><path d="M18 6L6 18M6 6l12 12" /></svg>
+        <div class=workspace>
+            
+            <aside id=sidebar>
+                <div class=sidebar-header>
+                    <span class=sidebar-title>Panels</span>
+                    <button id=sidebar-close class="icon-btn mobile-only" type=button aria-label=Close>
+                        <svg width=22 height=22 viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2><path d="M18 6L6 18M6 6l12 12"/></svg>
                     </button>
                 </div>
 
-                <div class="sidebar-content">
-                    <details class="panel" data-key="hardware">
+                <div class=sidebar-content>
+                    <details class=panel data-key=hardware>
                         <summary>Hardware</summary>
-                        <div class="panel-body">
-                            <div class="control-group">
-                                <div class="label-row">
-                                    <label for="hw-device-select">Active radio</label>
-                                    <button id="hw-remove-btn" class="mini-btn" type="button" hidden>Remove</button>
+                        <div class=panel-body>
+                            <div class=control-group>
+                                <div class=label-row>
+                                    <label for=hw-device-select>Active radio</label>
+                                    <button id=hw-remove-btn class=mini-btn type=button hidden>Remove</button>
                                 </div>
-                                <select id="hw-device-select" class="sidebar-select"></select>
+                                <select id=hw-device-select class=sidebar-select></select>
                             </div>
-                            <div class="control-group">
+                            <div class=control-group>
                                 <label>Device</label>
-                                <div id="device-label" class="freq-box small left">-</div>
+                                <div id=device-label class="freq-box small left">-</div>
                             </div>
-                            <div class="control-group">
-                                <label for="sample-rate-select">Sample rate</label>
-                                <select id="sample-rate-select" class="sidebar-select"></select>
+                            <div class=control-group>
+                                <label for=sample-rate-select>Sample rate</label>
+                                <select id=sample-rate-select class=sidebar-select></select>
                             </div>
-                            <div class="control-group">
-                                <label for="bandwidth-select">Analog bandwidth</label>
-                                <select id="bandwidth-select" class="sidebar-select"></select>
+                            <div class=control-group>
+                                <label for=bandwidth-select>Analog bandwidth</label>
+                                <select id=bandwidth-select class=sidebar-select></select>
                             </div>
-                            <div class="control-group">
-                                <label for="antenna-select">Antenna</label>
-                                <select id="antenna-select" class="sidebar-select"></select>
+                            <div class=control-group>
+                                <label for=antenna-select>Antenna</label>
+                                <select id=antenna-select class=sidebar-select></select>
                             </div>
-                            <div class="control-group">
-                                <label for="center-freq-input">Hardware centre (Hz)</label>
-                                <div class="input-row">
-                                    <input type="number" id="center-freq-input" value="100000000">
-                                    <button id="set-center-btn" type="button">Set</button>
+                            <div class=control-group>
+                                <label for=center-freq-input>Hardware centre (Hz)</label>
+                                <div class=input-row>
+                                    <input type=number id=center-freq-input value=100000000>
+                                    <button id=set-center-btn type=button>Set</button>
                                 </div>
-                                <small class="hint">follows the tuned channel automatically when the filter
+                                <small class=hint>follows the tuned channel automatically when the filter
                                     leaves the analog bandwidth</small>
                             </div>
-                            <div class="control-group">
-                                <div class="label-row">
-                                    <label for="ppm-slider">Frequency correction</label>
-                                    <button id="ppm-zero-btn" class="mini-btn" type="button">Zero</button>
+                            <div class=control-group>
+                                <div class=label-row>
+                                    <label for=ppm-slider>Frequency correction</label>
+                                    <button id=ppm-zero-btn class=mini-btn type=button>Zero</button>
                                 </div>
-                                <div class="range-row">
-                                    <input type="range" id="ppm-slider" min="-1000" max="1000" step="1" value="0"
-                                           title="crystal error in ppm - fine near 0, coarse towards +-200; raise it until a known carrier sits on its nominal frequency">
-                                    <span id="ppm-display">0 ppm</span>
+                                <div class=range-row>
+                                    <input type=range id=ppm-slider min=-1000 max=1000 step=1 value=0 title="crystal error in ppm - fine near 0, coarse towards +-200; raise it until a known carrier sits on its nominal frequency">
+                                    <span id=ppm-display>0 ppm</span>
                                 </div>
                             </div>
-                            <div class="control-group">
-                                <div class="label-row">
-                                    <label for="hw-found-select">Add local radio</label>
-                                    <button id="hw-scan-btn" class="mini-btn" type="button">Scan</button>
+                            <div class=control-group>
+                                <div class=label-row>
+                                    <label for=hw-found-select>Add local radio</label>
+                                    <button id=hw-scan-btn class=mini-btn type=button>Scan</button>
                                 </div>
-                                <div class="input-row">
-                                    <select id="hw-found-select" class="sidebar-select"></select>
-                                    <button id="hw-add-btn" class="mini-btn" type="button">Add</button>
+                                <div class=input-row>
+                                    <select id=hw-found-select class=sidebar-select></select>
+                                    <button id=hw-add-btn class=mini-btn type=button>Add</button>
                                 </div>
                             </div>
                         </div>
                     </details>
 
-                    <details class="panel" data-key="tune" open>
+                    <details class=panel data-key=tune open>
                         <summary>Tune</summary>
-                        <div class="panel-body">
-                            <div class="control-group">
-                                <label for="demod-freq-input">Frequency (Hz)</label>
-                                <div class="input-row">
-                                    <input type="number" id="demod-freq-input" value="100000000">
-                                    <button id="set-demod-btn" type="button">Go</button>
+                        <div class=panel-body>
+                            <div class=control-group>
+                                <label for=demod-freq-input>Frequency (Hz)</label>
+                                <div class=input-row>
+                                    <input type=number id=demod-freq-input value=100000000>
+                                    <button id=set-demod-btn type=button>Go</button>
                                 </div>
                             </div>
-                            <div class="control-group">
-                                <div class="label-row">
-                                    <label for="demod-mode">Mode &amp; filter</label>
-                                    <button id="decoder-open-btn" class="mini-btn" type="button" title="Inspect active decoder telemetry">Inspect</button>
+                            <div class=control-group>
+                                <div class=label-row>
+                                    <label for=demod-mode>Mode & filter</label>
+                                    <button id=decoder-open-btn class=mini-btn type=button title="Inspect active decoder telemetry">Inspect</button>
                                 </div>
-                                <div class="input-row">
-                                    <select id="demod-mode" class="sidebar-select">
-                                        <option value="AM">AM</option>
-                                        <option value="SAM">SAM</option>
-                                        <option value="SAM-U">SAM-U</option>
-                                        <option value="SAM-L">SAM-L</option>
-                                        <option value="DSB">DSB</option>
-                                        <option value="USB">USB</option>
-                                        <option value="LSB">LSB</option>
-                                        <option value="CW">CW</option>
-                                        <option value="NFM">NFM</option>
-                                        <option value="WFM">WFM</option>
-                                        <option value="RAW">RAW</option>
-                                        <optgroup label="Advanced">
-                                            <option value="PSK31">PSK31</option>
-                                            <option value="RTTY">RTTY</option>
+                                <div class=input-row>
+                                    <select id=demod-mode class=sidebar-select>
+                                        <option value=AM>AM</option>
+                                        <option value=SAM>SAM</option>
+                                        <option value=SAM-U>SAM-U</option>
+                                        <option value=SAM-L>SAM-L</option>
+                                        <option value=DSB>DSB</option>
+                                        <option value=USB>USB</option>
+                                        <option value=LSB>LSB</option>
+                                        <option value=CW>CW</option>
+                                        <option value=NFM>NFM</option>
+                                        <option value=WFM>WFM</option>
+                                        <option value=RAW>RAW</option>
+                                        <optgroup label=Advanced>
+                                            <option value=PSK31>PSK31</option>
+                                            <option value=RTTY>RTTY</option>
+                                            <option value=NAVTEX>NAVTEX</option>
                                         </optgroup>
                                     </select>
-                                    <select id="demod-bw" class="sidebar-select"></select>
+                                    <select id=demod-bw class=sidebar-select></select>
                                 </div>
                             </div>
-                            <div class="control-group">
-                                <label for="tune-step">Tuning step</label>
-                                <select id="tune-step" class="sidebar-select">
-                                    <option value="10">10 Hz</option>
-                                    <option value="100">100 Hz</option>
-                                    <option value="500">500 Hz</option>
-                                    <option value="1000" selected>1 kHz</option>
-                                    <option value="2500">2.5 kHz</option>
-                                    <option value="5000">5 kHz</option>
-                                    <option value="9000">9 kHz</option>
-                                    <option value="10000">10 kHz</option>
-                                    <option value="12500">12.5 kHz</option>
-                                    <option value="25000">25 kHz</option>
-                                    <option value="100000">100 kHz</option>
+                            <div class=control-group>
+                                <label for=tune-step>Tuning step</label>
+                                <select id=tune-step class=sidebar-select>
+                                    <option value=10>10 Hz</option>
+                                    <option value=100>100 Hz</option>
+                                    <option value=500>500 Hz</option>
+                                    <option value=1000 selected>1 kHz</option>
+                                    <option value=2500>2.5 kHz</option>
+                                    <option value=5000>5 kHz</option>
+                                    <option value=9000>9 kHz</option>
+                                    <option value=10000>10 kHz</option>
+                                    <option value=12500>12.5 kHz</option>
+                                    <option value=25000>25 kHz</option>
+                                    <option value=100000>100 kHz</option>
                                 </select>
                             </div>
-                            <label class="checkbox-label" title="Apply per-mode/band tuning-step defaults">
-                                <input type="checkbox" id="sticky-tuning" checked>
+                            <label class=checkbox-label title="Apply per-mode/band tuning-step defaults">
+                                <input type=checkbox id=sticky-tuning checked>
                                 <span>Sticky tuning step</span>
                             </label>
-                            <label class="checkbox-label"
-                                   title="Clicking a band in the ribbon also selects the mode that band normally uses">
-                                <input type="checkbox" id="band-auto-mode" checked>
+                            <label class=checkbox-label title="Clicking a band in the ribbon also selects the mode that band normally uses">
+                                <input type=checkbox id=band-auto-mode checked>
                                 <span>Band click sets mode</span>
                             </label>
                         </div>
                     </details>
 
-                    <details id="decoder-panel" class="panel" data-key="decoder">
-                        <summary>Decoder <span id="decoder-mode-tag" class="count">AM</span></summary>
-                        <div class="panel-body">
-                            <div id="decoder-view" class="decoder-view">
-                                <div class="decoder-empty">Open to stream live decoder telemetry</div>
+                    <details id=decoder-panel class=panel data-key=decoder>
+                        <summary>Decoder <span id=decoder-mode-tag class=count>AM</span></summary>
+                        <div class=panel-body>
+                            <div id=decoder-view class=decoder-view>
+                                <div class=decoder-empty>Open to stream live decoder telemetry</div>
                             </div>
                         </div>
                     </details>
 
-                    <details class="panel" data-key="audio">
+                    <details class=panel data-key=audio>
                         <summary>Audio</summary>
-                        <div class="panel-body">
-                            <button id="start-audio-btn" class="full-width-btn" type="button">START AUDIO</button>
-                            <div class="buffer-display">
-                                <span class="label">Audio buffer</span>
-                                <div id="buffer-status"><span class="muted-text">No audio</span></div>
+                        <div class=panel-body>
+                            <button id=start-audio-btn class=full-width-btn type=button>START AUDIO</button>
+                            <div class=buffer-display>
+                                <span class=label>Audio buffer</span>
+                                <div id=buffer-status><span class=muted-text>No audio</span></div>
                             </div>
-                            <label class="checkbox-label" title="Server-side Wiener denoiser (adds ~11 ms latency)">
-                                <input type="checkbox" id="denoise-enable">
+                            <label class=checkbox-label title="Server-side Wiener denoiser (adds ~11 ms latency)">
+                                <input type=checkbox id=denoise-enable>
                                 <span>Wiener denoise</span>
                             </label>
-                            <div class="control-group" id="denoise-strength-group">
-                                <label for="denoise-strength">Denoise strength</label>
-                                <div class="range-row">
-                                    <input type="range" id="denoise-strength" min="0" max="1" step="0.05" value="1">
-                                    <span id="denoise-strength-value">100%</span>
+                            <div class=control-group id=denoise-strength-group>
+                                <label for=denoise-strength>Denoise strength</label>
+                                <div class=range-row>
+                                    <input type=range id=denoise-strength min=0 max=1 step=0.05 value=1>
+                                    <span id=denoise-strength-value>100%</span>
                                 </div>
                             </div>
                         </div>
                     </details>
 
-                    <details class="panel" data-key="recording">
-                        <summary>Recording <span id="rec-count" class="count"></span></summary>
-                        <div class="panel-body">
-                            <button id="rec-toggle-btn" class="full-width-btn rec-btn" type="button">START RECORDING</button>
-                            <div class="buffer-display">
-                                <span class="label">Status</span>
-                                <div id="rec-status"><span class="muted-text">Idle</span></div>
+                    <details class=panel data-key=recording>
+                        <summary>Recording <span id=rec-count class=count></span></summary>
+                        <div class=panel-body>
+                            <button id=rec-toggle-btn class="full-width-btn rec-btn" type=button>START RECORDING</button>
+                            <div class=buffer-display>
+                                <span class=label>Status</span>
+                                <div id=rec-status><span class=muted-text>Idle</span></div>
                             </div>
-                            <ul id="rec-list" class="mem-list rec-list"></ul>
+                            <ul id=rec-list class="mem-list rec-list"></ul>
                         </div>
                     </details>
 
-                    <details class="panel" data-key="display">
+                    <details class=panel data-key=display>
                         <summary>Display</summary>
-                        <div class="panel-body">
-                            <label class="checkbox-label">
-                                <input type="checkbox" id="fft-enable-checkbox" checked>
+                        <div class=panel-body>
+                            <label class=checkbox-label>
+                                <input type=checkbox id=fft-enable-checkbox checked>
                                 <span>Enable FFT</span>
                             </label>
-                            <div class="control-group">
-                                <label for="fft-fps-select">FFT rate</label>
-                                <select id="fft-fps-select" class="sidebar-select">
-                                    <option value="5">5 fps</option>
-                                    <option value="10">10 fps</option>
-                                    <option value="15">15 fps</option>
-                                    <option value="20" selected>20 fps</option>
-                                    <option value="30">30 fps</option>
-                                    <option value="60">60 fps</option>
+                            <div class=control-group>
+                                <label for=fft-fps-select>FFT rate</label>
+                                <select id=fft-fps-select class=sidebar-select>
+                                    <option value=5>5 fps</option>
+                                    <option value=10>10 fps</option>
+                                    <option value=15>15 fps</option>
+                                    <option value=20 selected>20 fps</option>
+                                    <option value=30>30 fps</option>
+                                    <option value=60>60 fps</option>
                                 </select>
                             </div>
-                            <div class="control-group">
-                                <div class="label-row">
+                            <div class=control-group>
+                                <div class=label-row>
                                     <label>FFT range (dB)</label>
-                                    <button id="auto-range-btn" class="mini-btn" type="button">Auto</button>
+                                    <button id=auto-range-btn class=mini-btn type=button>Auto</button>
                                 </div>
-                                <div class="range-inputs">
-                                    <input type="range" id="fft-min" min="-200" max="50" step="1" value="-80">
-                                    <input type="range" id="fft-max" min="-200" max="50" step="1" value="0">
+                                <div class=range-inputs>
+                                    <input type=range id=fft-min min=-200 max=50 step=1 value=-80>
+                                    <input type=range id=fft-max min=-200 max=50 step=1 value=0>
                                 </div>
                             </div>
-                            <div class="control-group">
-                                <label for="zoom-slider">Zoom</label>
-                                <div class="range-row">
-                                    <input type="range" id="zoom-slider" min="0" max="1" step="0.01" value="0">
-                                    <span id="zoom-display">Full</span>
+                            <div class=control-group>
+                                <label for=zoom-slider>Zoom</label>
+                                <div class=range-row>
+                                    <input type=range id=zoom-slider min=0 max=1 step=0.01 value=0>
+                                    <span id=zoom-display>Full</span>
                                 </div>
                             </div>
                         </div>
                     </details>
 
-                    <details class="panel" data-key="bands" open>
+                    <details class=panel data-key=bands open>
                         <summary>Quick bands</summary>
-                        <div class="panel-body">
-                            <div id="preset-list" class="chips"></div>
+                        <div class=panel-body>
+                            <div id=preset-list class=chips></div>
                         </div>
                     </details>
 
-                    <details class="panel" data-key="memory" open>
-                        <summary>Memory <span id="bm-count" class="count"></span></summary>
-                        <div class="panel-body">
-                            <button id="bm-add-side" class="wide-btn" type="button">&#9733; Save current frequency</button>
-                            <div class="list-head">Bookmarks</div>
-                            <ul id="bm-list" class="mem-list"></ul>
-                            <div class="list-head">Most used</div>
-                            <ul id="top-list" class="mem-list"></ul>
-                            <div class="list-head">
+                    <details class=panel data-key=memory open>
+                        <summary>Memory <span id=bm-count class=count></span></summary>
+                        <div class=panel-body>
+                            <button id=bm-add-side class=wide-btn type=button>★ Save current frequency</button>
+                            <div class=list-head>Bookmarks</div>
+                            <ul id=bm-list class=mem-list></ul>
+                            <div class=list-head>Most used</div>
+                            <ul id=top-list class=mem-list></ul>
+                            <div class=list-head>
                                 Recent
-                                <button id="recent-clear" class="mini-btn" type="button">Clear</button>
+                                <button id=recent-clear class=mini-btn type=button>Clear</button>
                             </div>
-                            <ul id="recent-list" class="mem-list"></ul>
-                            <div class="row-gap">
-                                <button id="bm-export" class="mini-btn" type="button">Export</button>
-                                <button id="bm-import" class="mini-btn" type="button">Import</button>
-                                <input id="bm-file" type="file" accept="application/json" hidden>
+                            <ul id=recent-list class=mem-list></ul>
+                            <div class=row-gap>
+                                <button id=bm-export class=mini-btn type=button>Export</button>
+                                <button id=bm-import class=mini-btn type=button>Import</button>
+                                <input id=bm-file type=file accept=application/json hidden>
                             </div>
                         </div>
                     </details>
                 </div>
             </aside>
 
-            <!-- ============================================== display -->
+            
             <main>
-                <div class="display-container">
+                <div class=display-container>
                     <div class="canvas-wrapper spectrum-wrapper">
-                        <canvas id="spectrum-canvas"></canvas>
+                        <canvas id=spectrum-canvas></canvas>
                     </div>
                     <div class="canvas-wrapper waterfall-wrapper">
-                        <canvas id="scale-canvas"></canvas>
-                        <canvas id="waterfall-canvas"></canvas>
-                        <div id="overlay"></div>
+                        <canvas id=scale-canvas></canvas>
+                        <canvas id=waterfall-canvas></canvas>
+                        <div id=overlay></div>
                     </div>
                 </div>
             </main>
         </div>
     </div>
 
-    <div id="band-tip" class="band-tip" hidden></div>
-    <div id="toast-host" class="toast-host" aria-live="polite"></div>
+    <div id=band-tip class=band-tip hidden></div>
+    <div id=toast-host class=toast-host aria-live=polite></div>
 
-    <div id="help-modal" class="modal" hidden>
-        <div class="modal-card" role="dialog" aria-label="Keyboard shortcuts">
-            <div class="modal-head"><strong>Keyboard shortcuts</strong>
-                <button id="help-close" class="icon-btn" type="button" aria-label="Close">&times;</button></div>
-            <table class="keys">
-                <tr><td><kbd>&larr;</kbd> <kbd>&rarr;</kbd></td><td>tune by the step (<kbd>Shift</kbd> &times;10, <kbd>Alt</kbd> &times;100)</td></tr>
-                <tr><td><kbd>&uarr;</kbd> <kbd>&darr;</kbd></td><td>step size up / down</td></tr>
-                <tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>narrower / wider filter</td></tr>
-                <tr><td><kbd>M</kbd></td><td>mute / unmute</td></tr>
-                <tr><td><kbd>1</kbd>..<kbd>7</kbd></td><td>AM/SAM/SAM-U/SAM-L, USB/LSB/DSB, LSB, CW, NFM, WFM, RAW</td></tr>
-                <tr><td><kbd>Space</kbd></td><td>start / stop audio</td></tr>
-                <tr><td><kbd>A</kbd></td><td>auto-scale the spectrum</td></tr>
-                <tr><td><kbd>B</kbd></td><td>bookmark this frequency</td></tr>
-                <tr><td><kbd>F</kbd></td><td>type a frequency (MHz, or kHz with a k)</td></tr>
-                <tr><td><kbd>S</kbd></td><td>show / hide the side panel</td></tr>
-                <tr><td><kbd>?</kbd></td><td>this help</td></tr>
+    <div id=help-modal class=modal hidden>
+        <div class=modal-card role=dialog aria-label="Keyboard shortcuts">
+            <div class=modal-head><strong>Keyboard shortcuts</strong>
+                <button id=help-close class=icon-btn type=button aria-label=Close>×</button></div>
+            <table class=keys>
+                <tr><td><kbd>←</kbd> <kbd>→</kbd><td>tune by the step (<kbd>Shift</kbd> ×10, <kbd>Alt</kbd> ×100)</tr>
+                <tr><td><kbd>↑</kbd> <kbd>↓</kbd><td>step size up / down</tr>
+                <tr><td><kbd>[</kbd> <kbd>]</kbd><td>narrower / wider filter</tr>
+                <tr><td><kbd>M</kbd><td>mute / unmute</tr>
+                <tr><td><kbd>1</kbd>..<kbd>7</kbd><td>AM/SAM/SAM-U/SAM-L, USB/LSB/DSB, LSB, CW, NFM, WFM, RAW</tr>
+                <tr><td><kbd>Space</kbd><td>start / stop audio</tr>
+                <tr><td><kbd>A</kbd><td>auto-scale the spectrum</tr>
+                <tr><td><kbd>B</kbd><td>bookmark this frequency</tr>
+                <tr><td><kbd>F</kbd><td>type a frequency (MHz, or kHz with a k)</tr>
+                <tr><td><kbd>S</kbd><td>show / hide the side panel</tr>
+                <tr><td><kbd>?</kbd><td>this help</tr>
             </table>
-            <p class="hint">Band ribbon: click tunes, double-click zooms to the band, hover for details.</p>
+            <p class=hint>Band ribbon: click tunes, double-click zooms to the band, hover for details.</p>
         </div>
     </div>
 
-    <div id="adv-modal" class="modal" hidden>
-        <div class="modal-card adv-modal-card" role="dialog" aria-label="Advanced decoders">
-            <div class="modal-head">
+    <div id=adv-modal class=modal hidden>
+        <div class="modal-card adv-modal-card" role=dialog aria-label="Advanced decoders">
+            <div class=modal-head>
                 <strong>Advanced Decoders</strong>
-                <button id="adv-close" class="icon-btn" type="button" aria-label="Close">&times;</button>
+                <button id=adv-close class=icon-btn type=button aria-label=Close>×</button>
             </div>
-            <input id="adv-search" class="adv-search" type="search" placeholder="Filter decoders (PSK31, RTTY...)" autocomplete="off">
-            <div id="adv-list" class="adv-grid"></div>
+            <input id=adv-search class=adv-search type=search placeholder="Filter decoders (PSK31, RTTY, NAVTEX...)" autocomplete=off>
+            <div id=adv-list class=adv-grid></div>
         </div>
     </div>
 
-    <script src="static/bandplan.js?v=1"></script>
     <script src="static/app.js?v=1"></script>
-    <script src="static/ui.js?v=1"></script>
-</body>
 
-</html>
+
+
+</body></html>

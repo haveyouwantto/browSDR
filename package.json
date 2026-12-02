@@ -1,0 +1,18 @@
+{
+  "name": "browsdr-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Modular Webpack frontend for browSDR",
+  "scripts": {
+    "build": "webpack --mode production",
+    "dev": "webpack --mode development --watch",
+    "test": "node tests/test_bandplan.js && node tests/test_gestures.js"
+  },
+  "devDependencies": {
+    "css-loader": "^7.1.2",
+    "html-webpack-plugin": "^5.6.3",
+    "mini-css-extract-plugin": "^2.9.2",
+    "webpack": "^5.97.1",
+    "webpack-cli": "^6.0.1"
+  }
+}

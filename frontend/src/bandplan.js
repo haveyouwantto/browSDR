@@ -126,7 +126,6 @@ const BAND_PLAN = [
     { name: '245 GHz ISM', short: '245G', type: 'ISM', lo: 244_000_000_000, hi: 246_000_000_000 }
 ];
 
-//: ribbon / legend colours by allocation type
 const BAND_TYPE_COLORS = {
     broadcast: '#f59e0b',
     amateur: '#38bdf8',
@@ -148,18 +147,12 @@ const BAND_TYPE_COLORS = {
     other: '#64748b'
 };
 
-//: stable legend order (only types present in the current view are shown)
 const BAND_TYPE_ORDER = [
     'broadcast', 'amateur', 'aeronautical', 'navigation', 'marine', 'weather',
     'time', 'CB', 'unlicensed', 'ISM', 'cellular', 'WiFi', 'satellite',
     'radar', 'military', 'scientific', 'fixed', 'other'
 ];
 
-/* ------------------------------------------------------------------ helpers
- * Pure functions (no DOM): they are unit tested in tests/test_bandplan.js.
- */
-
-/** Every allocation containing ``freq``, most specific (narrowest) first. */
 function bandsAt(freq, plan) {
     const list = plan || BAND_PLAN;
     return list
@@ -167,16 +160,6 @@ function bandsAt(freq, plan) {
         .sort((a, b) => (a.hi - a.lo) - (b.hi - b.lo));
 }
 
-/**
- * Pack the allocations visible in [start, end] into ``maxLanes`` lanes.
- *
- * Interval partitioning on pixel positions: sorted by start (wider first on
- * ties), each bar goes into the first lane that is free at its left edge.
- * Bars narrower than ``minPx`` are skipped; anything that does not fit in
- * ``maxLanes`` is left out (still reachable through the tooltip).
- *
- * Returns [{band, x1, x2, lane, clippedL, clippedR}] with x in 0..widthPx.
- */
 function layoutBandLanes(start, end, widthPx, maxLanes, plan, minPx) {
     const list = plan || BAND_PLAN;
     const span = end - start;
@@ -199,7 +182,7 @@ function layoutBandLanes(start, end, widthPx, maxLanes, plan, minPx) {
         for (let l = 0; l < maxLanes; l++) {
             if (laneEnd[l] <= it.x1 + 0.5) {
                 it.lane = l;
-                laneEnd[l] = it.x2 + 1;          // 1 px gap between neighbours
+                laneEnd[l] = it.x2 + 1;
                 placed.push(it);
                 break;
             }
@@ -208,7 +191,6 @@ function layoutBandLanes(start, end, widthPx, maxLanes, plan, minPx) {
     return placed;
 }
 
-/** Longest of [full name, short name] that fits in ``maxPx`` (or ''). */
 function fitBandLabel(band, maxPx, measure) {
     const options = [band.name, band.short].filter(Boolean);
     for (const text of options) {
@@ -217,7 +199,6 @@ function fitBandLabel(band, maxPx, measure) {
     return '';
 }
 
-/** Format a frequency compactly (GHz / MHz / kHz / Hz). */
 function formatBandFreq(hz) {
     if (hz >= 1e9) {
         return (hz / 1e9).toFixed(hz >= 1e10 ? 1 : 3).replace(/\.?0+$/, '') + ' GHz';
@@ -227,7 +208,6 @@ function formatBandFreq(hz) {
     return Math.round(hz) + ' Hz';
 }
 
-/** Format a frequency range compactly, sharing the unit when lo and hi match. */
 function formatBandRange(lo, hi) {
     const a = formatBandFreq(lo);
     const b = formatBandFreq(hi);
@@ -239,9 +219,7 @@ function formatBandRange(lo, hi) {
     return `${a} – ${b}`;
 }
 
-if (typeof module !== 'undefined' && module.exports) {
-    module.exports = {
-        BAND_PLAN, BAND_TYPE_COLORS, BAND_TYPE_ORDER, bandsAt,
-        layoutBandLanes, fitBandLabel, formatBandFreq, formatBandRange
-    };
-}
+module.exports = {
+    BAND_PLAN, BAND_TYPE_COLORS, BAND_TYPE_ORDER, bandsAt,
+    layoutBandLanes, fitBandLabel, formatBandFreq, formatBandRange
+};

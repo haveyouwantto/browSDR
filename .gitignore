@@ -9,6 +9,9 @@ wheels/
 # Virtual environments
 .venv
 
+# Node.js dependencies
+node_modules/
+
 # Local-only test and debug material (not part of the application)
 tests/
 test_*.py

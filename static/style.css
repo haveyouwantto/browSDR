@@ -646,6 +646,12 @@ input[type="checkbox"] { accent-color: var(--primary); width: 16px; height: 16px
     font-size: 0.68rem;
     color: var(--on-surface-variant);
 }
+.dec-mltext-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+.dec-mltext-btn,
 .dec-mltext-clear {
     height: 20px;
     padding: 0 7px;
@@ -654,7 +660,11 @@ input[type="checkbox"] { accent-color: var(--primary); width: 16px; height: 16px
     background: var(--surface-4);
     color: var(--on-surface-variant);
 }
+.dec-mltext-btn:hover,
 .dec-mltext-clear:hover { color: var(--on-surface); }
+.dec-mltext-copy.copied {
+    color: var(--ok);
+}
 .dec-mltext-body {
     margin: 0;
     padding: 6px 8px;
@@ -674,6 +684,21 @@ input[type="checkbox"] { accent-color: var(--primary); width: 16px; height: 16px
     word-break: break-word;
     scrollbar-width: thin;
     scrollbar-color: var(--surface-4) transparent;
+}
+.dec-mltext-body::after {
+    content: "";
+    display: inline-block;
+    width: 0.52em;
+    height: 1.02em;
+    margin-left: 1px;
+    vertical-align: text-bottom;
+    border-radius: 1px;
+    background: var(--primary);
+    animation: dec-cursor-blink 1.05s steps(2, start) infinite;
+}
+@keyframes dec-cursor-blink {
+    0%, 49% { opacity: 0.92; }
+    50%, 100% { opacity: 0; }
 }
 
 .dec-meter { display: flex; flex-direction: column; gap: 4px; }
@@ -940,3 +965,4 @@ kbd {
 @media (prefers-reduced-motion: reduce) {
     * { animation: none !important; transition: none !important; }
 }
+
