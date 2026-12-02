@@ -18,6 +18,7 @@ from .rtty import RTTYDecoder
 from .sam import SAMDecoder
 from .ssb import SSBDecoder
 from .wfm import WFMDecoder
+from .wwv import WWVDecoder
 
 DECODERS: Dict[str, Type[BaseDecoder]] = {}
 MODES_LIST = []
@@ -44,6 +45,7 @@ for _cls in (
     PSK31Decoder,
     RTTYDecoder,
     NAVTEXDecoder,
+    WWVDecoder,
 ):
     register_decoder(_cls)
 
@@ -78,6 +80,7 @@ __all__ = [
     "SAMDecoder",
     "SSBDecoder",
     "WFMDecoder",
+    "WWVDecoder",
     "create_decoder",
     "get_decoder_class",
     "normalize_constellation",

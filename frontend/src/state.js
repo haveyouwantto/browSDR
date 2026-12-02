@@ -1,6 +1,6 @@
 export const CANVAS_FONT_MONO = '"JetBrains Mono", "Cascadia Mono", "Consolas", "Roboto Mono", ui-monospace, monospace';
 
-export const MODES = ['AM', 'SAM', 'SAM-U', 'SAM-L', 'DSB', 'USB', 'LSB', 'CW', 'NFM', 'WFM', 'RAW', 'PSK31', 'RTTY', 'NAVTEX'];
+export const MODES = ['AM', 'SAM', 'SAM-U', 'SAM-L', 'DSB', 'USB', 'LSB', 'CW', 'NFM', 'WFM', 'RAW', 'PSK31', 'RTTY', 'NAVTEX', 'WWV'];
 
 export const MODE_GROUPS = {
     AM: ['AM', 'SAM', 'SAM-U', 'SAM-L'],
@@ -26,6 +26,12 @@ export const ADV_DECODERS = [
         badge: '100 Bd · CCIR 476',
         desc: 'Maritime safety / SITOR-B FEC (170 / 200 Hz)',
     },
+    {
+        mode: 'WWV',
+        name: 'WWV',
+        badge: '100 Hz · SAM BCD',
+        desc: 'NIST WWV / WWVH time code (progressive UTC reveal)',
+    },
 ];
 
 export const ADV_MODES = ADV_DECODERS.map(d => d.mode);
@@ -46,6 +52,7 @@ export const bwPresets = {
     'PSK31': [250, 500, 1000],
     'RTTY': [500, 1000, 2400],
     'NAVTEX': [500, 1000, 2400],
+    'WWV': [3000, 6000, 9000],
 };
 
 export const PREFS_KEY = 'browSDR.prefs';

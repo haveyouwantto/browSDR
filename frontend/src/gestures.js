@@ -29,6 +29,7 @@ export function isAmMode(mode) {
 
 export function stickyStep(mode, freq) {
     if (isAmMode(mode)) return isMwFreq(freq) ? 9000 : 5000;
+    if (mode === 'WWV') return 5000;
     if (mode === 'PSK31' || mode === 'RTTY' || mode === 'NAVTEX') return 100;
     if (mode === 'USB' || mode === 'LSB' || mode === 'DSB' || mode === 'CW') return 1000;
     if (mode === 'WFM') return 100000;
