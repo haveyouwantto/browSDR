@@ -367,7 +367,12 @@
                     <div class="canvas-wrapper waterfall-wrapper">
                         <canvas id="scale-canvas"></canvas>
                         <canvas id="waterfall-canvas"></canvas>
-                        <div id="overlay"></div>
+                        <div id="overlay">
+                            <div id="canvas-clock" class="canvas-clock" aria-hidden="true">
+                                <div id="canvas-clock-local" class="canvas-clock-local">--:--:--</div>
+                                <div id="canvas-clock-utc" class="canvas-clock-utc">UTC --:--</div>
+                            </div>
+                        </div>
                     </div>
                 </div>
             </main>

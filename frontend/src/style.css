@@ -762,6 +762,34 @@ main { flex: 1; min-width: 0; background: #0f1115; position: relative; overflow:
 .display-container canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
 #scale-canvas { height: 24px; background: #0f1115; flex-shrink: 0; }
 #overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+.canvas-clock {
+    position: absolute;
+    left: 10px;
+    bottom: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: rgba(15, 17, 21, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    backdrop-filter: blur(4px);
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    line-height: 1.2;
+    pointer-events: none;
+    user-select: none;
+}
+.canvas-clock-local {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--on-surface);
+}
+.canvas-clock-utc {
+    font-size: 0.65rem;
+    font-weight: 500;
+    color: var(--on-surface-variant);
+}
 
 /* rich tooltip */
 .band-tip {

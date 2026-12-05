@@ -27,7 +27,7 @@ import {
 import {
     initFabBindings, buildDial, renderFab, stepBw, setDemodFreq, stepDemod,
 } from './fab.js';
-import { initUi, openSidebar } from './ui.js';
+import { initUi, openSidebar, updateCanvasClock } from './ui.js';
 import { bwLabel } from './utils.js';
 
 registerApiHooks({
@@ -122,5 +122,6 @@ if (typeof globalThis !== 'undefined') {
         syncDecoderStream,
         isDecoderStreamActive,
         updateControl,
+        updateCanvasClock,
     });
 }

@@ -679,6 +679,37 @@ function initPanel() {
     }
 }
 
+function pad2(n) {
+    return n < 10 ? '0' + n : String(n);
+}
+
+export function updateCanvasClock(now) {
+    const localEl = $('canvas-clock-local');
+    const utcEl = $('canvas-clock-utc');
+    if (!localEl && !utcEl) return;
+    const d = (now && typeof now.getHours === 'function') ? now : new Date();
+    if (localEl) {
+        localEl.textContent = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+    }
+    if (utcEl) {
+        utcEl.textContent = `UTC ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+    }
+}
+
+function initCanvasClock() {
+    const localEl = $('canvas-clock-local');
+    const utcEl = $('canvas-clock-utc');
+    if (!localEl && !utcEl) return;
+    const tick = () => {
+        const now = new Date();
+        updateCanvasClock(now);
+        const delay = Math.max(50, 1005 - now.getMilliseconds());
+        const t = setTimeout(tick, delay);
+        if (t && typeof t.unref === 'function') t.unref();
+    };
+    tick();
+}
+
 export function initUi() {
     const uiApi = {
         onStatus,
@@ -690,6 +721,7 @@ export function initUi() {
         toggleMute: null,
         relayout,
         showSidebar,
+        updateCanvasClock,
         getBookmarks: () => bookmarks.slice(),
     };
     if (typeof window !== 'undefined') window.browsdrUi = uiApi;
@@ -701,6 +733,7 @@ export function initUi() {
     initVolume();
     initMemory();
     initKeys();
+    initCanvasClock();
     renderPresets();
 
     const auto = $('band-auto-mode');
