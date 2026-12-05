@@ -6,12 +6,12 @@ import {
 import {
     registerWaterfallHooks, initWaterfallBindings, updateDisplay, resizeCanvas,
     startFFTStream, resetWaterfallOnDeviceSwitch, viewMapping, historyTransform,
-    smoothSpectrum,
+    smoothSpectrum, handleFFTPacket,
 } from './waterfall.js';
 import {
     registerGestureHooks, initControlBindings, updateBwOptions, applyStickyStep,
-    maxZoom, clampSpan, sliderFromPpm, formatPpm, ppmFromSlider, setPpm,
-    applyView, applyZoom, applyDbRange, setDbWindow, snapTuneFreq, autoScaleFft,
+    applyStickyStepBand, maxZoom, clampSpan, sliderFromPpm, formatPpm, ppmFromSlider,
+    setPpm, applyView, applyZoom, applyDbRange, setDbWindow, snapTuneFreq, autoScaleFft,
 } from './gestures.js';
 import {
     initAudioBindings, setAudioUi, updateBufferStatus, updateRecordingUi,
@@ -55,6 +55,7 @@ registerWaterfallHooks({
     applyView,
     setDemodFreq,
     snapTuneFreq,
+    applyStickyStepBand,
 });
 
 registerGestureHooks({
@@ -123,5 +124,6 @@ if (typeof globalThis !== 'undefined') {
         isDecoderStreamActive,
         updateControl,
         updateCanvasClock,
+        handleFFTPacket,
     });
 }

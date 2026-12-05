@@ -31,12 +31,15 @@ let specSmooth = null;
 
 let bandRibbonView = null;
 let ribbonLayout = [];
+let lastFftView = null;
+let scaleDragActive = false;
 
 const hooks = {
     renderFab: null,
     applyView: null,
     setDemodFreq: null,
     snapTuneFreq: null,
+    applyStickyStepBand: null,
 };
 
 export function registerWaterfallHooks(h) {
@@ -49,6 +52,7 @@ export function resetWaterfallOnDeviceSwitch() {
     wfRebuildKey = '';
     lastRow = null;
     specSmooth = null;
+    lastFftView = null;
     if (wfCtx) {
         wfCtx.fillStyle = '#0f1115';
         wfCtx.fillRect(0, 0, wfBuffer.width, wfBuffer.height);
@@ -78,9 +82,9 @@ export function compensateZoomDb(prevZoom, newZoom) {
 const SPEC_ATTACK = 0.55;
 const SPEC_DECAY = 0.16;
 
-export function smoothSpectrum(fft) {
+export function smoothSpectrum(fft, bypass = false) {
     if (!fft || !fft.length) return null;
-    if (!specSmooth || specSmooth.length !== fft.length) {
+    if (bypass || !specSmooth || specSmooth.length !== fft.length) {
         specSmooth = Float32Array.from(fft);
         return specSmooth;
     }
@@ -247,9 +251,28 @@ function buildRow(fft) {
     const range = Math.max(1e-6, S.fftMax - S.fftMin);
     const scale = 255 / range;
     const n = fft.length;
+    const shifted = lastFftView && lastFftView.span > 0 && S.actualSpan > 0
+        && (Math.abs(lastFftView.center - S.centerFreq) > 1 || Math.abs(lastFftView.span - S.actualSpan) > 1);
+    const viewStart = S.centerFreq - S.actualSpan / 2;
+    const fftStart = shifted ? lastFftView.center - lastFftView.span / 2 : 0;
+    const fftSpan = shifted ? lastFftView.span : 1;
 
     for (let x = 0; x < w; x++) {
-        const i = Math.min(n - 1, Math.floor(x * n / w));
+        let i;
+        if (shifted) {
+            const f = viewStart + (x / w) * S.actualSpan;
+            i = Math.floor(((f - fftStart) / fftSpan) * n);
+            if (i < 0 || i >= n) {
+                const p = x * 4;
+                data[p] = 15;
+                data[p + 1] = 17;
+                data[p + 2] = 21;
+                data[p + 3] = 255;
+                continue;
+            }
+        } else {
+            i = Math.min(n - 1, Math.floor(x * n / w));
+        }
         let v = ((fft[i] - S.fftMin) * scale) | 0;
         if (v < 0) v = 0; else if (v > 255) v = 255;
         const o = v * 3;
@@ -649,20 +672,31 @@ export function renderSpectrum(fft) {
 
     const trace = (specSmooth && fft && specSmooth.length === fft.length) ? specSmooth : fft;
     if (trace && trace.length > 0) {
+        const fftCenter = lastFftView ? lastFftView.center : S.centerFreq;
+        const fftSpan = (lastFftView && lastFftView.span > 0) ? lastFftView.span : span;
+        const fftStart = fftCenter - fftSpan / 2;
+        const n = trace.length;
+        let xFirst = 0;
+        let xLast = wLogical;
         tctx.beginPath();
         tctx.strokeStyle = '#8ab4f8';
         tctx.lineWidth = 1.5;
-        const n = trace.length;
         for (let i = 0; i < n; i++) {
-            const x = (i / (n - 1)) * wLogical;
+            const f = fftStart + (i / (n - 1)) * fftSpan;
+            const x = ((f - startFreq) / span) * wLogical;
             const y = hLogical - ((trace[i] - S.fftMin) / dBRange) * hLogical;
-            if (i === 0) tctx.moveTo(x, y);
-            else tctx.lineTo(x, y);
+            if (i === 0) {
+                xFirst = x;
+                tctx.moveTo(x, y);
+            } else {
+                tctx.lineTo(x, y);
+            }
+            if (i === n - 1) xLast = x;
         }
         tctx.stroke();
 
-        tctx.lineTo(wLogical, hLogical);
-        tctx.lineTo(0, hLogical);
+        tctx.lineTo(xLast, hLogical);
+        tctx.lineTo(xFirst, hLogical);
         tctx.closePath();
         tctx.fillStyle = 'rgba(138, 180, 248, 0.13)';
         tctx.fill();
@@ -811,26 +845,35 @@ export function handleFFTPacket(packet) {
     const zoomVal = dv.getFloat32(24, true);
     const actSpan = dv.getFloat32(28, true);
 
-    S.hwCenterFreq = hwCenter;
-    S.sampleRate = sRate;
-    const cfi = $('center-freq-input');
-    if (cfi && document.activeElement !== cfi && Number(cfi.value) !== hwCenter) {
-        cfi.value = hwCenter;
+    const prevFftView = lastFftView;
+    const actSpanVal = actSpan || sRate / zoomVal;
+    lastFftView = { center: viewCenter, span: actSpanVal };
+    const viewChanged = !prevFftView
+        || Math.abs(prevFftView.center - viewCenter) > 1
+        || Math.abs(prevFftView.span - actSpanVal) > 1;
+    if (!scaleDragActive) {
+        S.hwCenterFreq = hwCenter;
+        S.sampleRate = sRate;
+        const cfi = $('center-freq-input');
+        if (cfi && document.activeElement !== cfi && Number(cfi.value) !== hwCenter) {
+            cfi.value = hwCenter;
+        }
     }
-    if (performance.now() > S.gestureGuardUntil) {
+    if (!scaleDragActive && performance.now() > S.gestureGuardUntil) {
         if (viewCenter !== S.centerFreq || zoomVal !== S.zoom || actSpan !== S.actualSpan) {
             beginHistoryTransform();
             S.centerFreq = viewCenter;
             compensateZoomDb(S.zoom, zoomVal);
             S.zoom = zoomVal;
-            S.actualSpan = actSpan || S.sampleRate / S.zoom;
+            S.actualSpan = actSpanVal;
             updateDisplay();
         }
     }
 
     const count = decodeSpectrumDb(packet.subarray(32), spectrumBuffer);
     S.lastFFT = spectrumBuffer.subarray(0, count);
-    smoothSpectrum(S.lastFFT);
+    const skipSmooth = scaleDragActive || performance.now() <= S.gestureGuardUntil || viewChanged;
+    smoothSpectrum(S.lastFFT, skipSmooth);
     renderSpectrum(S.lastFFT);
     renderWaterfall(S.lastFFT);
     updateLevel(S.lastFFT);
@@ -912,7 +955,96 @@ export function initWaterfallBindings() {
         });
     }
     if (scaleCanvas) {
+        const clampHwCenterFreq = (freq) => {
+            if (S.hwFreqRange && S.hwFreqRange.maximum > S.hwFreqRange.minimum) {
+                return Math.min(S.hwFreqRange.maximum, Math.max(S.hwFreqRange.minimum, freq));
+            }
+            return Math.max(0, freq);
+        };
+        let scaleDrag = null;
+        let suppressScaleClick = false;
+        scaleCanvas.style.touchAction = 'none';
+
+        scaleCanvas.addEventListener('pointerdown', (e) => {
+            if (e.pointerType === 'mouse' && e.button !== 0) return;
+            suppressScaleClick = false;
+            try { scaleCanvas.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+            scaleDrag = {
+                pointerId: e.pointerId,
+                startX: e.clientX,
+                center0: S.centerFreq,
+                active: false,
+            };
+        });
+
+        scaleCanvas.addEventListener('pointermove', (e) => {
+            if (!scaleDrag || e.pointerId !== scaleDrag.pointerId) return;
+            const dx = e.clientX - scaleDrag.startX;
+            if (!scaleDrag.active) {
+                if (Math.abs(dx) <= 8) return;
+                scaleDrag.active = true;
+                scaleDragActive = true;
+                scaleCanvas.classList.add('hw-drag');
+            }
+            const rect = scaleCanvas.getBoundingClientRect();
+            const span = S.actualSpan > 0 ? S.actualSpan : S.sampleRate;
+            const nextCenter = clampHwCenterFreq(scaleDrag.center0 - (dx / Math.max(1, rect.width)) * span);
+            beginHistoryTransform();
+            S.centerFreq = nextCenter;
+            S.gestureGuardUntil = performance.now() + 400;
+            updateDisplay();
+        });
+
+        const finishScaleDrag = (e) => {
+            if (!scaleDrag || e.pointerId !== scaleDrag.pointerId) return;
+            const wasActive = scaleDrag.active;
+            const center0 = scaleDrag.center0;
+            scaleDrag = null;
+            scaleDragActive = false;
+            scaleCanvas.classList.remove('hw-drag');
+            if (!wasActive) return;
+
+            suppressScaleClick = true;
+            if (e.type === 'pointercancel') {
+                beginHistoryTransform();
+                S.centerFreq = center0;
+                updateDisplay();
+                return;
+            }
+
+            const newHwCenter = Math.round(clampHwCenterFreq(S.centerFreq));
+            S.hwCenterFreq = newHwCenter;
+            S.centerFreq = newHwCenter;
+            const cfi = $('center-freq-input');
+            if (cfi) cfi.value = newHwCenter;
+
+            const halfBw = S.sampleRate / 2;
+            const oldDemod = S.demodFreq;
+            if (S.demodFreq < newHwCenter - halfBw || S.demodFreq > newHwCenter + halfBw) {
+                S.demodFreq = newHwCenter;
+                const dfi = $('demod-freq-input');
+                if (dfi) dfi.value = newHwCenter;
+                if (hooks.applyStickyStepBand) hooks.applyStickyStepBand(oldDemod);
+            }
+
+            S.gestureGuardUntil = performance.now() + 400;
+            updateControl({
+                center_freq: newHwCenter,
+                view_center_freq: newHwCenter,
+                demod_freq: Math.round(S.demodFreq),
+            });
+            scheduleSavePrefs();
+            updateDisplay();
+        };
+
+        scaleCanvas.addEventListener('pointerup', finishScaleDrag);
+        scaleCanvas.addEventListener('pointercancel', finishScaleDrag);
+
         scaleCanvas.addEventListener('click', (event) => {
+            if (suppressScaleClick) {
+                suppressScaleClick = false;
+                return;
+            }
             const freq = scaleFreq(event);
             if (freq !== null && hooks.setDemodFreq && hooks.snapTuneFreq) {
                 hooks.setDemodFreq(hooks.snapTuneFreq(freq));
