@@ -15,5 +15,49 @@
     "denoise": false,
     "denoise_strength": 1.0,
     "rtl_tcp_host": "127.0.0.1",
-    "rtl_tcp_port": 1234
+    "rtl_tcp_port": 1234,
+    "devices": [
+        {
+            "source": "soapy",
+            "soapy_device": "driver=sdrplay",
+            "soapy_settings": {},
+            "stream_format": "CS16",
+            "sample_rate": 2048000,
+            "center_freq": 100000000,
+            "gain": 16.4,
+            "auto_gain": false,
+            "antenna": "",
+            "bandwidth": 0,
+            "frequency_correction": 16.7,
+            "buffer_seconds": 1.5,
+            "dsp_threads": 3,
+            "denoise": false,
+            "denoise_strength": 1.0,
+            "rtl_tcp_host": "127.0.0.1",
+            "rtl_tcp_port": 1234,
+            "id": "default",
+            "name": "driver=sdrplay"
+        },
+        {
+            "source": "soapy",
+            "soapy_device": "driver=rtlsdr,serial=77771111153705700",
+            "name": "Generic RTL2832U :: 77771111153705700",
+            "id": "Generic-RTL2832U----77771111153705700",
+            "gain": 27.7,
+            "auto_gain": false,
+            "sample_rate": 2048000
+        },
+        {
+            "source": "soapy",
+            "soapy_device": "driver=miri",
+            "name": "Mirics MSi2500 default (e.g. VTX3D card)",
+            "id": "Mirics-MSi2500-default--e-g--VTX3D-card"
+        },
+        {
+            "source": "soapy",
+            "soapy_device": "driver=miri",
+            "name": "Mirics MSi2500 default (e.g. VTX3D card)",
+            "id": "Mirics-MSi2500-default--e-g--VTX3D-card"
+        }
+    ]
 }

@@ -1145,15 +1145,13 @@ class SDRWorker:
     def _compute_fft(self, client: Client) -> Optional[Dict[str, object]]:
         width = int(max(64, min(client.canvas_width, 8192)))
         zoom = max(1.0, float(client.zoom))
-        n_in = SpectrumAnalyzer.input_size(width, zoom, MAX_FFT_INPUT)
-        segment, _ = self.ring.latest(n_in)
-        if segment.size < 16:
+        if self.ring.total < 16:
             return None
         f_offset = float(client.view_center_freq) - self.center_freq
         try:
             with client.fft_lock:
-                db, span = client.spectrum.compute(
-                    segment, width, zoom, f_offset
+                db, span = client.spectrum.compute_from_ring(
+                    self.ring, width, zoom, f_offset, MAX_FFT_INPUT
                 )
             data = encode_spectrum_db(db)
         except Exception as exc:  # noqa: BLE001

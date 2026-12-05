@@ -520,6 +520,7 @@ class SpectrumAnalyzer:
         self.fs = float(fs)
         self._windows: Dict[int, np.ndarray] = {}
         self._decimators: Dict[int, Decimator] = {}
+        self._inc: Optional[dict] = None     # incremental zoom state (see compute_from_ring)
 
     def _mix(self, seg: np.ndarray, freq: float) -> np.ndarray:
         n = seg.size
@@ -573,6 +574,83 @@ class SpectrumAnalyzer:
         n = min(m * width, max_size)
         m = max(2, n // width)
         return m * width
+
+    @staticmethod
+    def _zoom_geometry(width: int, zoom: float, max_size: int) -> Tuple[int, int, int]:
+        """(dec, n_fft, n_in) for zoom >= 2; identical to the stateless path."""
+        n_in = SpectrumAnalyzer.input_size(width, zoom, max_size)
+        m = max(2, int(round(zoom)))
+        dec = int(round(m / 2))
+        dec = max(1, min(dec, max(1, n_in // (2 * width))))
+        n_fft = n_in // dec
+        if n_fft < width:
+            dec = max(1, n_in // width)
+            n_fft = max(width, n_in // dec)
+        return dec, n_fft, dec * n_fft
+
+    def compute_from_ring(
+        self, ring, width: int, zoom: float, f_offset: float,
+        max_size: int = 1 << 19,
+    ) -> Tuple[np.ndarray, float]:
+        """Spectrum straight from a ring buffer, incremental for zoom >= 2.
+
+        The stateless ``compute`` re-mixes and re-filters ``zoom * width`` raw
+        samples every frame, although only ``fs / fps`` of them are new.  Here
+        each raw sample is mixed + decimated exactly once; the decimated output
+        is kept in a rolling ``n_fft`` buffer that is windowed and FFT'd per
+        frame.  Cost scales with the *new* samples instead of with zoom.
+        The state is rebuilt (one full-cost frame) when the view, zoom, width
+        or ring changes, or when the reader falls more than ``n_in`` behind.
+        """
+        width = max(8, int(width))
+        zoom = max(1.0, float(zoom))
+        if zoom < 2.0:                       # cheap path: no decimation needed
+            self._inc = None
+            seg, _ = ring.latest(self.input_size(width, zoom, max_size))
+            return self.compute(seg, width, zoom, f_offset)
+
+        dec, n_fft, n_in = self._zoom_geometry(width, zoom, max_size)
+        key = (id(ring), width, dec, n_fft, round(float(f_offset), 1))
+        st = self._inc
+        if st is None or st["key"] != key:
+            st = self._inc = {
+                "key": key,
+                "nco": Nco(self.fs, float(f_offset)),
+                "dec": Decimator(self.fs, dec, passband=0.40 * self.fs / dec)
+                if dec > 1 else None,
+                "hist": np.zeros(n_fft, dtype=np.complex64),
+                "pos": None,
+            }
+        total = ring.total
+        pos = st["pos"]
+        if pos is None or pos > total or total - pos > n_in:
+            pos = max(ring.oldest, total - n_in)      # (re)prime from the live edge
+            st["nco"].reset()
+            if st["dec"] is not None:
+                st["dec"].reset()
+        new, _ = ring.read(pos, total - pos)
+        st["pos"] = pos + int(new.size)
+        if new.size:
+            y = st["nco"].process(new)
+            if st["dec"] is not None:
+                y = st["dec"].process(y)
+            hist = st["hist"]
+            if y.size >= n_fft:
+                hist[:] = y[-n_fft:]
+            elif y.size:
+                hist[:-y.size] = hist[y.size:].copy()
+                hist[-y.size:] = y
+        if st["pos"] < 16:
+            return np.full(width, -200.0, dtype=np.float32), self.fs
+
+        window = self._window(n_fft)
+        spec = np.fft.fftshift(np.abs(fft_1d(st["hist"] * window)))
+        start = max(0, (spec.size - width) // 2)
+        spec = spec[start:start + width]
+        if spec.size != width:
+            spec = np.pad(spec, (0, width - spec.size))
+        db = 20.0 * np.log10(spec * (2.0 / max(float(window.sum()), 1.0)) + 1e-12)
+        return db.astype(np.float32), float(self.fs * width / n_in)
 
     def compute(
         self, segment: np.ndarray, width: int, zoom: float, f_offset: float
