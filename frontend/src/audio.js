@@ -167,14 +167,14 @@ export function updateBufferStatus(bufferLength, state = null) {
         bufferStatusElement.innerHTML = '<span style="color: #6b7280;">No audio</span>';
         return;
     }
-    let color = '#10b981';
-    let icon = '●';
-    if (state === 'waiting') { color = '#f59e0b'; icon = '⏸'; }
-    const rateText = state === 'waiting' ? 'waiting · 1x' : '1.00x';
+    const color = state === 'waiting' ? '#f59e0b' : '#10b981';
+    const waitingTag = state === 'waiting'
+        ? '<span style="color: #94a3b8; font-size: 0.78em;">waiting</span>'
+        : '';
     bufferStatusElement.innerHTML = `
-        <div style="display: flex; flex-direction: column; align-items: flex-end; line-height: 1.2;">
-            <span style="color: ${color}; font-weight: 600;">${icon} ${bufferLength.toFixed(2)}s</span>
-            <span style="color: #94a3b8; font-size: 0.7em;">${rateText}</span>
+        <div style="display: flex; align-items: center; justify-content: flex-end; gap: 6px; line-height: 1.2;">
+            ${waitingTag}
+            <span style="color: ${color}; font-weight: 600;">● ${bufferLength.toFixed(2)}s</span>
         </div>`;
 }
 
