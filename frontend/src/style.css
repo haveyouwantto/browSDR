@@ -536,6 +536,20 @@ input[type="checkbox"] { accent-color: var(--primary); width: 16px; height: 16px
 
 .buffer-display .label { font-size: 0.75rem; color: var(--on-surface-variant); }
 
+.audio-fft-wrap {
+    background: #0f1115;
+    border: 1px solid var(--outline-variant);
+    border-radius: 8px;
+    overflow: hidden;
+    height: 140px;
+}
+
+#audio-fft-canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+}
+
 /* memory + quick bands */
 .list-head {
     display: flex;

@@ -240,13 +240,16 @@
                         </div>
                     </details>
 
-                    <details class=panel data-key=audio>
+                    <details id=audio-panel class=panel data-key=audio>
                         <summary>Audio</summary>
                         <div class=panel-body>
                             <button id=start-audio-btn class=full-width-btn type=button>START AUDIO</button>
                             <div class=buffer-display>
                                 <span class=label>Audio buffer</span>
                                 <div id=buffer-status><span class=muted-text>No audio</span></div>
+                            </div>
+                            <div class=audio-fft-wrap title="Audio spectrum (Mel frequency, right-to-left)">
+                                <canvas id=audio-fft-canvas></canvas>
                             </div>
                             <label class=checkbox-label title="Server-side Wiener denoiser (adds ~11 ms latency)">
                                 <input type=checkbox id=denoise-enable>
