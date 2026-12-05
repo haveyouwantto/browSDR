@@ -8,6 +8,7 @@ import { openDecoderPanel } from './decoder.js';
 let fabDigits = '';
 let fabRepeatDelay = null;
 let fabRepeatTimer = null;
+let modeGroupMenu = null;
 
 export function setFabOpen(open) {
     S.fabOpen = !!open;
@@ -193,8 +194,76 @@ function cycleModeGroup(groupKey) {
     return idx >= 0 ? list[(idx + 1) % list.length] : list[0];
 }
 
-function fabModeButton(mode) {
+function closeModeGroupMenu() {
+    if (!modeGroupMenu) return;
+    if (modeGroupMenu.parentNode && typeof modeGroupMenu.parentNode.removeChild === 'function') {
+        modeGroupMenu.parentNode.removeChild(modeGroupMenu);
+    } else if (typeof modeGroupMenu.remove === 'function') {
+        modeGroupMenu.remove();
+    }
+    modeGroupMenu = null;
+}
+
+function selectModeValue(mode) {
     const demodModeSelect = $('demod-mode');
+    if (demodModeSelect) {
+        demodModeSelect.value = mode;
+        if (demodModeSelect.onchange) demodModeSelect.onchange();
+    }
+    renderFab(true);
+}
+
+function openModeGroupMenu(groupKey, anchorBtn) {
+    const list = MODE_GROUPS[groupKey];
+    if (!list || !list.length || typeof document === 'undefined') return;
+    closeModeGroupMenu();
+
+    const demodModeSelect = $('demod-mode');
+    const curMode = demodModeSelect ? demodModeSelect.value : 'AM';
+    const menu = document.createElement('div');
+    menu.className = 'mode-group-menu segmented';
+    menu.classList.add('mode-group-menu');
+    menu.classList.add('segmented');
+    menu.setAttribute('role', 'menu');
+    menu.dataset.group = groupKey;
+
+    for (const itemMode of list) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.dataset.mode = itemMode;
+        btn.textContent = itemMode;
+        btn.classList.toggle('active', itemMode === curMode);
+        btn.classList.toggle('sync', groupKey === 'AM' && itemMode !== 'AM' && itemMode === curMode);
+        btn.onclick = () => {
+            selectModeValue(itemMode);
+            closeModeGroupMenu();
+        };
+        menu.appendChild(btn);
+    }
+
+    const host = document.body || document.documentElement;
+    if (host && typeof host.appendChild === 'function') {
+        host.appendChild(menu);
+    }
+    modeGroupMenu = menu;
+
+    if (anchorBtn && typeof anchorBtn.getBoundingClientRect === 'function'
+        && typeof menu.getBoundingClientRect === 'function'
+        && typeof window !== 'undefined') {
+        const r = anchorBtn.getBoundingClientRect();
+        const mr = menu.getBoundingClientRect();
+        const vw = window.innerWidth || 1024;
+        const vh = window.innerHeight || 768;
+        const mw = mr.width || 160;
+        const mh = mr.height || 32;
+        const left = Math.max(8, Math.min(vw - mw - 8, r.left + r.width / 2 - mw / 2));
+        const top = (r.top - mh - 6 >= 8) ? (r.top - mh - 6) : Math.min(vh - mh - 8, r.bottom + 6);
+        menu.style.left = `${Math.round(left)}px`;
+        menu.style.top = `${Math.round(top)}px`;
+    }
+}
+
+function fabModeButton(mode) {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'wide';
@@ -202,19 +271,55 @@ function fabModeButton(mode) {
     b.textContent = mode;
     if (mode === 'ADV') {
         b.title = 'Advanced digital decoders';
-        b.onclick = () => openAdvModal();
+        b.onclick = () => {
+            closeModeGroupMenu();
+            openAdvModal();
+        };
         return b;
     }
-    if (MODE_GROUPS[mode]) {
-        b.title = `${MODE_GROUPS[mode].join(' / ')} - click to cycle`;
+    const group = MODE_GROUPS[mode];
+    if (group) {
+        b.title = `${group.join(' / ')} - click to cycle, right-click or hold for list`;
+        let longPressTimer = null;
+        let longPressFired = false;
+        const cancelLongPress = () => {
+            if (longPressTimer) {
+                clearTimeout(longPressTimer);
+                longPressTimer = null;
+            }
+        };
+        b.addEventListener('pointerdown', (e) => {
+            if (e.pointerType === 'mouse') return;
+            longPressFired = false;
+            cancelLongPress();
+            longPressTimer = setTimeout(() => {
+                longPressTimer = null;
+                longPressFired = true;
+                openModeGroupMenu(mode, b);
+            }, 420);
+        });
+        b.addEventListener('pointerup', cancelLongPress);
+        b.addEventListener('pointercancel', cancelLongPress);
+        b.addEventListener('pointerleave', cancelLongPress);
+        b.addEventListener('contextmenu', (e) => {
+            if (e && e.preventDefault) e.preventDefault();
+            if (e && e.stopPropagation) e.stopPropagation();
+            openModeGroupMenu(mode, b);
+        });
+        b.onclick = (e) => {
+            if (longPressFired) {
+                longPressFired = false;
+                if (e && e.preventDefault) e.preventDefault();
+                return;
+            }
+            closeModeGroupMenu();
+            selectModeValue(cycleModeGroup(mode));
+        };
+        return b;
     }
     b.onclick = () => {
-        const next = MODE_GROUPS[mode] ? cycleModeGroup(mode) : mode;
-        if (demodModeSelect) {
-            demodModeSelect.value = next;
-            if (demodModeSelect.onchange) demodModeSelect.onchange();
-        }
-        renderFab(true);
+        closeModeGroupMenu();
+        selectModeValue(mode);
     };
     return b;
 }
@@ -264,7 +369,7 @@ export function renderFab(force) {
             const group = MODE_GROUPS[m];
             if (group) {
                 const inGroup = group.includes(curMode);
-                b.textContent = inGroup ? curMode : group[0];
+                b.textContent = inGroup ? curMode : m;
                 b.classList.toggle('active', inGroup);
                 b.classList.toggle('sync', m === 'AM' && inGroup && curMode !== 'AM');
             } else {
@@ -310,12 +415,17 @@ export function initFabBindings() {
 
     if (typeof document !== 'undefined' && document.addEventListener) {
         document.addEventListener('pointerdown', (e) => {
+            if (modeGroupMenu && !modeGroupMenu.contains(e.target)) {
+                closeModeGroupMenu();
+            }
             if (!S.fabOpen) return;
+            if (modeGroupMenu && modeGroupMenu.contains(e.target)) return;
             if (fabWrap && fabWrap.contains(e.target)) return;
             setFabOpen(false);
         });
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Escape') {
+                if (modeGroupMenu) { closeModeGroupMenu(); return; }
                 if (advModal && !advModal.hidden) { closeAdvModal(); return; }
                 if (S.fabOpen) setFabOpen(false);
             }

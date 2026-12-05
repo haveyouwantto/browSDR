@@ -246,6 +246,13 @@ body {
 .segmented > button.sync { color: var(--warn); }
 .segmented > .fab-value { cursor: default; color: var(--on-surface); min-width: 48px; }
 
+.mode-group-menu {
+    position: fixed;
+    z-index: 1200;
+    background: var(--surface-3);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
 /* buttons */
 button {
     font: inherit;

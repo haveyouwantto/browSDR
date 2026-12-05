@@ -4,7 +4,7 @@ export const MODES = ['AM', 'SAM', 'SAM-U', 'SAM-L', 'DSB', 'USB', 'LSB', 'CW', 
 
 export const MODE_GROUPS = {
     AM: ['AM', 'SAM', 'SAM-U', 'SAM-L'],
-    USB: ['USB', 'LSB', 'DSB'],
+    SSB: ['USB', 'LSB', 'DSB'],
 };
 
 export const ADV_DECODERS = [
@@ -35,7 +35,7 @@ export const ADV_DECODERS = [
 ];
 
 export const ADV_MODES = ADV_DECODERS.map(d => d.mode);
-export const FAB_MODES = ['AM', 'USB', 'CW', 'NFM', 'WFM', 'RAW', 'ADV'];
+export const FAB_MODES = ['AM', 'SSB', 'CW', 'NFM', 'WFM', 'RAW', 'ADV'];
 
 export const bwPresets = {
     'AM': [3000, 6000, 9000, 12000],
