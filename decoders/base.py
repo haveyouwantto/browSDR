@@ -197,43 +197,52 @@ class BaseDecoder(ABC):
         return float(20.0 * np.log10(max(np.sqrt(max(p, 0.0)), 1e-6)))
 
     def build_constellation(
-        self, samples: np.ndarray, label: str = "Baseband IQ", max_pts: int = 128
+        self,
+        samples: np.ndarray,
+        label: str = "Baseband IQ",
+        max_pts: int = 128,
+        scale: Optional[float] = None,
+        ref: Optional[List[List[float]]] = None,
     ) -> Dict[str, object]:
         arr = np.asarray(samples)
         if arr.size == 0:
-            return {
+            out: Dict[str, object] = {
                 "id": "iq",
                 "type": "constellation",
                 "label": label,
                 "q": np.zeros((0, 2), dtype=np.int8),
-                "scale": 1.0,
+                "scale": float(scale) if scale is not None and scale > 0 else 1.0,
                 "axes": ["I", "Q"],
             }
+            if ref is not None:
+                out["ref"] = ref
+            return out
         if arr.size > max_pts:
             idx = np.linspace(0, arr.size - 1, max_pts, dtype=np.int32)
             pts = arr[idx]
         else:
             pts = arr
-        mags = np.abs(pts)
-        peak = float(np.percentile(mags, 98)) if mags.size >= 8 else float(np.max(mags))
-        peak = max(peak, 1e-9)
-        if self._diag_iq_scale <= 0.0:
-            self._diag_iq_scale = peak
+        if scale is not None and scale > 0:
+            fixed = float(scale)
         else:
-            self._diag_iq_scale = 0.75 * self._diag_iq_scale + 0.25 * peak
-        scale = max(self._diag_iq_scale * 1.15, 1e-9)
-        inv = np.float32(127.0 / scale)
+            mags = np.abs(pts)
+            peak = float(np.percentile(mags, 98)) if mags.size >= 8 else float(np.max(mags))
+            fixed = max(peak * 1.15, 1e-9)
+        inv = np.float32(127.0 / fixed)
         q = np.empty((pts.size, 2), dtype=np.int8)
         q[:, 0] = np.rint(np.clip(pts.real * inv, -127.0, 127.0)).astype(np.int8)
         q[:, 1] = np.rint(np.clip(pts.imag * inv, -127.0, 127.0)).astype(np.int8)
-        return {
+        out = {
             "id": "iq",
             "type": "constellation",
             "label": label,
             "q": q,
-            "scale": float(scale),
+            "scale": float(fixed),
             "axes": ["I", "Q"],
         }
+        if ref is not None:
+            out["ref"] = ref
+        return out
 
     def build_spectrum(
         self,

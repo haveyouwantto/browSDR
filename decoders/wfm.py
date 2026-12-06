@@ -321,8 +321,9 @@ class WFMDecoder(BaseDecoder):
             const_w = self.build_constellation(
                 self.rds.constellation_points(),
                 label="RDS 57k BPSK",
+                scale=1.2,
+                ref=[[-1.0, 0.0], [1.0, 0.0]],
             )
-            const_w["ref"] = [[-1.0, 0.0], [1.0, 0.0]]
             widgets.append(const_w)
         if mpx.size:
             max_khz = min(76.0, 0.48 * self.ch_rate / 1000.0)

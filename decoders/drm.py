@@ -7,8 +7,8 @@ cells and shows the Fast Access Channel (FAC) constellation.  Channel decoding
 
 from __future__ import annotations
 
-from collections import deque
-from typing import Deque, Dict, List, Optional, Tuple
+import math
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -17,14 +17,21 @@ from .base import BaseDecoder, DecoderContext
 from .common import LinearResampler
 from .drm_ofdm import FW, DrmReceiver
 
+_FAC_S = 1.0 / math.sqrt(2.0)
+_FAC_REF: List[List[float]] = [
+    [-_FAC_S, -_FAC_S],
+    [-_FAC_S, _FAC_S],
+    [_FAC_S, -_FAC_S],
+    [_FAC_S, _FAC_S],
+]
+_FAC_SCALE = 1.2
+
 
 class DRMDecoder(BaseDecoder):
     """DRM30 OFDM receiver front end (robustness modes A-D)."""
 
     modes = ("DRM",)
     titles = {"DRM": "DRM · Digital Radio Mondiale"}
-
-    FAC_FRAMES_SHOWN = 8
 
     @classmethod
     def channel_target(cls, mode: str, bw: float, fs: float, audio_fs: int) -> float:
@@ -43,12 +50,12 @@ class DRMDecoder(BaseDecoder):
         self.resampler = LinearResampler(ctx.audio_rate, ctx.audio_fs)
         so_hint = int(np.argmin([abs(ctx.bw - b) for b in T.SPECTRUM_OCCUPANCY_HZ]))
         self.rx = DrmReceiver(in_rate=ctx.ch_rate, so_hint=so_hint)
-        self._fac: Deque[np.ndarray] = deque(maxlen=self.FAC_FRAMES_SHOWN)
+        self._fac: np.ndarray = np.zeros(0, dtype=np.complex64)
 
     def reset(self) -> None:
         super().reset()
         self.rx.reset()
-        self._fac.clear()
+        self._fac = np.zeros(0, dtype=np.complex64)
 
     def process(
         self, y: np.ndarray, capture_diag: bool = False
@@ -56,7 +63,9 @@ class DRMDecoder(BaseDecoder):
         if self.channel_lpf is not None:
             y = self._sos(self.channel_lpf, y, "_zi_chan", complex_zi=True)
         for frame in self.rx.push(y):
-            self._fac.append(frame.cells)
+            self._fac = frame.cells
+        if not self.rx.locked:
+            self._fac = np.zeros(0, dtype=np.complex64)
         # no audio decoder yet: keep the audio path alive with silence of the right length
         audio = self._audio_chain(np.zeros(y.size, dtype=np.float32), apply_lpf=False)
         if not capture_diag:
@@ -97,8 +106,11 @@ class DRMDecoder(BaseDecoder):
                 "unit": "smp" if rx.locked else "",
             },
         ]
-        pts = np.concatenate(list(self._fac)) if self._fac else np.zeros(0, dtype=np.complex64)
-        widgets.append(self.build_constellation(pts, label="FAC cells", max_pts=520))
+        widgets.append(
+            self.build_constellation(
+                self._fac, label="FAC cells", max_pts=65, scale=_FAC_SCALE, ref=_FAC_REF
+            )
+        )
         widgets.append(
             self.build_spectrum(
                 y, self.ch_rate, -0.5 * self.bw * 1.2, 0.5 * self.bw * 1.2,
