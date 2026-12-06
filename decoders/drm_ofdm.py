@@ -27,6 +27,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
+from . import drm_fec
 from . import drm_tables as T
 
 #: working sample rate (Hz); an integer multiple (2x) of the DRM clock 12 kHz
@@ -166,6 +167,18 @@ class ModeGrid:
             hi = math.floor((self.kmax - base) / (self.x * self.y))
             ks = np.array([base + self.x * self.y * p for p in range(lo, hi + 1)])
             self.row_idx.append(ks - self.kmin)
+        # SDC cells: every cell of the first 2 (modes A, B) or 3 (C, D) symbols of a
+        # superframe that is not a reference cell, an unused carrier or a FAC cell
+        self.sdc_syms = (0, 1) if mode in ("A", "B") else (0, 1, 2)
+        self.sdc_idx: Dict[int, np.ndarray] = {}
+        for s in self.sdc_syms:
+            pil = set(self.scat_idx[s].tolist())
+            fac = {c - self.kmin for ss, c in spec["fac"] if ss == s}
+            unused = {i for i, kk in enumerate(self.k) if kk == 0 or (mode == "A" and abs(kk) == 1)}
+            self.sdc_idx[s] = np.array(
+                [i for i in range(self.nk) if i not in pil | fac | unused], dtype=np.int64
+            )
+        self.n_sdc = int(sum(v.size for v in self.sdc_idx.values()))
         # FAC cells in transmission order, grouped by symbol
         self.fac_syms = sorted({s for s, _ in spec["fac"]})
         self.fac_by_sym: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
@@ -275,6 +288,7 @@ def acquire(
     so_hint: Optional[int] = None,
     modes: Tuple[str, ...] = ("A", "B", "C", "D"),
     max_offset_hz: float = 3000.0,
+    so_force: Optional[int] = None,
 ) -> Optional[Acquisition]:
     """Find robustness mode, carrier offset, symbol timing and frame start in ``x`` (FW rate)."""
     x = np.asarray(x, dtype=np.complex128)
@@ -342,7 +356,9 @@ def acquire(
     X = _symbol_ffts(xr, w_first, ts, n, nsyms)
     power = (np.abs(X) ** 2).mean(axis=0)
     so, so_db = detect_spectrum_occupancy(mode, power, n)
-    if so is None or so_db < 4.0:
+    if so_force is not None and so_force in valid_spectrum_occupancies(mode):
+        so = so_force
+    elif so is None or so_db < 4.0:
         so = so_hint if so_hint is not None and so_hint in valid_spectrum_occupancies(mode) else None
     if so is None:
         return None
@@ -376,11 +392,31 @@ def acquire(
 
 @dataclass
 class FacFrame:
-    """The 65 equalised FAC cells of one transmission frame."""
+    """One transmission frame: equalised FAC cells, their decoding, and (once per
+    superframe) the equalised SDC cells."""
 
     index: int
-    cells: np.ndarray            # complex64, transmission order
+    cells: np.ndarray                          # 65 complex64 FAC cells, transmission order
     mer_db: float
+    crc_ok: bool = False
+    info: Optional[drm_fec.FacInfo] = None
+    ber: float = 0.0                           # raw bit error rate of the FAC
+    frame_pos: Optional[int] = None            # 0..2 position in the superframe (None = unknown)
+    sdc_cells: Optional[np.ndarray] = None     # complex64, only on the first frame of a superframe
+    sdc_mer_db: Optional[float] = None
+
+
+def _sdc_mer(cells: np.ndarray, sdc_mode: int) -> float:
+    """MER of SDC cells against the ideal 4-QAM (mode 1) or 16-QAM (mode 0) points."""
+    if sdc_mode == 1:
+        dec = (np.sign(cells.real) + 1j * np.sign(cells.imag)) / SQRT2
+    else:
+        lv = np.array([-3.0, -1.0, 1.0, 3.0]) / math.sqrt(10.0)
+        dec = lv[np.abs(cells.real[:, None] - lv[None, :]).argmin(1)] + 1j * lv[
+            np.abs(cells.imag[:, None] - lv[None, :]).argmin(1)
+        ]
+    err = float(np.mean(np.abs(cells - dec) ** 2))
+    return 10.0 * math.log10(1.0 / max(err, 1e-9))
 
 
 class DrmReceiver:
@@ -413,6 +449,12 @@ class DrmReceiver:
         self.fac_mer_db: Optional[float] = None
         self.frames = 0
         self._bad_frames = 0
+        self.fac_info: Optional[drm_fec.FacInfo] = None
+        self.fac_ok = 0
+        self.fac_total = 0
+        self.sdc_mer_db: Optional[float] = None
+        self._forced_so: Optional[int] = None
+        self._so_mismatch = 0
 
     @property
     def mode_name(self) -> str:
@@ -439,6 +481,9 @@ class DrmReceiver:
         self._sym_count = 0
         self._prev_fp: Optional[np.ndarray] = None
         self._fac_acc: Dict[int, np.ndarray] = {}
+        self._sdc_buf: Dict[int, Dict[int, np.ndarray]] = {}
+        self._sf_offset: Optional[int] = None
+        self._sdc_mode: Optional[int] = None
         self._frame_no = 0
         self._bad_frames = 0
         self.cfo_hz = self._f
@@ -468,7 +513,7 @@ class DrmReceiver:
         if self._since_try < int(self.RETRY_SECONDS * FW):
             return
         self._since_try = 0
-        acq = acquire(self._buf[-need:], so_hint=self.so_hint)
+        acq = acquire(self._buf[-need:], so_hint=self.so_hint, so_force=self._forced_so)
         if acq is None:
             keep = need // 2
             drop = self._buf.size - keep
@@ -563,11 +608,7 @@ class DrmReceiver:
         self._sym_count += 1
         self._s = (s + 1) % g.nsym
         if self._bad_frames >= self.LOCK_LOSS_FRAMES:
-            self.locked = False
-            self._buf = self._buf[-int(0.3 * FW):]
-            self._buf0 = self._total - self._buf.size
-            self._since_try = 0
-            self.fac_mer_db = None
+            self._drop_lock()
         return frame
 
     def _val_at(self, s: int, idx: np.ndarray) -> np.ndarray:
@@ -620,18 +661,27 @@ class DrmReceiver:
         g = self.grid
         rec = self._hist[e]
         s = rec["s"]
-        if s not in g.fac_by_sym:
+        need_sdc = s in g.sdc_idx
+        if s not in g.fac_by_sym and not need_sdc:
             return None
         h = self._channel(e)
+        if need_sdc:
+            idx = g.sdc_idx[s]
+            self._sdc_buf.setdefault(self._frame_no, {})[s] = rec["x"][idx] / h[idx]
+        if s not in g.fac_by_sym:
+            return None
         cars, order = g.fac_by_sym[s]
         z = rec["x"][cars] / h[cars]
         acc = self._fac_acc.setdefault(self._frame_no, np.full(FAC_CELLS, np.nan + 0j))
         acc[order] = z
         if s != g.fac_syms[-1]:
             return None
-        cells = self._fac_acc.pop(self._frame_no)
+        fidx = self._frame_no
+        cells = self._fac_acc.pop(fidx)
+        sdc_parts = self._sdc_buf.pop(fidx, {})
         self._frame_no += 1
         self._fac_acc = {k: v for k, v in self._fac_acc.items() if k >= self._frame_no - 2}
+        self._sdc_buf = {k: v for k, v in self._sdc_buf.items() if k >= self._frame_no - 2}
         if np.isnan(cells).any():
             return None
         dec = (np.sign(cells.real) + 1j * np.sign(cells.imag)) / SQRT2
@@ -639,4 +689,39 @@ class DrmReceiver:
         mer = 10.0 * math.log10(1.0 / max(err, 1e-9))
         self.fac_mer_db = mer
         self.frames += 1
-        return FacFrame(index=self.frames, cells=cells.astype(np.complex64), mer_db=mer)
+
+        # ---- FAC channel decoding ------------------------------------------
+        res = drm_fec.fac_decode(cells)
+        self.fac_total += 1
+        if res.crc_ok:
+            self.fac_ok += 1
+            self.fac_info = res.info
+            self._sf_offset = (res.info.frame_in_superframe - fidx) % 3
+            self._sdc_mode = res.info.sdc_mode
+            if res.info.spectrum_occupancy != g.so:
+                self._so_mismatch += 1
+                if self._so_mismatch >= 2 and res.info.spectrum_occupancy in valid_spectrum_occupancies(g.mode):
+                    self._forced_so = res.info.spectrum_occupancy      # re-acquire with the signalled SO
+                    self._drop_lock()
+            else:
+                self._so_mismatch = 0
+        frame_pos = None if self._sf_offset is None else (fidx + self._sf_offset) % 3
+
+        sdc_cells = None
+        sdc_mer = None
+        if frame_pos == 0 and all(sy in sdc_parts for sy in g.sdc_syms):
+            sdc_cells = np.concatenate([sdc_parts[sy] for sy in g.sdc_syms]).astype(np.complex64)
+            if self._sdc_mode is not None:
+                sdc_mer = _sdc_mer(sdc_cells, self._sdc_mode)
+                self.sdc_mer_db = sdc_mer
+        return FacFrame(
+            index=self.frames, cells=cells.astype(np.complex64), mer_db=mer, crc_ok=res.crc_ok,
+            info=res.info, ber=res.ber, frame_pos=frame_pos, sdc_cells=sdc_cells, sdc_mer_db=sdc_mer,
+        )
+
+    def _drop_lock(self) -> None:
+        self.locked = False
+        self._buf = self._buf[-int(0.3 * FW):]
+        self._buf0 = self._total - self._buf.size
+        self._since_try = 10 ** 9
+        self.fac_mer_db = None

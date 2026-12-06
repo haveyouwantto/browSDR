@@ -1,8 +1,9 @@
-"""DRM30 (Digital Radio Mondiale, MF/HF) decoder -- stage 1: sync + FAC constellation.
+"""DRM30 (Digital Radio Mondiale, MF/HF) decoder -- stage 2: FAC decoding + SDC constellation.
 
 Locks onto a DRM signal centred in the channel, equalises it with the pilot
-cells and shows the Fast Access Channel (FAC) constellation.  Channel decoding
-(FAC/SDC/MSC) and audio are not implemented yet, so the audio output is silent.
+cells, decodes the Fast Access Channel (CRC-checked channel parameters) and
+shows the FAC and SDC constellations.  SDC/MSC decoding and audio are not
+implemented yet, so the audio output is silent.
 """
 
 from __future__ import annotations
@@ -17,14 +18,22 @@ from .base import BaseDecoder, DecoderContext
 from .common import LinearResampler
 from .drm_ofdm import FW, DrmReceiver
 
-_FAC_S = 1.0 / math.sqrt(2.0)
-_FAC_REF: List[List[float]] = [
-    [-_FAC_S, -_FAC_S],
-    [-_FAC_S, _FAC_S],
-    [_FAC_S, -_FAC_S],
-    [_FAC_S, _FAC_S],
+# Fixed decision regions: both constellations are normalised to unit average
+# power, so a constant scale keeps every cell inside the same drawn box.
+_QAM4_S = 1.0 / math.sqrt(2.0)
+_QAM4_REF: List[List[float]] = [
+    [-_QAM4_S, -_QAM4_S],
+    [-_QAM4_S, _QAM4_S],
+    [_QAM4_S, -_QAM4_S],
+    [_QAM4_S, _QAM4_S],
 ]
-_FAC_SCALE = 1.2
+_QAM4_SCALE = 1.2
+
+_QAM16_S = 1.0 / math.sqrt(10.0)          # DRM 16-QAM: {1, 3}/sqrt(10) per axis
+_QAM16_REF: List[List[float]] = [
+    [i * _QAM16_S, q * _QAM16_S] for i in (-3, -1, 1, 3) for q in (-3, -1, 1, 3)
+]
+_QAM16_SCALE = 1.55                       # outer ring |z| = 1.342
 
 
 class DRMDecoder(BaseDecoder):
@@ -51,11 +60,13 @@ class DRMDecoder(BaseDecoder):
         so_hint = int(np.argmin([abs(ctx.bw - b) for b in T.SPECTRUM_OCCUPANCY_HZ]))
         self.rx = DrmReceiver(in_rate=ctx.ch_rate, so_hint=so_hint)
         self._fac: np.ndarray = np.zeros(0, dtype=np.complex64)
+        self._sdc: np.ndarray = np.zeros(0, dtype=np.complex64)
 
     def reset(self) -> None:
         super().reset()
         self.rx.reset()
         self._fac = np.zeros(0, dtype=np.complex64)
+        self._sdc = np.zeros(0, dtype=np.complex64)
 
     def process(
         self, y: np.ndarray, capture_diag: bool = False
@@ -64,8 +75,11 @@ class DRMDecoder(BaseDecoder):
             y = self._sos(self.channel_lpf, y, "_zi_chan", complex_zi=True)
         for frame in self.rx.push(y):
             self._fac = frame.cells
+            if frame.sdc_cells is not None:
+                self._sdc = frame.sdc_cells
         if not self.rx.locked:
             self._fac = np.zeros(0, dtype=np.complex64)
+            self._sdc = np.zeros(0, dtype=np.complex64)
         # no audio decoder yet: keep the audio path alive with silence of the right length
         audio = self._audio_chain(np.zeros(y.size, dtype=np.float32), apply_lpf=False)
         if not capture_diag:
@@ -73,8 +87,14 @@ class DRMDecoder(BaseDecoder):
 
         rx = self.rx
         mer = rx.fac_mer_db
-        state = "SYNC" if rx.locked and mer is not None else ("ACQ" if rx.locked else "SEARCHING")
-        tone = "ok" if state == "SYNC" else ("info" if state == "ACQ" else "warn")
+        info = rx.fac_info
+        fac_good = rx.locked and rx.fac_total > 0 and rx.fac_ok / max(rx.fac_total, 1) > 0.5
+        if not rx.locked:
+            state, tone = "SEARCHING", "warn"
+        elif mer is None:
+            state, tone = "ACQ", "info"
+        else:
+            state, tone = ("FAC OK", "ok") if fac_good else ("SYNC", "info")
         widgets: List[Dict[str, object]] = [
             {"id": "state", "type": "badge", "label": "Sync", "value": state, "tone": tone},
             {
@@ -85,11 +105,50 @@ class DRMDecoder(BaseDecoder):
                 "tone": "info" if rx.locked else "neutral",
             },
             {
+                "id": "msc",
+                "type": "badge",
+                "label": "MSC",
+                "value": info.msc_name if (info and rx.locked) else "--",
+                "tone": "info" if (info and rx.locked) else "neutral",
+            },
+            {
+                "id": "sdc_mode",
+                "type": "badge",
+                "label": "SDC",
+                "value": info.sdc_name if (info and rx.locked) else "--",
+                "tone": "info" if (info and rx.locked) else "neutral",
+            },
+            {
+                "id": "services",
+                "type": "badge",
+                "label": "Services",
+                "value": (
+                    f"{info.n_audio} audio + {info.n_data} data · "
+                    f"{'short' if info.interleaver_short else 'long'} ilv"
+                    if (info and rx.locked) else "--"
+                ),
+                "tone": "info" if (info and rx.locked) else "neutral",
+            },
+            {
+                "id": "fac_crc",
+                "type": "metric",
+                "label": "FAC CRC",
+                "value": f"{rx.fac_ok}/{rx.fac_total}" if rx.fac_total else "--",
+                "unit": "",
+            },
+            {
                 "id": "mer",
                 "type": "metric",
                 "label": "FAC MER",
                 "value": f"{mer:.1f}" if mer is not None else "--",
                 "unit": "dB" if mer is not None else "",
+            },
+            {
+                "id": "sdc_mer",
+                "type": "metric",
+                "label": "SDC MER",
+                "value": f"{rx.sdc_mer_db:.1f}" if rx.sdc_mer_db is not None else "--",
+                "unit": "dB" if rx.sdc_mer_db is not None else "",
             },
             {
                 "id": "offset",
@@ -106,11 +165,21 @@ class DRMDecoder(BaseDecoder):
                 "unit": "smp" if rx.locked else "",
             },
         ]
-        widgets.append(
-            self.build_constellation(
-                self._fac, label="FAC cells", max_pts=65, scale=_FAC_SCALE, ref=_FAC_REF
-            )
+        fac_w = self.build_constellation(
+            self._fac, label="FAC cells (4-QAM)", max_pts=65,
+            scale=_QAM4_SCALE, ref=_QAM4_REF,
         )
+        fac_w["id"] = "fac"
+        widgets.append(fac_w)
+        sdc16 = bool(info and info.sdc_mode == 0)
+        sdc_label = f"SDC cells ({info.sdc_name})" if info else "SDC cells"
+        sdc_w = self.build_constellation(
+            self._sdc, label=sdc_label, max_pts=420,
+            scale=_QAM16_SCALE if sdc16 else _QAM4_SCALE,
+            ref=_QAM16_REF if sdc16 else _QAM4_REF,
+        )
+        sdc_w["id"] = "sdc"
+        widgets.append(sdc_w)
         widgets.append(
             self.build_spectrum(
                 y, self.ch_rate, -0.5 * self.bw * 1.2, 0.5 * self.bw * 1.2,
