@@ -472,6 +472,7 @@ class FacFrame:
     sdc_mer_db: Optional[float] = None
     msc_cells: Optional[np.ndarray] = None     # complex64, this frame's MSC cells (dummies removed)
     msc_mer_db: Optional[float] = None         # vs the grid signalled by the FAC
+    sdc: Optional[drm_fec.SdcResult] = None    # decoded SDC block (superframe-first frames only)
 
 
 def _sdc_mer(cells: np.ndarray, sdc_mode: int) -> float:
@@ -522,6 +523,10 @@ class DrmReceiver:
         self.fac_total = 0
         self.sdc_mer_db: Optional[float] = None
         self.msc_mer_db: Optional[float] = None
+        self.sdc_ok = 0
+        self.sdc_total = 0
+        self.sdc_ber = 0.0
+        self.sdc_info = drm_fec.SdcInfo()
         self.msc_detected: Optional[str] = None       # blind classification of the MSC grid
         self.msc_scores: Dict[str, float] = {}
         self._msc_recent: List[np.ndarray] = []
@@ -790,12 +795,18 @@ class DrmReceiver:
         self.frames += 1
         frame_pos = None if self._sf_offset is None else (fno + self._sf_offset) % 3
 
-        sdc_cells = sdc_mer = None
+        sdc_cells = sdc_mer = sdc_res = None
         if frame_pos == 0:
             sdc_cells = np.concatenate([buf[sy][g.sdc_idx[sy]] for sy in g.sdc_syms]).astype(np.complex64)
             if self._sdc_mode is not None:
                 sdc_mer = _sdc_mer(sdc_cells, self._sdc_mode)
                 self.sdc_mer_db = sdc_mer
+                sdc_res = drm_fec.sdc_decode(sdc_cells, self._sdc_mode)
+                self.sdc_total += 1
+                self.sdc_ber = sdc_res.ber
+                if sdc_res.crc_ok:
+                    self.sdc_ok += 1
+                    drm_fec.update_sdc_info(self.sdc_info, sdc_res.block)
 
         msc_cells = msc_mer = None
         if frame_pos is not None:
@@ -810,7 +821,7 @@ class DrmReceiver:
         return FacFrame(
             index=self.frames, cells=cells.astype(np.complex64), mer_db=mer, crc_ok=res.crc_ok,
             info=res.info, ber=res.ber, frame_pos=frame_pos, sdc_cells=sdc_cells, sdc_mer_db=sdc_mer,
-            msc_cells=msc_cells, msc_mer_db=msc_mer,
+            msc_cells=msc_cells, msc_mer_db=msc_mer, sdc=sdc_res,
         )
 
     def _update_msc_identity(self, cells: np.ndarray) -> None:

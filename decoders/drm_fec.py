@@ -13,7 +13,7 @@ transmitter in the tests) and ``fac_decode`` (soft Viterbi) plus the field parse
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -116,42 +116,52 @@ def conv_encode_fac(bits72: np.ndarray) -> np.ndarray:
     return np.array(out, dtype=np.uint8)
 
 
-def viterbi_fac(soft: np.ndarray) -> Tuple[np.ndarray, float]:
-    """Soft-decision Viterbi decoder for the punctured FAC code.
+def viterbi_steps(steps: np.ndarray) -> Tuple[np.ndarray, float]:
+    """Soft Viterbi over a depunctured (n_steps, 4) matrix (0 where a bit was punctured).
 
-    ``soft`` holds 130 values in transmission order after deinterleaving; positive favours bit 0.
-    Returns (78 decoded bits including tail, normalised path-metric margin).
+    Positive values favour bit 0.  The last 6 steps are the zero tail bits, so the path
+    must end in state 0.  Returns (decoded bits incl. tail, normalised path metric).
     """
-    pat = _fac_pattern()
-    steps = np.zeros((_N_STEPS, 4), dtype=np.float64)
-    pos = 0
-    for i, keep in enumerate(pat):
-        for j in keep:
-            steps[i, j] = soft[pos]
-            pos += 1
+    n_steps = steps.shape[0]
     pm = np.full(64, -1e18)
     pm[0] = 0.0
-    dec = np.zeros((_N_STEPS, 64), dtype=np.int8)
+    dec = np.zeros((n_steps, 64), dtype=np.int8)
     ns = np.arange(64)
     p0 = ns >> 1                       # predecessor with oldest bit 0
     p1 = p0 | 32                       # predecessor with oldest bit 1
     u_of = ns & 1
-    for i in range(_N_STEPS):
+    for i in range(n_steps):
         bm = np.einsum("sub,b->su", _SIGN, steps[i])
         c0 = pm[p0] + bm[p0, u_of]
         c1 = pm[p1] + bm[p1, u_of]
         take1 = c1 > c0
         pm = np.where(take1, c1, c0)
         dec[i] = take1
-    # tail bits force the encoder back to state 0
     state = 0
-    bits = np.zeros(_N_STEPS, dtype=np.uint8)
-    for i in range(_N_STEPS - 1, -1, -1):
+    bits = np.zeros(n_steps, dtype=np.uint8)
+    for i in range(n_steps - 1, -1, -1):
         b = int(dec[i, state])
         bits[i] = state & 1
         state = (state >> 1) | (b << 5)
-    margin = float(pm[0] / max(np.abs(steps).sum(), 1e-12))
-    return bits, margin
+    return bits, float(pm[0] / max(np.abs(steps).sum(), 1e-12))
+
+
+def depuncture(soft: np.ndarray, step_types: List[int]) -> np.ndarray:
+    """Spread received soft bits (transmission order) over the (n_steps, 4) trellis matrix."""
+    steps = np.zeros((len(step_types), 4), dtype=np.float64)
+    pos = 0
+    for i, t in enumerate(step_types):
+        for j in _PP_OUT[t]:
+            steps[i, j] = soft[pos]
+            pos += 1
+    assert pos == soft.size, (pos, soft.size)
+    return steps
+
+
+def viterbi_fac(soft: np.ndarray) -> Tuple[np.ndarray, float]:
+    """Soft-decision Viterbi decoder for the punctured FAC code (130 deinterleaved soft bits)."""
+    types = [{(0, 1): 3, (0,): 4}[k] for k in _fac_pattern()]
+    return viterbi_steps(depuncture(soft, types))
 
 
 # --------------------------------------------------------------------------
@@ -305,3 +315,369 @@ def fac_decode(cells: np.ndarray) -> FacResult:
     ber = float(np.mean(conv_encode_fac(scr) != hard))
     info = parse_fac(word[:64]) if crc_ok else None
     return FacResult(crc_ok=crc_ok, word=word, info=info, ber=ber, margin=margin)
+
+
+# --------------------------------------------------------------------------
+# General puncturing tables (clause 7.3.2) and CRC-16
+# --------------------------------------------------------------------------
+
+# trellis-step pattern type -> mother-code outputs transmitted (x0..x3)
+_PP_OUT = {0: (), 1: (0, 1, 2, 3), 2: (0, 1, 2), 3: (0, 1), 4: (0,), 5: (0, 2)}
+
+#: [RX, RY, pattern types...]: RX input bits per period produce RY coded bits
+PUNCT_PATTERNS = (
+    (1, 4, 1), (3, 10, 1, 2, 2), (1, 3, 2), (4, 11, 2, 2, 2, 3), (1, 2, 3), (4, 7, 3, 5, 3, 4),
+    (3, 5, 3, 4, 3), (2, 3, 3, 4), (8, 11, 3, 4, 4, 3, 4, 4, 3, 4), (3, 4, 3, 4, 4),
+    (4, 5, 3, 4, 4, 4), (7, 8, 3, 4, 4, 4, 4, 4, 4), (8, 9, 3, 4, 4, 4, 4, 4, 4, 4),
+)
+#: tail-bit puncturing patterns (6 steps each), selected by the leftover bit count
+TAIL_PATTERNS = (
+    (3, 3, 3, 3, 3, 3), (2, 3, 3, 3, 3, 3), (2, 3, 3, 2, 3, 3), (2, 2, 3, 2, 3, 3), (2, 2, 3, 2, 2, 3),
+    (2, 2, 2, 2, 2, 3), (2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2), (1, 2, 2, 1, 2, 2), (1, 1, 2, 1, 2, 2),
+    (1, 1, 2, 1, 2, 1), (1, 1, 1, 1, 2, 1),
+)
+
+
+def crc16(bits: np.ndarray) -> int:
+    """16-bit CRC of annex D: G(x)=x^16+x^12+x^5+1, register preset to ones, result inverted."""
+    reg = 0xFFFF
+    for b in np.asarray(bits, dtype=np.int64):
+        fb = ((reg >> 15) & 1) ^ int(b)
+        reg = (reg << 1) & 0xFFFF
+        if fb:
+            reg ^= 0x1021
+    return (~reg) & 0xFFFF
+
+
+def _steps_for(rate_idx: int, m_info: int, n_coded: int) -> List[int]:
+    """Pattern type of every trellis step (m_info body steps + 6 tail steps) for one level."""
+    rx, ry = PUNCT_PATTERNS[rate_idx][0], PUNCT_PATTERNS[rate_idx][1]
+    pats = PUNCT_PATTERNS[rate_idx][2:]
+    tail_idx = n_coded - 12 - ry * ((n_coded - 12) // ry)
+    types = [pats[i % rx] for i in range(m_info)] + list(TAIL_PATTERNS[tail_idx])
+    coded = sum(len(_PP_OUT[t]) for t in types)
+    assert coded == n_coded, (coded, n_coded, rate_idx)
+    return types
+
+
+def _encode_steps(bits: np.ndarray, types: List[int]) -> np.ndarray:
+    data = np.concatenate([np.asarray(bits, dtype=np.uint8), np.zeros(6, dtype=np.uint8)])
+    sr = 0
+    out: List[int] = []
+    for i, t in enumerate(types):
+        sr = ((sr << 1) | int(data[i])) & 0x7F
+        for j in _PP_OUT[t]:
+            out.append(_parity(sr & _GEN[j]))
+    return np.array(out, dtype=np.uint8)
+
+
+# --------------------------------------------------------------------------
+# SDC channel coding
+# --------------------------------------------------------------------------
+
+_SDC_RATE_4QAM = 4                # puncturing pattern index (rate 1/2)
+_SDC_RATE_16QAM = (2, 7)          # per level (rates 1/3 and 2/3)
+_SDC_T0 = {0: 13, 1: 21}          # bit interleaver parameter per interleaver index
+_QAM16 = np.array([0.9486832980505138, -0.31622776601683794, 0.31622776601683794, -0.9486832980505138])
+
+
+def _sdc_levels(n_cells: int, sdc_mode: int) -> List[Tuple[int, int, int]]:
+    """[(rate_idx, info_bits M_p, interleaver_idx)] for each level of the SDC code."""
+    n2 = 2 * n_cells
+    rates = (_SDC_RATE_4QAM,) if sdc_mode == 1 else _SDC_RATE_16QAM
+    seq = (1,) if sdc_mode == 1 else (0, 1)
+    out = []
+    for r, q in zip(rates, seq):
+        rx, ry = PUNCT_PATTERNS[r][0], PUNCT_PATTERNS[r][1]
+        out.append((r, rx * ((n2 - 12) // ry), q))
+    return out
+
+
+def sdc_block_bits(n_cells: int, sdc_mode: int) -> int:
+    """Number of SDC bits L per superframe for ``n_cells`` SDC cells."""
+    return sum(m for _, m, _ in _sdc_levels(n_cells, sdc_mode))
+
+
+def sdc_encode(bits: np.ndarray, sdc_mode: int, n_cells: int) -> np.ndarray:
+    """SDC block (L bits) -> ``n_cells`` unit-power cells (4-QAM if sdc_mode == 1 else 16-QAM)."""
+    levels = _sdc_levels(n_cells, sdc_mode)
+    bits = np.asarray(bits, dtype=np.uint8)
+    assert bits.size == sum(m for _, m, _ in levels)
+    scr = bits ^ prbs(bits.size)
+    n2 = 2 * n_cells
+    ys, pos = [], 0
+    for rate, m, q in levels:
+        coded = _encode_steps(scr[pos:pos + m], _steps_for(rate, m, n2))
+        pos += m
+        ys.append(coded[interleaver_table(n2, _SDC_T0[q])])
+    if sdc_mode == 1:
+        y = ys[0]
+        return ((1 - 2.0 * y[0::2]) * _SQ + 1j * (1 - 2.0 * y[1::2]) * _SQ).astype(np.complex64)
+    re = (ys[0][0::2].astype(int) << 1) | ys[1][0::2]
+    im = (ys[0][1::2].astype(int) << 1) | ys[1][1::2]
+    return (_QAM16[re] + 1j * _QAM16[im]).astype(np.complex64)
+
+
+@dataclass
+class SdcEntity:
+    type: int
+    version: int
+    body: np.ndarray                    # bits of the entity body (without the 12-bit header)
+
+
+@dataclass
+class SdcBlock:
+    crc_ok: bool
+    afs_index: int
+    entities: List[SdcEntity]
+    bits: np.ndarray                    # all L bits after descrambling
+
+
+def parse_sdc(bits: np.ndarray) -> SdcBlock:
+    """Check the CRC-16 of a descrambled SDC block and split it into data entities (clause 6.4)."""
+    b = np.asarray(bits, dtype=np.uint8)
+    n_bytes = (b.size - 20) // 8
+    useful = 20 + 8 * n_bytes
+    data_end = 4 + 8 * n_bytes
+    afs = int_from_bits(b[:4])
+    crc_in = np.concatenate([bits_from_int(afs, 8), b[4:data_end]])
+    ok = crc16(crc_in) == int_from_bits(b[data_end:useful])
+    ents: List[SdcEntity] = []
+    if ok:
+        pos = 4
+        while pos + 12 <= data_end:
+            length = int_from_bits(b[pos:pos + 7])
+            if length == 0:
+                break
+            version = int(b[pos + 7])
+            etype = int_from_bits(b[pos + 8:pos + 12])
+            nbits = 8 * length + 4
+            if pos + 12 + nbits > data_end:
+                break
+            ents.append(SdcEntity(etype, version, b[pos + 12:pos + 12 + nbits].copy()))
+            pos += 12 + nbits
+    return SdcBlock(crc_ok=ok, afs_index=afs, entities=ents, bits=b)
+
+
+def build_sdc_bits(n_bits: int, afs_index: int, entities: List[Tuple[int, int, np.ndarray]]) -> np.ndarray:
+    """Assemble an SDC block of ``n_bits`` from (type, version, body_bits) entities (for tests)."""
+    n_bytes = (n_bits - 20) // 8
+    data = []
+    for etype, ver, body in entities:
+        body = np.asarray(body, dtype=np.uint8)
+        assert (body.size - 4) % 8 == 0
+        data.append(np.concatenate([bits_from_int((body.size - 4) // 8, 7), [ver], bits_from_int(etype, 4), body]))
+    field = np.concatenate(data) if data else np.zeros(0, dtype=np.uint8)
+    field = np.concatenate([field, np.zeros(8 * n_bytes - field.size, dtype=np.uint8)])
+    assert field.size == 8 * n_bytes, "entities do not fit"
+    crc = crc16(np.concatenate([bits_from_int(afs_index, 8), field]))
+    out = np.concatenate([bits_from_int(afs_index, 4), field, bits_from_int(crc, 16)])
+    return np.concatenate([out, np.zeros(n_bits - out.size, dtype=np.uint8)]).astype(np.uint8)
+
+
+@dataclass
+class SdcResult:
+    block: SdcBlock
+    ber: float
+    margins: List[float]
+
+    @property
+    def crc_ok(self) -> bool:
+        return self.block.crc_ok
+
+
+def _llr_axis(x: np.ndarray, hard_y0: Optional[np.ndarray]) -> np.ndarray:
+    """Max-log soft values (positive favours 0) for one 16-QAM axis.
+
+    Level 0: y0 splits {idx 0,1} from {idx 2,3}.  Level 1 (``hard_y0`` known): y1 chooses within the pair.
+    """
+    d = (x[:, None] - _QAM16[None, :]) ** 2
+    if hard_y0 is None:
+        return np.minimum(d[:, 2], d[:, 3]) - np.minimum(d[:, 0], d[:, 1])
+    base = 2 * hard_y0.astype(int)
+    rows = np.arange(x.size)
+    return d[rows, base + 1] - d[rows, base]
+
+
+def sdc_decode(cells: np.ndarray, sdc_mode: int) -> SdcResult:
+    """Decode equalised SDC cells (unit power) into the SDC block."""
+    z = np.asarray(cells, dtype=np.complex128)
+    n_cells = z.size
+    n2 = 2 * n_cells
+    levels = _sdc_levels(n_cells, sdc_mode)
+    out_bits: List[np.ndarray] = []
+    margins: List[float] = []
+    bers: List[float] = []
+    y0_hard = None
+    for li, (rate, m, q) in enumerate(levels):
+        pi = interleaver_table(n2, _SDC_T0[q])
+        if sdc_mode == 1:
+            soft = np.empty(n2)
+            soft[0::2], soft[1::2] = z.real, z.imag
+        else:
+            soft = np.empty(n2)
+            h0 = None if li == 0 else y0_hard
+            soft[0::2] = _llr_axis(z.real, None if li == 0 else h0[0::2])
+            soft[1::2] = _llr_axis(z.imag, None if li == 0 else h0[1::2])
+        deint = np.empty_like(soft)
+        deint[pi] = soft
+        types = _steps_for(rate, m, n2)
+        bits, margin = viterbi_steps(depuncture(deint, types))
+        margins.append(margin)
+        out_bits.append(bits[:m])
+        recoded = _encode_steps(bits[:m], types)
+        bers.append(float(np.mean(recoded != (deint < 0).astype(np.uint8))))
+        if li == 0 and sdc_mode == 0:
+            y0_hard = recoded[pi]                    # interleaved level-0 bits, cell order
+    scr = np.concatenate(out_bits)
+    word = scr ^ prbs(scr.size)
+    return SdcResult(block=parse_sdc(word), ber=float(max(bers)), margins=margins)
+
+
+# --------------------------------------------------------------------------
+# SDC data entities (clause 6.4.3)
+# --------------------------------------------------------------------------
+
+_AUDIO_CODING = {0: "AAC", 1: "CELP", 2: "HVXC", 3: "xHE-AAC"}
+_AUDIO_MODE = {0: "mono", 1: "parametric stereo", 2: "stereo", 3: "reserved"}
+_AUDIO_RATE = {1: 12000, 3: 24000, 5: 48000}
+_AUDIO_RATE_XHE = {0: 9600, 1: 12000, 2: 16000, 3: 19200, 4: 24000, 5: 32000, 6: 38400, 7: 48000}
+_PROT_NAMES = ("A0/B0", "A1/B1", "A2/B2", "A3/B3")
+
+
+@dataclass
+class MuxDescription:
+    """Entity type 0: protection levels and stream lengths (bytes per 400 ms frame)."""
+
+    prot_a: int
+    prot_b: int
+    streams: List[Tuple[int, int]]          # (length part A, length part B) per stream
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(a + b for a, b in self.streams)
+
+
+@dataclass
+class AudioInfo:
+    """Entity type 9: audio coding description of one service."""
+
+    short_id: int
+    stream_id: int
+    coding_code: int
+    sbr: bool
+    mode_code: int
+    rate_code: int
+    text_flag: bool
+    enhancement: bool
+    coder_field: int
+    extra: bytes = b""
+
+    @property
+    def opus_extension(self) -> bool:
+        """AAC with the reserved sampling-rate code 7: Dream's non-standard Opus signalling."""
+        return self.coding_code == 0 and self.rate_code == 7
+
+    @property
+    def coding(self) -> str:
+        return "Opus (Dream ext.)" if self.opus_extension else _AUDIO_CODING.get(self.coding_code, "?")
+
+    @property
+    def mode(self) -> str:
+        return _AUDIO_MODE[self.mode_code]
+
+    @property
+    def sample_rate(self) -> Optional[int]:
+        if self.opus_extension:
+            return 48000
+        table = _AUDIO_RATE_XHE if self.coding_code == 3 else _AUDIO_RATE
+        return table.get(self.rate_code)
+
+    def describe(self) -> str:
+        rate = self.sample_rate
+        parts = [self.coding, self.mode, f"{rate / 1000:g} kHz" if rate else "rate ?"]
+        if self.sbr:
+            parts.append("SBR")
+        if self.text_flag:
+            parts.append("text")
+        return " · ".join(parts)
+
+
+@dataclass
+class SdcInfo:
+    """What the SDC has told us so far (merged over superframes)."""
+
+    afs_index: int = 0
+    mux: Optional[MuxDescription] = None
+    labels: Dict[int, str] = field(default_factory=dict)
+    audio: Dict[int, AudioInfo] = field(default_factory=dict)
+    utc: Optional[str] = None
+    other_types: List[int] = field(default_factory=list)
+
+
+def _bits_to_bytes(b: np.ndarray) -> bytes:
+    return bytes(np.packbits(np.concatenate([b, np.zeros((-b.size) % 8, np.uint8)])).tolist())
+
+
+def update_sdc_info(info: SdcInfo, block: SdcBlock) -> SdcInfo:
+    """Merge the entities of a CRC-valid SDC block into ``info``."""
+    from datetime import date, timedelta
+
+    info.afs_index = block.afs_index
+    seen_other: List[int] = []
+    for e in block.entities:
+        b = e.body
+        if e.type == 0 and b.size >= 4 + 24:
+            n = (b.size - 4) // 24
+            streams = [(int_from_bits(b[4 + 24 * i:16 + 24 * i]), int_from_bits(b[16 + 24 * i:28 + 24 * i]))
+                       for i in range(n)]
+            info.mux = MuxDescription(int_from_bits(b[0:2]), int_from_bits(b[2:4]), streams)
+        elif e.type == 1 and b.size >= 4:
+            sid = int_from_bits(b[0:2])
+            info.labels[sid] = _bits_to_bytes(b[4:]).decode("utf-8", errors="replace")
+        elif e.type == 9 and b.size >= 20:
+            sid = int_from_bits(b[0:2])
+            info.audio[sid] = AudioInfo(
+                short_id=sid, stream_id=int_from_bits(b[2:4]), coding_code=int_from_bits(b[4:6]),
+                sbr=bool(b[6]), mode_code=int_from_bits(b[7:9]), rate_code=int_from_bits(b[9:12]),
+                text_flag=bool(b[12]), enhancement=bool(b[13]), coder_field=int_from_bits(b[14:17]),
+                extra=_bits_to_bytes(b[20:]),
+            )
+        elif e.type == 8 and b.size >= 4 + 28:
+            mjd, hh, mm = int_from_bits(b[4:21]), int_from_bits(b[21:26]), int_from_bits(b[26:32])
+            try:
+                d = date(1858, 11, 17) + timedelta(days=mjd)
+                info.utc = f"{d.isoformat()} {hh:02d}:{mm:02d} UTC"
+            except OverflowError:
+                pass
+        else:
+            seen_other.append(e.type)
+    info.other_types = sorted(set(seen_other))
+    return info
+
+
+# --------------------------------------------------------------------------
+# MSC capacity (clause 7.3.1): consistency check against the SDC stream lengths
+# --------------------------------------------------------------------------
+
+# code-rate index per level for protection level (rows) -- equal error protection, part B only
+_MSC16_RATES = ((2, 7), (4, 9))                          # 16-QAM SM
+_MSC64_RATES = ((0, 4, 9), (2, 7, 10), (4, 9, 11), (7, 10, 12))   # 64-QAM SM
+
+
+def msc_info_bits(n_mux: int, msc_mode: int, prot_b: int) -> Optional[int]:
+    """Information bits per multiplex frame for equal error protection (no part A).
+
+    Only the standard-mapping modes (``msc_mode`` 3 = 16-QAM SM, 0 = 64-QAM SM) are covered.
+    """
+    if msc_mode == 3 and prot_b < len(_MSC16_RATES):
+        rates = _MSC16_RATES[prot_b]
+    elif msc_mode == 0 and prot_b < len(_MSC64_RATES):
+        rates = _MSC64_RATES[prot_b]
+    else:
+        return None
+    total = 0
+    for r in rates:
+        rx, ry = PUNCT_PATTERNS[r][0], PUNCT_PATTERNS[r][1]
+        total += rx * ((2 * n_mux - 12) // ry)
+    return total

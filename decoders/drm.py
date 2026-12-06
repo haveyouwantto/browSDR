@@ -1,10 +1,11 @@
-"""DRM30 (Digital Radio Mondiale, MF/HF) decoder -- stage 3: FAC decoding, SDC and MSC constellations.
+"""DRM30 (Digital Radio Mondiale, MF/HF) decoder -- stage 4: FAC + SDC decoding, MSC constellation.
 
 Locks onto a DRM signal centred in the channel, equalises it with the pilot
 cells, decodes the Fast Access Channel (CRC-checked channel parameters), identifies
-the MSC mode (signalled by the FAC and cross-checked blindly from the constellation)
-and shows the FAC, SDC and MSC constellations.  SDC/MSC channel decoding and audio
-are not implemented yet, so the audio output is silent.
+the MSC mode (signalled by the FAC and cross-checked blindly from the constellation),
+decodes the Service Description Channel (multiplex description, service labels, audio
+parameters) and shows the FAC, SDC and MSC constellations.  MSC channel decoding and
+audio are not implemented yet, so the audio output is silent.
 """
 
 from __future__ import annotations
@@ -146,6 +147,16 @@ class DRMDecoder(BaseDecoder):
                 ),
                 "tone": "info" if (info and rx.locked) else "neutral",
             },
+            self._label_badge(rx),
+            self._audio_badge(rx),
+            self._mux_badge(rx),
+            {
+                "id": "sdc_crc",
+                "type": "metric",
+                "label": "SDC CRC",
+                "value": f"{rx.sdc_ok}/{rx.sdc_total}" if rx.sdc_total else "--",
+                "unit": "",
+            },
             {
                 "id": "fac_crc",
                 "type": "metric",
@@ -239,3 +250,30 @@ class DRMDecoder(BaseDecoder):
         if rx.grid is not None:
             value += f" · N={rx.grid.n_mux}"
         return {"id": "msc_mode", "type": "badge", "label": "MSC", "value": value, "tone": tone}
+
+    @staticmethod
+    def _label_badge(rx: DrmReceiver) -> Dict[str, object]:
+        labels = rx.sdc_info.labels if rx.locked else {}
+        if not labels:
+            return {"id": "label", "type": "badge", "label": "Service", "value": "--", "tone": "neutral"}
+        text = " · ".join(f"{lab}" if len(labels) == 1 else f"{sid}: {lab}" for sid, lab in sorted(labels.items()))
+        return {"id": "label", "type": "badge", "label": "Service", "value": text.strip() or "(blank)", "tone": "ok"}
+
+    @staticmethod
+    def _audio_badge(rx: DrmReceiver) -> Dict[str, object]:
+        audio = rx.sdc_info.audio if rx.locked else {}
+        if not audio:
+            return {"id": "audio", "type": "badge", "label": "Audio", "value": "--", "tone": "neutral"}
+        au = audio[min(audio)]
+        tone = "warn" if au.opus_extension else "info"       # not decodable with a standard DRM audio decoder
+        return {"id": "audio", "type": "badge", "label": "Audio", "value": au.describe(), "tone": tone}
+
+    @staticmethod
+    def _mux_badge(rx: DrmReceiver) -> Dict[str, object]:
+        mux = rx.sdc_info.mux if rx.locked else None
+        if mux is None:
+            return {"id": "mux", "type": "badge", "label": "Multiplex", "value": "--", "tone": "neutral"}
+        kbps = mux.total_bytes * 8 / 0.4 / 1000.0
+        parts = [f"{len(mux.streams)} stream{'s' if len(mux.streams) != 1 else ''}",
+                 f"PL A{mux.prot_a}/B{mux.prot_b}", f"{kbps:.1f} kbit/s"]
+        return {"id": "mux", "type": "badge", "label": "Multiplex", "value": " · ".join(parts), "tone": "info"}
