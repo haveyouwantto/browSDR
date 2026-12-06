@@ -1,9 +1,10 @@
-"""DRM30 (Digital Radio Mondiale, MF/HF) decoder -- stage 2: FAC decoding + SDC constellation.
+"""DRM30 (Digital Radio Mondiale, MF/HF) decoder -- stage 3: FAC decoding, SDC and MSC constellations.
 
 Locks onto a DRM signal centred in the channel, equalises it with the pilot
-cells, decodes the Fast Access Channel (CRC-checked channel parameters) and
-shows the FAC and SDC constellations.  SDC/MSC decoding and audio are not
-implemented yet, so the audio output is silent.
+cells, decodes the Fast Access Channel (CRC-checked channel parameters), identifies
+the MSC mode (signalled by the FAC and cross-checked blindly from the constellation)
+and shows the FAC, SDC and MSC constellations.  SDC/MSC channel decoding and audio
+are not implemented yet, so the audio output is silent.
 """
 
 from __future__ import annotations
@@ -18,8 +19,8 @@ from .base import BaseDecoder, DecoderContext
 from .common import LinearResampler
 from .drm_ofdm import FW, DrmReceiver
 
-# Fixed decision regions: both constellations are normalised to unit average
-# power, so a constant scale keeps every cell inside the same drawn box.
+# Fixed decision regions: every constellation is equalised to unit average power,
+# so one constant scale per QAM order keeps the cells inside the same drawn box.
 _QAM4_S = 1.0 / math.sqrt(2.0)
 _QAM4_REF: List[List[float]] = [
     [-_QAM4_S, -_QAM4_S],
@@ -34,6 +35,23 @@ _QAM16_REF: List[List[float]] = [
     [i * _QAM16_S, q * _QAM16_S] for i in (-3, -1, 1, 3) for q in (-3, -1, 1, 3)
 ]
 _QAM16_SCALE = 1.55                       # outer ring |z| = 1.342
+
+_QAM64_S = 1.0 / math.sqrt(42.0)          # DRM 64-QAM: {1, 3, 5, 7}/sqrt(42) per axis
+_QAM64_REF: List[List[float]] = [
+    [i * _QAM64_S, q * _QAM64_S]
+    for i in (-7, -5, -3, -1, 1, 3, 5, 7)
+    for q in (-7, -5, -3, -1, 1, 3, 5, 7)
+]
+_QAM64_SCALE = 1.75                       # outer corner |z| = 1.527
+
+
+def _qam_grid(name: Optional[str]) -> Tuple[List[List[float]], float]:
+    """Reference points and full-scale magnitude for a QAM order name."""
+    if name == "4-QAM":
+        return _QAM4_REF, _QAM4_SCALE
+    if name == "64-QAM":
+        return _QAM64_REF, _QAM64_SCALE
+    return _QAM16_REF, _QAM16_SCALE
 
 
 class DRMDecoder(BaseDecoder):
@@ -61,12 +79,14 @@ class DRMDecoder(BaseDecoder):
         self.rx = DrmReceiver(in_rate=ctx.ch_rate, so_hint=so_hint)
         self._fac: np.ndarray = np.zeros(0, dtype=np.complex64)
         self._sdc: np.ndarray = np.zeros(0, dtype=np.complex64)
+        self._msc: np.ndarray = np.zeros(0, dtype=np.complex64)
 
     def reset(self) -> None:
         super().reset()
         self.rx.reset()
         self._fac = np.zeros(0, dtype=np.complex64)
         self._sdc = np.zeros(0, dtype=np.complex64)
+        self._msc = np.zeros(0, dtype=np.complex64)
 
     def process(
         self, y: np.ndarray, capture_diag: bool = False
@@ -77,9 +97,12 @@ class DRMDecoder(BaseDecoder):
             self._fac = frame.cells
             if frame.sdc_cells is not None:
                 self._sdc = frame.sdc_cells
+            if frame.msc_cells is not None:
+                self._msc = frame.msc_cells
         if not self.rx.locked:
             self._fac = np.zeros(0, dtype=np.complex64)
             self._sdc = np.zeros(0, dtype=np.complex64)
+            self._msc = np.zeros(0, dtype=np.complex64)
         # no audio decoder yet: keep the audio path alive with silence of the right length
         audio = self._audio_chain(np.zeros(y.size, dtype=np.float32), apply_lpf=False)
         if not capture_diag:
@@ -104,13 +127,7 @@ class DRMDecoder(BaseDecoder):
                 "value": f"RM {rx.mode_name} · {rx.so_hz / 1000:.1f} kHz" if rx.locked else "--",
                 "tone": "info" if rx.locked else "neutral",
             },
-            {
-                "id": "msc",
-                "type": "badge",
-                "label": "MSC",
-                "value": info.msc_name if (info and rx.locked) else "--",
-                "tone": "info" if (info and rx.locked) else "neutral",
-            },
+            self._msc_badge(rx, info),
             {
                 "id": "sdc_mode",
                 "type": "badge",
@@ -151,6 +168,13 @@ class DRMDecoder(BaseDecoder):
                 "unit": "dB" if rx.sdc_mer_db is not None else "",
             },
             {
+                "id": "msc_mer",
+                "type": "metric",
+                "label": "MSC MER",
+                "value": f"{rx.msc_mer_db:.1f}" if rx.msc_mer_db is not None else "--",
+                "unit": "dB" if rx.msc_mer_db is not None else "",
+            },
+            {
                 "id": "offset",
                 "type": "metric",
                 "label": "Offset",
@@ -171,15 +195,26 @@ class DRMDecoder(BaseDecoder):
         )
         fac_w["id"] = "fac"
         widgets.append(fac_w)
-        sdc16 = bool(info and info.sdc_mode == 0)
+
         sdc_label = f"SDC cells ({info.sdc_name})" if info else "SDC cells"
+        sdc_ref, sdc_scale = _qam_grid("4-QAM" if (info and info.sdc_mode == 1) else "16-QAM")
         sdc_w = self.build_constellation(
-            self._sdc, label=sdc_label, max_pts=420,
-            scale=_QAM16_SCALE if sdc16 else _QAM4_SCALE,
-            ref=_QAM16_REF if sdc16 else _QAM4_REF,
+            self._sdc, label=sdc_label, max_pts=420, scale=sdc_scale, ref=sdc_ref,
         )
         sdc_w["id"] = "sdc"
         widgets.append(sdc_w)
+
+        msc_name = rx.msc_detected or (
+            "16-QAM" if (info and info.msc_mode == 3) else "64-QAM"
+        )
+        msc_ref, msc_scale = _qam_grid(msc_name)
+        msc_label = f"MSC cells ({rx.msc_detected})" if (rx.msc_detected and self._msc.size) else "MSC cells"
+        msc_w = self.build_constellation(
+            self._msc, label=msc_label, max_pts=2000, scale=msc_scale, ref=msc_ref,
+        )
+        msc_w["id"] = "msc"
+        widgets.append(msc_w)
+
         widgets.append(
             self.build_spectrum(
                 y, self.ch_rate, -0.5 * self.bw * 1.2, 0.5 * self.bw * 1.2,
@@ -187,3 +222,20 @@ class DRMDecoder(BaseDecoder):
             )
         )
         return audio, widgets
+
+    @staticmethod
+    def _msc_badge(rx: DrmReceiver, info) -> Dict[str, object]:
+        """MSC mode as signalled by the FAC, flagged when the constellation disagrees."""
+        if not (info and rx.locked):
+            return {"id": "msc_mode", "type": "badge", "label": "MSC", "value": "--", "tone": "neutral"}
+        signalled = "16-QAM" if info.msc_mode == 3 else "64-QAM"
+        value, tone = info.msc_name, "info"
+        det = rx.msc_detected
+        if det is not None:
+            if det == signalled:
+                value, tone = f"{info.msc_name} ✓", "ok"
+            else:
+                value, tone = f"{info.msc_name} ≠ {det}", "warn"
+        if rx.grid is not None:
+            value += f" · N={rx.grid.n_mux}"
+        return {"id": "msc_mode", "type": "badge", "label": "MSC", "value": value, "tone": tone}

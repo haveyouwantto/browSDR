@@ -179,6 +179,23 @@ class ModeGrid:
                 [i for i in range(self.nk) if i not in pil | fac | unused], dtype=np.int64
             )
         self.n_sdc = int(sum(v.size for v in self.sdc_idx.values()))
+        # MSC cells per position of the frame in the superframe (0 = first frame, which
+        # also carries the SDC): everything that is not a reference, FAC, SDC or unused cell
+        self.msc_idx: List[Dict[int, np.ndarray]] = []
+        for pos in range(3):
+            per_sym: Dict[int, np.ndarray] = {}
+            for s in range(nsym):
+                taken = set(self.scat_idx[s].tolist())
+                taken |= {c - self.kmin for ss, c in spec["fac"] if ss == s}
+                taken |= {i for i, kk in enumerate(self.k) if kk == 0 or (mode == "A" and abs(kk) == 1)}
+                if pos == 0 and s in self.sdc_idx:
+                    taken |= set(self.sdc_idx[s].tolist())
+                per_sym[s] = np.array([i for i in range(self.nk) if i not in taken], dtype=np.int64)
+            self.msc_idx.append(per_sym)
+        self.n_msc_frame = [int(sum(v.size for v in d.values())) for d in self.msc_idx]
+        total = sum(self.n_msc_frame)
+        self.n_mux = total // 3                  # useful MSC cells per multiplex frame (N_MUX)
+        self.n_dummy = total - 3 * self.n_mux    # unused cells at the end of the superframe
         # FAC cells in transmission order, grouped by symbol
         self.fac_syms = sorted({s for s, _ in spec["fac"]})
         self.fac_by_sym: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
@@ -390,6 +407,55 @@ def acquire(
 # --------------------------------------------------------------------------
 
 
+def _ideal_levels(name: str) -> np.ndarray:
+    return {
+        "4-QAM": np.array([-1.0, 1.0]) / math.sqrt(2.0),
+        "16-QAM": np.array([-3.0, -1.0, 1.0, 3.0]) / math.sqrt(10.0),
+        "64-QAM": np.array([-7.0, -5.0, -3.0, -1.0, 1.0, 3.0, 5.0, 7.0]) / math.sqrt(42.0),
+    }[name]
+
+
+def constellation_mer(cells: np.ndarray, name: str) -> float:
+    """MER (dB) of unit-power cells against the nearest point of a square QAM grid."""
+    lv = _ideal_levels(name)
+    c = np.asarray(cells)
+    dec = lv[np.abs(c.real[:, None] - lv[None, :]).argmin(1)] + 1j * lv[
+        np.abs(c.imag[:, None] - lv[None, :]).argmin(1)
+    ]
+    err = float(np.mean(np.abs(c - dec) ** 2))
+    return 10.0 * math.log10(1.0 / max(err, 1e-9))
+
+
+def identify_constellation(cells: np.ndarray, max_cells: int = 1500) -> Tuple[Optional[str], Dict[str, float]]:
+    """Blind classification of equalised unit-power cells as 4-, 16- or 64-QAM.
+
+    Compares the best-case mean log-likelihood of each square grid under a
+    Gaussian noise model (variance fitted per grid), which penalises the finer
+    grid's tendency to "explain" noise.  The three 64-QAM mappings of the
+    standard (SM, HMsym, HMmix) share one point grid, so they cannot be told
+    apart here; the FAC signals which one is used.
+    Returns (best name or None, {name: mean log-likelihood}).
+    """
+    c = np.asarray(cells, dtype=np.complex128)
+    c = c[np.isfinite(c)]
+    if c.size < 64:
+        return None, {}
+    if c.size > max_cells:
+        c = c[np.linspace(0, c.size - 1, max_cells).astype(int)]
+    c = c / math.sqrt(float(np.mean(np.abs(c) ** 2)) + 1e-18)
+    scores: Dict[str, float] = {}
+    for name in ("4-QAM", "16-QAM", "64-QAM"):
+        lv = _ideal_levels(name)
+        pts = (lv[:, None] + 1j * lv[None, :]).ravel()
+        d2 = np.abs(c[:, None] - pts[None, :]) ** 2          # (n, M)
+        best = -1e18
+        for var in np.geomspace(1e-5, 0.6, 28):
+            ll = np.log(np.exp(-d2 / var).mean(axis=1) + 1e-300) - math.log(math.pi * var)
+            best = max(best, float(ll.mean()))
+        scores[name] = best
+    return max(scores, key=scores.get), scores
+
+
 @dataclass
 class FacFrame:
     """One transmission frame: equalised FAC cells, their decoding, and (once per
@@ -404,6 +470,8 @@ class FacFrame:
     frame_pos: Optional[int] = None            # 0..2 position in the superframe (None = unknown)
     sdc_cells: Optional[np.ndarray] = None     # complex64, only on the first frame of a superframe
     sdc_mer_db: Optional[float] = None
+    msc_cells: Optional[np.ndarray] = None     # complex64, this frame's MSC cells (dummies removed)
+    msc_mer_db: Optional[float] = None         # vs the grid signalled by the FAC
 
 
 def _sdc_mer(cells: np.ndarray, sdc_mode: int) -> float:
@@ -453,6 +521,10 @@ class DrmReceiver:
         self.fac_ok = 0
         self.fac_total = 0
         self.sdc_mer_db: Optional[float] = None
+        self.msc_mer_db: Optional[float] = None
+        self.msc_detected: Optional[str] = None       # blind classification of the MSC grid
+        self.msc_scores: Dict[str, float] = {}
+        self._msc_recent: List[np.ndarray] = []
         self._forced_so: Optional[int] = None
         self._so_mismatch = 0
 
@@ -481,7 +553,8 @@ class DrmReceiver:
         self._sym_count = 0
         self._prev_fp: Optional[np.ndarray] = None
         self._fac_acc: Dict[int, np.ndarray] = {}
-        self._sdc_buf: Dict[int, Dict[int, np.ndarray]] = {}
+        self._eq_buf: Dict[int, Dict[int, np.ndarray]] = {}
+        self._fac_done: Dict[int, Tuple[np.ndarray, "drm_fec.FacResult", float]] = {}
         self._sf_offset: Optional[int] = None
         self._sdc_mode: Optional[int] = None
         self._frame_no = 0
@@ -658,66 +731,96 @@ class DrmReceiver:
         return np.interp(grid_i, uk, hh.real) + 1j * np.interp(grid_i, uk, hh.imag)
 
     def _equalise(self, e: int) -> Optional[FacFrame]:
+        """Equalise symbol counter ``e``; return a finished frame after its last symbol."""
         g = self.grid
         rec = self._hist[e]
         s = rec["s"]
-        need_sdc = s in g.sdc_idx
-        if s not in g.fac_by_sym and not need_sdc:
-            return None
         h = self._channel(e)
-        if need_sdc:
-            idx = g.sdc_idx[s]
-            self._sdc_buf.setdefault(self._frame_no, {})[s] = rec["x"][idx] / h[idx]
-        if s not in g.fac_by_sym:
+        xe = rec["x"] / h
+        fno = self._frame_no
+        self._eq_buf.setdefault(fno, {})[s] = xe
+        if s in g.fac_by_sym:
+            cars, order = g.fac_by_sym[s]
+            acc = self._fac_acc.setdefault(fno, np.full(FAC_CELLS, np.nan + 0j))
+            acc[order] = xe[cars]
+        if s == g.fac_syms[-1]:
+            self._decode_fac(fno)
+        if s != g.nsym - 1:
             return None
-        cars, order = g.fac_by_sym[s]
-        z = rec["x"][cars] / h[cars]
-        acc = self._fac_acc.setdefault(self._frame_no, np.full(FAC_CELLS, np.nan + 0j))
-        acc[order] = z
-        if s != g.fac_syms[-1]:
-            return None
-        fidx = self._frame_no
-        cells = self._fac_acc.pop(fidx)
-        sdc_parts = self._sdc_buf.pop(fidx, {})
-        self._frame_no += 1
-        self._fac_acc = {k: v for k, v in self._fac_acc.items() if k >= self._frame_no - 2}
-        self._sdc_buf = {k: v for k, v in self._sdc_buf.items() if k >= self._frame_no - 2}
-        if np.isnan(cells).any():
-            return None
+        return self._finish_frame(fno)
+
+    def _decode_fac(self, fno: int) -> None:
+        g = self.grid
+        cells = self._fac_acc.get(fno)
+        if cells is None or np.isnan(cells).any():
+            return
         dec = (np.sign(cells.real) + 1j * np.sign(cells.imag)) / SQRT2
         err = float(np.mean(np.abs(cells - dec) ** 2))
         mer = 10.0 * math.log10(1.0 / max(err, 1e-9))
         self.fac_mer_db = mer
-        self.frames += 1
-
-        # ---- FAC channel decoding ------------------------------------------
         res = drm_fec.fac_decode(cells)
         self.fac_total += 1
-        if res.crc_ok:
-            self.fac_ok += 1
-            self.fac_info = res.info
-            self._sf_offset = (res.info.frame_in_superframe - fidx) % 3
-            self._sdc_mode = res.info.sdc_mode
-            if res.info.spectrum_occupancy != g.so:
-                self._so_mismatch += 1
-                if self._so_mismatch >= 2 and res.info.spectrum_occupancy in valid_spectrum_occupancies(g.mode):
-                    self._forced_so = res.info.spectrum_occupancy      # re-acquire with the signalled SO
-                    self._drop_lock()
-            else:
-                self._so_mismatch = 0
-        frame_pos = None if self._sf_offset is None else (fidx + self._sf_offset) % 3
+        self._fac_done[fno] = (cells, res, mer)
+        if not res.crc_ok:
+            return
+        self.fac_ok += 1
+        self.fac_info = res.info
+        self._sf_offset = (res.info.frame_in_superframe - fno) % 3
+        self._sdc_mode = res.info.sdc_mode
+        if res.info.spectrum_occupancy != g.so:
+            self._so_mismatch += 1
+            if self._so_mismatch >= 2 and res.info.spectrum_occupancy in valid_spectrum_occupancies(g.mode):
+                self._forced_so = res.info.spectrum_occupancy      # re-acquire with the signalled SO
+                self._drop_lock()
+        else:
+            self._so_mismatch = 0
 
-        sdc_cells = None
-        sdc_mer = None
-        if frame_pos == 0 and all(sy in sdc_parts for sy in g.sdc_syms):
-            sdc_cells = np.concatenate([sdc_parts[sy] for sy in g.sdc_syms]).astype(np.complex64)
+    def _finish_frame(self, fno: int) -> Optional[FacFrame]:
+        g = self.grid
+        buf = self._eq_buf.pop(fno, {})
+        self._fac_acc.pop(fno, None)
+        done = self._fac_done.pop(fno, None)
+        self._frame_no += 1
+        self._eq_buf = {k: v for k, v in self._eq_buf.items() if k >= self._frame_no - 2}
+        self._fac_acc = {k: v for k, v in self._fac_acc.items() if k >= self._frame_no - 2}
+        self._fac_done = {k: v for k, v in self._fac_done.items() if k >= self._frame_no - 2}
+        if done is None or len(buf) < g.nsym or not self.locked:
+            return None
+        cells, res, mer = done
+        self.frames += 1
+        frame_pos = None if self._sf_offset is None else (fno + self._sf_offset) % 3
+
+        sdc_cells = sdc_mer = None
+        if frame_pos == 0:
+            sdc_cells = np.concatenate([buf[sy][g.sdc_idx[sy]] for sy in g.sdc_syms]).astype(np.complex64)
             if self._sdc_mode is not None:
                 sdc_mer = _sdc_mer(sdc_cells, self._sdc_mode)
                 self.sdc_mer_db = sdc_mer
+
+        msc_cells = msc_mer = None
+        if frame_pos is not None:
+            msc_cells = np.concatenate([buf[sy][g.msc_idx[frame_pos][sy]] for sy in range(g.nsym)])
+            if frame_pos == 2 and g.n_dummy:
+                msc_cells = msc_cells[: msc_cells.size - g.n_dummy]
+            msc_cells = msc_cells.astype(np.complex64)
+            if self.fac_info is not None:
+                msc_mer = constellation_mer(msc_cells, "16-QAM" if self.fac_info.msc_mode == 3 else "64-QAM")
+                self.msc_mer_db = msc_mer
+            self._update_msc_identity(msc_cells)
         return FacFrame(
             index=self.frames, cells=cells.astype(np.complex64), mer_db=mer, crc_ok=res.crc_ok,
             info=res.info, ber=res.ber, frame_pos=frame_pos, sdc_cells=sdc_cells, sdc_mer_db=sdc_mer,
+            msc_cells=msc_cells, msc_mer_db=msc_mer,
         )
+
+    def _update_msc_identity(self, cells: np.ndarray) -> None:
+        """Blind constellation class from the most recent ~3 frames of MSC cells."""
+        self._msc_recent.append(cells)
+        del self._msc_recent[:-3]
+        if self.frames % 3 == 0 or self.msc_detected is None:
+            name, scores = identify_constellation(np.concatenate(self._msc_recent))
+            if name is not None:
+                self.msc_detected, self.msc_scores = name, scores
 
     def _drop_lock(self) -> None:
         self.locked = False
