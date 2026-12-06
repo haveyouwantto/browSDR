@@ -1,0 +1,642 @@
+"""DRM30 (ETSI ES 201 980) OFDM receiver core: sync, channel estimation, FAC cells.
+
+Stage 1 of a DRM decoder.  Pure DSP, no channel decoding yet: the receiver locks
+to a DRM signal, equalises it with the pilot cells and hands out the 65 FAC
+cells of every transmission frame as complex 4-QAM symbols (ideally the four
+points (+-1 +-j)/sqrt(2)).
+
+Pipeline (all at a fixed working rate ``FW`` = 24 kHz, twice the DRM clock)::
+
+    IQ at channel rate -> FracResampler -> acquisition (CP correlation,
+    integer carrier offset from frequency pilots, frame start from time
+    pilots, spectrum occupancy from the carrier edges) -> per-symbol tracking
+    (FFT, timing ramp in the frequency domain, CFO loop on frequency pilots,
+    window slip) -> channel estimate from scattered gain references
+    (linear in time, then in frequency) -> FAC cells
+
+Conventions: carrier ``k`` sits at ``k * FW / N`` Hz around the reference
+frequency (``k = 0``, unused); the receiver expects the DRM channel centred on
+0 Hz of the complex baseband it is given (within about +-3 kHz).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+from . import drm_tables as T
+
+#: working sample rate (Hz); an integer multiple (2x) of the DRM clock 12 kHz
+FW = 24000.0
+OS = 2
+
+SQRT2 = math.sqrt(2.0)
+FAC_CELLS = 65
+
+# --------------------------------------------------------------------------
+# Resampler
+# --------------------------------------------------------------------------
+
+
+class FracResampler:
+    """Streaming windowed-sinc resampler for complex baseband (any ratio)."""
+
+    def __init__(self, in_rate: float, out_rate: float, taps: int = 32, beta: float = 8.0):
+        self.in_rate = float(in_rate)
+        self.out_rate = float(out_rate)
+        self.ratio = self.in_rate / self.out_rate       # input samples per output sample
+        self.L = int(taps)
+        self.half = self.L // 2
+        self.cut = min(1.0, 1.0 / self.ratio) * 0.94
+        self.beta = float(beta)
+        self._i0_beta = float(np.i0(beta))
+        self.reset()
+
+    def reset(self) -> None:
+        self._buf = np.zeros(self.L, dtype=np.complex64)
+        self._pos = float(self.half)
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        x = np.asarray(x, dtype=np.complex64)
+        if abs(self.ratio - 1.0) < 1e-9:
+            return x
+        if x.size == 0:
+            return np.zeros(0, dtype=np.complex64)
+        buf = np.concatenate([self._buf, x])
+        last = buf.size - 1 - self.half
+        if last < self._pos:
+            self._buf = buf
+            return np.zeros(0, dtype=np.complex64)
+        n_out = int((last - self._pos) // self.ratio) + 1
+        p = self._pos + np.arange(n_out, dtype=np.float64) * self.ratio
+        i0 = np.floor(p).astype(np.int64)
+        f = p - i0
+        j = np.arange(-self.half + 1, self.half + 1)
+        t = j[None, :] - f[:, None]
+        arg = np.clip(1.0 - (t / self.half) ** 2, 0.0, None)
+        win = np.i0(self.beta * np.sqrt(arg)) / self._i0_beta
+        h = (self.cut * np.sinc(self.cut * t) * win).astype(np.float32)
+        y = np.einsum("nl,nl->n", buf[i0[:, None] + j[None, :]], h)
+        p_next = p[-1] + self.ratio
+        drop = max(0, int(math.floor(p_next)) - self.half)
+        self._buf = buf[drop:]
+        self._pos = p_next - drop
+        return y.astype(np.complex64)
+
+
+# --------------------------------------------------------------------------
+# Mode grid: carrier map, pilots, FAC cells
+# --------------------------------------------------------------------------
+
+
+def valid_spectrum_occupancies(mode: str) -> List[int]:
+    col = "ABCD".index(mode)
+    return [
+        so
+        for so in range(6)
+        if not (T.CARRIER_KMIN[so][col] == 0 and T.CARRIER_KMAX[so][col] == 0)
+    ]
+
+
+class ModeGrid:
+    """Time-frequency structure of one transmission frame (robustness mode + SO)."""
+
+    def __init__(self, mode: str, so: int):
+        if mode not in T.MODES:
+            raise ValueError(f"unknown robustness mode {mode!r}")
+        tu12, tg12, nsym = T.MODE_TIMING[mode]
+        col = "ABCD".index(mode)
+        kmin, kmax = T.CARRIER_KMIN[so][col], T.CARRIER_KMAX[so][col]
+        if kmin == 0 and kmax == 0:
+            raise ValueError(f"mode {mode} has no spectrum occupancy {so}")
+        self.mode = mode
+        self.so = int(so)
+        self.N = tu12 * OS
+        self.Tg = tg12 * OS
+        self.Ts = self.N + self.Tg
+        self.nsym = nsym
+        self.kmin, self.kmax = int(kmin), int(kmax)
+        self.k = np.arange(self.kmin, self.kmax + 1)
+        self.nk = self.k.size
+        self.spacing = FW / self.N
+        spec = T.MODES[mode]
+        self._spec = spec
+        self.x, self.y, self.k0 = spec["const"]
+        boosted = set(spec["gain"][so])
+
+        self.scat_idx: List[np.ndarray] = []      # per symbol: indices into self.k
+        self.scat_val: List[np.ndarray] = []
+        self.lat_rows: List[Tuple[np.ndarray, np.ndarray]] = []
+        self.freq_idx = np.array([c - self.kmin for c, _ in spec["freq"]], dtype=np.int64)
+        if (self.freq_idx < 0).any() or (self.freq_idx >= self.nk).any():
+            raise ValueError("frequency references outside the occupied carriers")
+        self.freq_val: List[np.ndarray] = []
+        tps = [(c, ph) for c, ph in spec["time"] if self.kmin <= c <= self.kmax]
+        self.time_idx = np.array([c - self.kmin for c, _ in tps], dtype=np.int64)
+        self.time_val = np.array(
+            [SQRT2 * np.exp(2j * np.pi * ph / 1024.0) for _, ph in tps],
+            dtype=np.complex128,
+        )
+
+        for s in range(nsym):
+            kk, vv = self._scattered(s, boosted)
+            self.scat_idx.append(kk - self.kmin)
+            self.scat_val.append(vv)
+            self.freq_val.append(self._freq_values(s))
+        # the standard gives frequency/time references precedence over gain references
+        for s in range(nsym):
+            ks = {int(c): v for c, v in zip(self.scat_idx[s], self.scat_val[s])}
+            if s == 0:
+                for c, v in zip(self.time_idx, self.time_val):
+                    ks[int(c)] = complex(v)
+            for c, v in zip(self.freq_idx, self.freq_val[s]):
+                ks[int(c)] = complex(v)
+            keys = sorted(ks)
+            self.scat_idx[s] = np.array(keys, dtype=np.int64)
+            self.scat_val[s] = np.array([ks[c] for c in keys], dtype=np.complex128)
+
+        # lattice carriers per row n (= s mod y): used for time interpolation
+        self.row_idx: List[np.ndarray] = []
+        for n in range(self.y):
+            base = self.k0 + self.x * n
+            lo = math.ceil((self.kmin - base) / (self.x * self.y))
+            hi = math.floor((self.kmax - base) / (self.x * self.y))
+            ks = np.array([base + self.x * self.y * p for p in range(lo, hi + 1)])
+            self.row_idx.append(ks - self.kmin)
+        # FAC cells in transmission order, grouped by symbol
+        self.fac_syms = sorted({s for s, _ in spec["fac"]})
+        self.fac_by_sym: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+        for s in self.fac_syms:
+            order = [i for i, (ss, _) in enumerate(spec["fac"]) if ss == s]
+            cars = [spec["fac"][i][1] - self.kmin for i in order]
+            self.fac_by_sym[s] = (np.array(cars, dtype=np.int64), np.array(order, dtype=np.int64))
+
+    def _scattered(self, s: int, boosted) -> Tuple[np.ndarray, np.ndarray]:
+        spec = self._spec
+        x, y, k0 = self.x, self.y, self.k0
+        n, m = s % y, s // y
+        base = k0 + x * n
+        lo = math.ceil((self.kmin - base) / (x * y))
+        hi = math.floor((self.kmax - base) / (x * y))
+        ks, vs = [], []
+        for p in range(lo, hi + 1):
+            k = base + x * y * p
+            phase = (
+                4 * spec["Z"][n][m] + p * spec["W"][n][m] + p * p * (1 + s) * spec["Q"]
+            ) % 1024
+            amp = 2.0 if k in boosted else SQRT2
+            ks.append(k)
+            vs.append(amp * np.exp(2j * np.pi * phase / 1024.0))
+        return np.array(ks, dtype=np.int64), np.array(vs, dtype=np.complex128)
+
+    def _freq_values(self, s: int) -> np.ndarray:
+        out = []
+        for i, (_, ph) in enumerate(self._spec["freq"]):
+            if self.mode == "D" and i != len(self._spec["freq"]) - 1 and (s % 2) == 1:
+                ph = (ph + 512) % 1024
+            out.append(SQRT2 * np.exp(2j * np.pi * ph / 1024.0))
+        return np.array(out, dtype=np.complex128)
+
+
+# --------------------------------------------------------------------------
+# Acquisition
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Acquisition:
+    mode: str
+    so: int
+    f_total: float          # carrier offset to remove (Hz)
+    w0: int                 # window start (index into the acquisition buffer) of a symbol 0
+    tau: float              # channel delay estimate relative to the FFT window (samples)
+    delta: int              # intended FFT window offset into the cyclic prefix (samples)
+    cp_metric: float
+    pilot_metric: float
+    frame_metric: float
+    so_edge_db: float
+    scores: Dict[str, float] = field(default_factory=dict)
+
+
+def _cp_scan(x: np.ndarray, tu: int, tg: int) -> Optional[Tuple[float, int, complex, np.ndarray]]:
+    ts = tu + tg
+    n = x.size
+    if n < tu + 12 * ts:
+        return None
+    a = x[tu:]
+    b = x[:-tu]
+    c = a * np.conj(b)
+    e = 0.5 * (a.real ** 2 + a.imag ** 2 + b.real ** 2 + b.imag ** 2)
+    cs = np.concatenate([[0.0], np.cumsum(c)])
+    es = np.concatenate([[0.0], np.cumsum(e)])
+    m = c.size - tg + 1
+    g = cs[tg:tg + m] - cs[:m]
+    en = es[tg:tg + m] - es[:m]
+    kk = m // ts
+    if kk < 8:
+        return None
+    gs = g[: kk * ts].reshape(kk, ts).sum(axis=0)
+    ens = en[: kk * ts].reshape(kk, ts).sum(axis=0)
+    rho = np.abs(gs) / (ens + 1e-18)
+    tau = int(np.argmax(rho))
+    return float(rho[tau]), tau, complex(gs[tau]), rho
+
+
+def _symbol_ffts(x: np.ndarray, w_first: int, ts: int, n: int, count: int) -> np.ndarray:
+    idx = w_first + ts * np.arange(count)[:, None] + np.arange(n)[None, :]
+    return np.fft.fft(x[idx], axis=1)
+
+
+def detect_spectrum_occupancy(
+    mode: str, power: np.ndarray, n: int
+) -> Tuple[Optional[int], float]:
+    """Pick the spectrum occupancy whose carrier edges best match ``power`` (per FFT bin)."""
+    best, best_score = None, -1e9
+    col = "ABCD".index(mode)
+    eps = 1e-18
+    for so in valid_spectrum_occupancies(mode):
+        kmin, kmax = T.CARRIER_KMIN[so][col], T.CARRIER_KMAX[so][col]
+        lo_in = power[np.arange(kmin + 1, kmin + 5) % n].mean()
+        lo_out = power[np.arange(kmin - 8, kmin - 2) % n].mean()
+        hi_in = power[np.arange(kmax - 4, kmax) % n].mean()
+        hi_out = power[np.arange(kmax + 3, kmax + 9) % n].mean()
+        score = min(10 * math.log10((lo_in + eps) / (lo_out + eps)),
+                    10 * math.log10((hi_in + eps) / (hi_out + eps)))
+        if score > best_score:
+            best, best_score = so, score
+    return best, best_score
+
+
+def acquire(
+    x: np.ndarray,
+    so_hint: Optional[int] = None,
+    modes: Tuple[str, ...] = ("A", "B", "C", "D"),
+    max_offset_hz: float = 3000.0,
+) -> Optional[Acquisition]:
+    """Find robustness mode, carrier offset, symbol timing and frame start in ``x`` (FW rate)."""
+    x = np.asarray(x, dtype=np.complex128)
+    if x.size < 2000:
+        return None
+    scores: Dict[str, float] = {}
+    best = None
+    for mode in modes:
+        tu12, tg12, _ = T.MODE_TIMING[mode]
+        res = _cp_scan(x, tu12 * OS, tg12 * OS)
+        if res is None:
+            continue
+        rho_max, tau, g, rho = res
+        scores[mode] = rho_max
+        if best is None or rho_max > best[0]:
+            best = (rho_max, mode, tau, g, rho)
+    if best is None:
+        return None
+    rho_max, mode, tau, g, rho = best
+    floor = float(np.median(rho))
+    if rho_max < 0.12 or rho_max < 2.5 * floor:
+        return None
+
+    tu12, tg12, nsym = T.MODE_TIMING[mode]
+    n, tg = tu12 * OS, tg12 * OS
+    ts = n + tg
+    spacing = FW / n
+    f_frac = float(np.angle(g)) * FW / (2.0 * np.pi * n)
+    delta = max(2, tg // 8)
+
+    nsyms = min(60, (x.size - tau - tg - n) // ts - 1)
+    if nsyms < 12:
+        return None
+    t = np.arange(x.size)
+    xr = x * np.exp(-2j * np.pi * f_frac * t / FW)
+    w_first = tau + tg - delta
+    X = _symbol_ffts(xr, w_first, ts, n, nsyms)
+
+    # --- integer carrier offset from the frequency references ------------------
+    spec = T.MODES[mode]
+    kf = np.array([c for c, _ in spec["freq"]])
+    pf = SQRT2 * np.exp(2j * np.pi * np.array([ph for _, ph in spec["freq"]]) / 1024.0)
+    dmax = int(round(max_offset_hz / spacing))
+    deltas = np.arange(-dmax, dmax + 1)
+    idx = (kf[None, :] + deltas[:, None]) % n
+    a = X[:, idx] / pf[None, None, :]
+    num = np.zeros(deltas.size)
+    den = np.zeros(deltas.size)
+    for i, j in ((0, 1), (1, 2), (0, 2)):
+        # each pair has its own (constant) phase slope: coherent over symbols only
+        prod = a[:, :, i] * np.conj(a[:, :, j])
+        num += np.abs(prod.sum(axis=0))
+        den += np.abs(prod).sum(axis=0)
+    fscore = num / (den + 1e-18)
+    d_best = int(np.argmax(fscore))
+    pilot_metric = float(fscore[d_best])
+    others = np.delete(fscore, d_best)
+    if pilot_metric < 0.35 or pilot_metric < 2.0 * float(np.median(others) + 1e-9):
+        return None
+    delta_bins = int(deltas[d_best])
+    f_total = f_frac + delta_bins * spacing
+
+    # --- re-derotate with the full offset, spectrum occupancy, frame start ----
+    xr = x * np.exp(-2j * np.pi * f_total * t / FW)
+    X = _symbol_ffts(xr, w_first, ts, n, nsyms)
+    power = (np.abs(X) ** 2).mean(axis=0)
+    so, so_db = detect_spectrum_occupancy(mode, power, n)
+    if so is None or so_db < 4.0:
+        so = so_hint if so_hint is not None and so_hint in valid_spectrum_occupancies(mode) else None
+    if so is None:
+        return None
+    grid = ModeGrid(mode, so)
+
+    tp_k = grid.time_idx + grid.kmin
+    u = X[:, tp_k % n] / grid.time_val[None, :]
+    taus = np.arange(-n // 8, tg + n // 8 + 1)
+    e = np.exp(2j * np.pi * np.outer(taus, tp_k) / n)
+    d = np.abs(e @ u.T)                       # (n_tau, nsyms)
+    den_t = np.abs(u).sum(axis=1)[None, :]
+    metric_i = (d / (den_t + 1e-18)).max(axis=0)
+    fold = np.array([metric_i[r::nsym].mean() for r in range(nsym)])
+    r_best = int(np.argmax(fold))
+    frame_metric = float(fold[r_best] / (np.median(fold) + 1e-9))
+    if fold[r_best] < 0.45 or frame_metric < 1.4:
+        return None
+    sel = np.arange(r_best, nsyms, nsym)
+    tau_hat = float(taus[int(np.argmax((d[:, sel]).mean(axis=1)))])
+    return Acquisition(
+        mode=mode, so=so, f_total=f_total, w0=int(w_first + r_best * ts), tau=tau_hat,
+        delta=delta, cp_metric=float(rho_max), pilot_metric=pilot_metric,
+        frame_metric=frame_metric, so_edge_db=float(so_db), scores=scores,
+    )
+
+
+# --------------------------------------------------------------------------
+# Tracking receiver
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class FacFrame:
+    """The 65 equalised FAC cells of one transmission frame."""
+
+    index: int
+    cells: np.ndarray            # complex64, transmission order
+    mer_db: float
+
+
+class DrmReceiver:
+    """Streaming DRM30 receiver front end producing equalised FAC cells."""
+
+    ACQ_SECONDS = 1.6
+    RETRY_SECONDS = 0.5
+    LOCK_MIN_COH = 0.30
+    LOCK_LOSS_FRAMES = 4
+
+    def __init__(self, in_rate: float = FW, so_hint: Optional[int] = None):
+        self.in_rate = float(in_rate)
+        self.so_hint = so_hint
+        self.rs = FracResampler(in_rate, FW)
+        self.reset()
+
+    # ------------------------------------------------------------- state
+    def reset(self) -> None:
+        self.rs.reset()
+        self._buf = np.zeros(0, dtype=np.complex64)
+        self._buf0 = 0                 # absolute index of _buf[0]
+        self._total = 0
+        self._since_try = 10 ** 9      # allow an immediate first attempt
+        self.locked = False
+        self.grid: Optional[ModeGrid] = None
+        self.acq: Optional[Acquisition] = None
+        self.cfo_hz = 0.0
+        self.timing = 0.0
+        self.coherence = 0.0
+        self.fac_mer_db: Optional[float] = None
+        self.frames = 0
+        self._bad_frames = 0
+
+    @property
+    def mode_name(self) -> str:
+        return f"{self.grid.mode}" if self.grid else "--"
+
+    @property
+    def so_hz(self) -> float:
+        return T.SPECTRUM_OCCUPANCY_HZ[self.grid.so] if self.grid else 0.0
+
+    def _lock(self, acq: Acquisition) -> None:
+        g = ModeGrid(acq.mode, acq.so)
+        self.grid, self.acq = g, acq
+        self.locked = True
+        self._w = int(acq.w0)           # absolute index of next FFT window start
+        self._s = 0                     # frame symbol index of that window
+        self._f = acq.f_total
+        self._phi = 2.0 * np.pi * self._f * self._w / FW
+        self._tau = float(acq.tau)
+        self._tau_rate = 0.0
+        self._delta = float(acq.delta)
+        self._n_ar = np.arange(g.N)
+        self._k_ramp = g.k.astype(np.float64)
+        self._hist: Dict[int, dict] = {}
+        self._sym_count = 0
+        self._prev_fp: Optional[np.ndarray] = None
+        self._fac_acc: Dict[int, np.ndarray] = {}
+        self._frame_no = 0
+        self._bad_frames = 0
+        self.cfo_hz = self._f
+        self.timing = self._tau
+
+    # ------------------------------------------------------------- input
+    def push(self, y: np.ndarray) -> List[FacFrame]:
+        """Feed complex baseband at the input rate; return newly completed FAC frames."""
+        x = self.rs.process(np.asarray(y, dtype=np.complex64))
+        out: List[FacFrame] = []
+        if x.size == 0:
+            return out
+        self._buf = np.concatenate([self._buf, x])
+        self._total += x.size
+        self._since_try += x.size
+        if not self.locked:
+            self._search()
+        if self.locked:
+            out = self._track()
+        return out
+
+    # ------------------------------------------------------- acquisition
+    def _search(self) -> None:
+        need = int(self.ACQ_SECONDS * FW)
+        if self._buf.size < need:
+            return
+        if self._since_try < int(self.RETRY_SECONDS * FW):
+            return
+        self._since_try = 0
+        acq = acquire(self._buf[-need:], so_hint=self.so_hint)
+        if acq is None:
+            keep = need // 2
+            drop = self._buf.size - keep
+            self._buf = self._buf[drop:]
+            self._buf0 += drop
+            return
+        base = self._buf.size - need
+        acq.w0 += base
+        self._lock(acq)
+        self._w += self._buf0
+
+    # ----------------------------------------------------------- tracking
+    def _track(self) -> List[FacFrame]:
+        g = self.grid
+        out: List[FacFrame] = []
+        while self.locked and (self._w - self._buf0) + g.N <= self._buf.size:
+            frame = self._process_symbol()
+            if frame is not None:
+                out.append(frame)
+        # trim consumed samples
+        keep_from = self._w - 2 * g.Ts
+        drop = keep_from - self._buf0
+        if self.locked and drop > 4 * g.Ts:
+            self._buf = self._buf[drop:]
+            self._buf0 += drop
+        return out
+
+    def _process_symbol(self) -> Optional[FacFrame]:
+        g = self.grid
+        s = self._s
+        i0 = self._w - self._buf0
+        seg = self._buf[i0:i0 + g.N].astype(np.complex128)
+        rot = np.exp(-1j * (self._phi + 2.0 * np.pi * self._f / FW * self._n_ar))
+        spec = np.fft.fft(seg * rot)
+        xk = spec[g.k % g.N] * np.exp(2j * np.pi * self._k_ramp * self._tau / g.N)
+
+        # ---- per-symbol measurements ----------------------------------------
+        sidx = g.scat_idx[s]
+        pv = g.scat_val[s]
+        hp = xk[sidx] / pv
+        rec = {"s": s, "x": xk, "hp": hp}
+        self._hist[self._sym_count] = rec
+
+        # timing: slope of the gain-reference phase between neighbouring lattice carriers
+        step = g.x * g.y
+        lat = g.row_idx[s % g.y]
+        lat_h = xk[lat] / self._val_at(s, lat)
+        r = np.sum(lat_h[1:] * np.conj(lat_h[:-1]))
+        d_tau = -float(np.angle(r)) * g.N / (2.0 * np.pi * step)
+
+        # carrier offset: frequency references, symbol to symbol
+        fp = xk[g.freq_idx] / g.freq_val[s]
+        d_f = 0.0
+        if self._prev_fp is not None:
+            d_f = float(np.angle(np.sum(fp * np.conj(self._prev_fp)))) * FW / (2.0 * np.pi * g.Ts)
+        self._prev_fp = fp
+
+        # lock quality: time references coherence in the first symbol of a frame
+        if s == 0:
+            u = xk[g.time_idx] / g.time_val
+            self.coherence = float(np.abs(u.sum()) / (np.abs(u).sum() + 1e-18))
+            if self.coherence < self.LOCK_MIN_COH:
+                self._bad_frames += 1
+            else:
+                self._bad_frames = 0
+
+        # loops
+        self._tau_rate += 0.002 * d_tau
+        self._tau += 0.15 * d_tau + self._tau_rate
+        self._f += 0.25 * d_f
+        slip = 0
+        if self._tau > self._delta + 1.5:
+            slip = 1
+        elif self._tau < self._delta - 1.5:
+            slip = -1
+        self._tau -= slip
+        adv = g.Ts + slip
+        self._w += adv
+        self._phi += 2.0 * np.pi * self._f * adv / FW
+        self._phi = math.fmod(self._phi, 2.0 * np.pi)
+        self.cfo_hz = self._f
+        self.timing = self._tau
+
+        # ---- delayed equalisation of symbol (count - 2) ----------------------
+        frame = None
+        e = self._sym_count - 2
+        if e >= 0 and e in self._hist:
+            frame = self._equalise(e)
+        for old in [c for c in self._hist if c < self._sym_count - 6]:
+            del self._hist[old]
+
+        self._sym_count += 1
+        self._s = (s + 1) % g.nsym
+        if self._bad_frames >= self.LOCK_LOSS_FRAMES:
+            self.locked = False
+            self._buf = self._buf[-int(0.3 * FW):]
+            self._buf0 = self._total - self._buf.size
+            self._since_try = 0
+            self.fac_mer_db = None
+        return frame
+
+    def _val_at(self, s: int, idx: np.ndarray) -> np.ndarray:
+        g = self.grid
+        pos = np.searchsorted(g.scat_idx[s], idx)
+        return g.scat_val[s][pos]
+
+    def _channel(self, e: int) -> np.ndarray:
+        """Channel estimate for all carriers of symbol counter ``e``."""
+        g = self.grid
+        rec = self._hist[e]
+        s = rec["s"]
+        ks_all, h_all = [], []
+        for n in range(g.y):
+            lat = g.row_idx[n]
+            d = (s - n) % g.y
+            e_prev, e_next = e - d, e - d + g.y
+            hp = self._hist.get(e_prev)
+            hn = self._hist.get(e_next) if d > 0 else None
+            if hp is None and hn is None:
+                continue
+            if hp is not None:
+                hv = hp["x"][lat] / self._val_at(hp["s"], lat)
+            if hn is not None:
+                hnv = hn["x"][lat] / self._val_at(hn["s"], lat)
+            if hp is not None and hn is not None:
+                w = d / g.y
+                h = (1.0 - w) * hv + w * hnv
+            else:
+                h = hv if hp is not None else hnv
+            ks_all.append(lat)
+            h_all.append(h)
+        if not ks_all:
+            return np.ones(g.nk, dtype=np.complex128)
+        kk = np.concatenate(ks_all)
+        hh = np.concatenate(h_all)
+        # frequency references give direct estimates at their own carriers
+        fidx = g.freq_idx
+        hf = rec["x"][fidx] / g.freq_val[s]
+        kk = np.concatenate([kk, fidx])
+        hh = np.concatenate([hh, hf])
+        order = np.argsort(kk, kind="stable")
+        kk, hh = kk[order], hh[order]
+        uk, ui = np.unique(kk, return_index=True)
+        hh = hh[ui]
+        grid_i = np.arange(g.nk)
+        return np.interp(grid_i, uk, hh.real) + 1j * np.interp(grid_i, uk, hh.imag)
+
+    def _equalise(self, e: int) -> Optional[FacFrame]:
+        g = self.grid
+        rec = self._hist[e]
+        s = rec["s"]
+        if s not in g.fac_by_sym:
+            return None
+        h = self._channel(e)
+        cars, order = g.fac_by_sym[s]
+        z = rec["x"][cars] / h[cars]
+        acc = self._fac_acc.setdefault(self._frame_no, np.full(FAC_CELLS, np.nan + 0j))
+        acc[order] = z
+        if s != g.fac_syms[-1]:
+            return None
+        cells = self._fac_acc.pop(self._frame_no)
+        self._frame_no += 1
+        self._fac_acc = {k: v for k, v in self._fac_acc.items() if k >= self._frame_no - 2}
+        if np.isnan(cells).any():
+            return None
+        dec = (np.sign(cells.real) + 1j * np.sign(cells.imag)) / SQRT2
+        err = float(np.mean(np.abs(cells - dec) ** 2))
+        mer = 10.0 * math.log10(1.0 / max(err, 1e-9))
+        self.fac_mer_db = mer
+        self.frames += 1
+        return FacFrame(index=self.frames, cells=cells.astype(np.complex64), mer_db=mer)

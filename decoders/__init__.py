@@ -8,6 +8,7 @@ from .am import AMDecoder
 from .base import BaseDecoder, DecoderContext
 from .cw import CWDecoder
 from .dsb import DSBDecoder
+from .drm import DRMDecoder
 from .navtex import NAVTEXDecoder
 from .nfm import NFMDecoder
 from .psk import BpskDemodulator, normalize_constellation, rrc_taps
@@ -46,6 +47,7 @@ for _cls in (
     RTTYDecoder,
     NAVTEXDecoder,
     WWVDecoder,
+    DRMDecoder,
 ):
     register_decoder(_cls)
 
@@ -68,6 +70,7 @@ __all__ = [
     "BpskDemodulator",
     "CWDecoder",
     "DECODERS",
+    "DRMDecoder",
     "DSBDecoder",
     "DecoderContext",
     "MODES",
