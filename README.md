@@ -189,6 +189,17 @@ See [PROTOCOL.md](PROTOCOL.md) for the complete wire-format specification (gzipp
 | `GET /audio/{session}.pcm` | Lossless raw stereo `s16le` stream (I=L, Q=R in `RAW` mode, rate matches selected bandwidth) |
 | `GET /audio/{session}.wav` | Lossless streaming `s16le` WAV (stereo I=L, Q=R) |
 
+## Debug dumps
+
+The DRM decoder can write what it actually decodes to a folder, for offline analysis with Dream, ffmpeg or a custom decoder:
+
+```bash
+BROWSDR_DRM_DUMP=1 .venv/bin/python main.py          # -> ./drm_dump
+BROWSDR_DRM_DUMP=/tmp/drmout .venv/bin/python main.py
+```
+
+Per audio service it writes `audio_<sid>.bin` (the raw coded MSC stream — exactly the bytes an AAC/Opus decoder consumes), `index.jsonl` (one line per 400 ms frame: file offset, byte count, BER, erased fraction and the 12-bit audio frame borders) and `meta.json` (service label, audio coding/mode/sample rate/SBR, multiplex protection levels and stream lengths). Dumping is best effort: an unwritable path silently disables it, and a byte budget stops runaway files. Unset the variable (or set it to `0`) to turn it off.
+
 ## Tests
 
 ```bash

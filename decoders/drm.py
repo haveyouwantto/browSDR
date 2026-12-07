@@ -16,6 +16,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
+from . import drm_dump
 from . import drm_tables as T
 from .base import BaseDecoder, DecoderContext
 from .common import LinearResampler
@@ -82,6 +83,8 @@ class DRMDecoder(BaseDecoder):
         self._fac: np.ndarray = np.zeros(0, dtype=np.complex64)
         self._sdc: np.ndarray = np.zeros(0, dtype=np.complex64)
         self._msc: np.ndarray = np.zeros(0, dtype=np.complex64)
+        # optional raw dump of the coded audio stream (BROWSDR_DRM_DUMP=<folder>)
+        self.dump = drm_dump.DrmAudioDump()
 
     def reset(self) -> None:
         super().reset()
@@ -89,6 +92,8 @@ class DRMDecoder(BaseDecoder):
         self._fac = np.zeros(0, dtype=np.complex64)
         self._sdc = np.zeros(0, dtype=np.complex64)
         self._msc = np.zeros(0, dtype=np.complex64)
+        if self.dump.enabled:
+            self.dump.mark("reset")
 
     def process(
         self, y: np.ndarray, capture_diag: bool = False
@@ -101,6 +106,8 @@ class DRMDecoder(BaseDecoder):
                 self._sdc = frame.sdc_cells
             if frame.msc_cells is not None:
                 self._msc = frame.msc_cells
+            if frame.msc_frames and self.dump.enabled:
+                self._dump_audio(frame)
         if not self.rx.locked:
             self._fac = np.zeros(0, dtype=np.complex64)
             self._sdc = np.zeros(0, dtype=np.complex64)
@@ -237,6 +244,27 @@ class DRMDecoder(BaseDecoder):
             )
         )
         return audio, widgets
+
+    def _dump_audio(self, frame) -> None:
+        """Write the coded audio stream of the selected service to the debug folder."""
+        audio = self.rx.sdc_info.audio
+        if not audio:
+            return
+        sid = min(audio)
+        au = audio[sid]
+        for msc_frame in frame.msc_frames:
+            self.dump.frame(
+                frame_index=msc_frame.index,
+                streams=msc_frame.streams,
+                sid=sid,
+                stream_id=au.stream_id,
+                audio=au,
+                mux=self.rx.sdc_info.mux,
+                labels=self.rx.sdc_info.labels,
+                audio_sf=self.rx.audio_sf,
+                ber=msc_frame.ber,
+                erased=getattr(msc_frame, "erased", 0.0),
+            )
 
     @staticmethod
     def _msc_badge(rx: DrmReceiver, info) -> Dict[str, object]:
