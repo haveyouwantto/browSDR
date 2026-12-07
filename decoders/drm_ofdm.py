@@ -27,7 +27,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from . import drm_fec
+from . import drm_fec, drm_msc
 from . import drm_tables as T
 
 #: working sample rate (Hz); an integer multiple (2x) of the DRM clock 12 kHz
@@ -473,6 +473,7 @@ class FacFrame:
     msc_cells: Optional[np.ndarray] = None     # complex64, this frame's MSC cells (dummies removed)
     msc_mer_db: Optional[float] = None         # vs the grid signalled by the FAC
     sdc: Optional[drm_fec.SdcResult] = None    # decoded SDC block (superframe-first frames only)
+    msc_frames: List[drm_msc.MscFrame] = field(default_factory=list)   # multiplex frames decoded now
 
 
 def _sdc_mer(cells: np.ndarray, sdc_mode: int) -> float:
@@ -523,6 +524,13 @@ class DrmReceiver:
         self.fac_total = 0
         self.sdc_mer_db: Optional[float] = None
         self.msc_mer_db: Optional[float] = None
+        self.msc_dec = drm_msc.MscDecoder()
+        self.msc_ok = 0                                # multiplex frames decoded
+        self.msc_ber = 0.0
+        self.msc_streams: List[bytes] = []             # streams of the latest decoded frame
+        self.text = drm_msc.TextMessageDecoder()
+        self.audio_sf: Optional[drm_msc.AudioSuperframe] = None
+        self._sf_msc: Dict[int, Dict[int, np.ndarray]] = {}
         self.sdc_ok = 0
         self.sdc_total = 0
         self.sdc_ber = 0.0
@@ -561,6 +569,11 @@ class DrmReceiver:
         self._eq_buf: Dict[int, Dict[int, np.ndarray]] = {}
         self._fac_done: Dict[int, Tuple[np.ndarray, "drm_fec.FacResult", float]] = {}
         self._sf_offset: Optional[int] = None
+        self._sf_msc = {}
+        self.msc_dec = drm_msc.MscDecoder()
+        self.text = drm_msc.TextMessageDecoder()
+        self.audio_sf = None
+        self.msc_streams = []
         self._sdc_mode: Optional[int] = None
         self._frame_no = 0
         self._bad_frames = 0
@@ -818,11 +831,56 @@ class DrmReceiver:
                 msc_mer = constellation_mer(msc_cells, "16-QAM" if self.fac_info.msc_mode == 3 else "64-QAM")
                 self.msc_mer_db = msc_mer
             self._update_msc_identity(msc_cells)
+        msc_frames = self._run_msc(fno, frame_pos, msc_cells)
         return FacFrame(
             index=self.frames, cells=cells.astype(np.complex64), mer_db=mer, crc_ok=res.crc_ok,
             info=res.info, ber=res.ber, frame_pos=frame_pos, sdc_cells=sdc_cells, sdc_mer_db=sdc_mer,
-            msc_cells=msc_cells, msc_mer_db=msc_mer, sdc=sdc_res,
+            msc_cells=msc_cells, msc_mer_db=msc_mer, sdc=sdc_res, msc_frames=msc_frames,
         )
+
+    def _run_msc(self, fno: int, frame_pos: Optional[int], msc_cells: Optional[np.ndarray]) -> List[drm_msc.MscFrame]:
+        """Collect the MSC cells of a superframe and decode its three multiplex frames."""
+        g = self.grid
+        info, mux = self.fac_info, self.sdc_info.mux
+        if frame_pos is None or msc_cells is None:
+            return []
+        sf_id = (fno + self._sf_offset) // 3
+        self._sf_msc.setdefault(sf_id, {})[frame_pos] = msc_cells
+        for old in [k for k in self._sf_msc if k < sf_id - 1]:
+            del self._sf_msc[old]
+        parts = self._sf_msc[sf_id]
+        if frame_pos != 2 or len(parts) < 3 or info is None or mux is None:
+            return []
+        cfg = self.msc_dec.configure(info.msc_mode, info.interleaver_short, g.n_mux, mux.prot_a, mux.prot_b,
+                                     mux.streams)
+        if not cfg:
+            return []
+        allc = np.concatenate([parts[0], parts[1], parts[2]])
+        if allc.size != 3 * g.n_mux:
+            return []
+        out: List[drm_msc.MscFrame] = []
+        for k in range(3):
+            fr = self.msc_dec.push(3 * sf_id + k, allc[k * g.n_mux:(k + 1) * g.n_mux])
+            if fr is not None:
+                out.append(fr)
+                self.msc_ok += 1
+                self.msc_ber = fr.ber
+                self.msc_streams = fr.streams
+                self._on_msc_frame(fr)
+        return out
+
+    def _on_msc_frame(self, fr: drm_msc.MscFrame) -> None:
+        """Per-frame stream processing that needs no audio decoder: text message, audio framing."""
+        for sid, au in sorted(self.sdc_info.audio.items()):
+            if au.stream_id >= len(fr.streams):
+                continue
+            data = fr.streams[au.stream_id]
+            if au.text_flag and len(data) >= 4:
+                self.text.push(data[-4:])
+            nfr, nb = drm_msc.audio_frame_counts(au)
+            if nfr:
+                self.audio_sf = drm_msc.split_audio_superframe(data, nfr, nb, 4 if au.text_flag else 0)
+            break
 
     def _update_msc_identity(self, cells: np.ndarray) -> None:
         """Blind constellation class from the most recent ~3 frames of MSC cells."""

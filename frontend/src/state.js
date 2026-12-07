@@ -35,8 +35,8 @@ export const ADV_DECODERS = [
     {
         mode: 'DRM',
         name: 'DRM',
-        badge: 'DRM30 · FAC SDC MSC',
-        desc: 'Digital Radio Mondiale (MF/HF): FAC + SDC decoding (service label, audio info), MSC constellation',
+        badge: 'DRM30 · FAC SDC MSC data',
+        desc: 'Digital Radio Mondiale (MF/HF): FAC, SDC and MSC decoding (labels, stream data, text message), constellations',
     },
 ];
 

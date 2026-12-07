@@ -1,11 +1,12 @@
-"""DRM30 (Digital Radio Mondiale, MF/HF) decoder -- stage 4: FAC + SDC decoding, MSC constellation.
+"""DRM30 (Digital Radio Mondiale, MF/HF) decoder -- stage 5: FAC, SDC and MSC decoding (no audio decoder).
 
 Locks onto a DRM signal centred in the channel, equalises it with the pilot
 cells, decodes the Fast Access Channel (CRC-checked channel parameters), identifies
 the MSC mode (signalled by the FAC and cross-checked blindly from the constellation),
 decodes the Service Description Channel (multiplex description, service labels, audio
-parameters) and shows the FAC, SDC and MSC constellations.  MSC channel decoding and
-audio are not implemented yet, so the audio output is silent.
+parameters) and the Main Service Channel (time deinterleaver, multi-level decoder,
+stream extraction, text message) and shows the FAC, SDC and MSC constellations.  The
+audio itself is not decoded, so the audio output is silent.
 """
 
 from __future__ import annotations
@@ -150,6 +151,9 @@ class DRMDecoder(BaseDecoder):
             self._label_badge(rx),
             self._audio_badge(rx),
             self._mux_badge(rx),
+            self._msc_dec_metric(rx),
+            self._stream_badge(rx),
+            self._text_badge(rx),
             {
                 "id": "sdc_crc",
                 "type": "metric",
@@ -277,3 +281,39 @@ class DRMDecoder(BaseDecoder):
         parts = [f"{len(mux.streams)} stream{'s' if len(mux.streams) != 1 else ''}",
                  f"PL A{mux.prot_a}/B{mux.prot_b}", f"{kbps:.1f} kbit/s"]
         return {"id": "mux", "type": "badge", "label": "Multiplex", "value": " · ".join(parts), "tone": "info"}
+
+    @staticmethod
+    def _msc_dec_metric(rx: DrmReceiver) -> Dict[str, object]:
+        have = rx.locked and rx.msc_ok > 0
+        return {
+            "id": "msc_dec",
+            "type": "metric",
+            "label": "MSC frames",
+            "value": f"{rx.msc_ok}" if have else "--",
+            "unit": f"BER {rx.msc_ber:.3f}" if have else "",
+        }
+
+    @staticmethod
+    def _stream_badge(rx: DrmReceiver) -> Dict[str, object]:
+        if not (rx.locked and rx.msc_streams):
+            return {"id": "stream", "type": "badge", "label": "Stream 0", "value": "--", "tone": "neutral"}
+        sf = rx.audio_sf
+        text = f"{len(rx.msc_streams[0])} B/frame"
+        tone = "info"
+        if sf is not None:
+            if sf.borders_ok:
+                spacing = sorted(set(sf.frame_lengths))
+                text += f" · {sf.n_borders} frame borders ok" + (f" ({spacing[0]} B)" if len(spacing) == 1 else "")
+                tone = "ok"
+            else:
+                text += " · frame header invalid"
+                tone = "warn"
+        return {"id": "stream", "type": "badge", "label": "Stream 0", "value": text, "tone": tone}
+
+    @staticmethod
+    def _text_badge(rx: DrmReceiver) -> Dict[str, object]:
+        msg = rx.text.text if rx.locked else ""
+        if not msg:
+            return {"id": "text", "type": "badge", "label": "Text", "value": "--", "tone": "neutral"}
+        line = " / ".join(p.strip() for p in msg.replace("\r", "").split("\n") if p.strip())
+        return {"id": "text", "type": "badge", "label": "Text", "value": line, "tone": "ok"}

@@ -123,17 +123,20 @@ def viterbi_steps(steps: np.ndarray) -> Tuple[np.ndarray, float]:
     must end in state 0.  Returns (decoded bits incl. tail, normalised path metric).
     """
     n_steps = steps.shape[0]
-    pm = np.full(64, -1e18)
-    pm[0] = 0.0
-    dec = np.zeros((n_steps, 64), dtype=np.int8)
     ns = np.arange(64)
     p0 = ns >> 1                       # predecessor with oldest bit 0
     p1 = p0 | 32                       # predecessor with oldest bit 1
     u_of = ns & 1
+    # branch metrics of all steps at once: (n_steps, 64) for each of the two predecessors
+    bm = np.einsum("sub,nb->nsu", _SIGN, steps)
+    bm0 = bm[:, p0, u_of]
+    bm1 = bm[:, p1, u_of]
+    pm = np.full(64, -1e18)
+    pm[0] = 0.0
+    dec = np.zeros((n_steps, 64), dtype=np.int8)
     for i in range(n_steps):
-        bm = np.einsum("sub,b->su", _SIGN, steps[i])
-        c0 = pm[p0] + bm[p0, u_of]
-        c1 = pm[p1] + bm[p1, u_of]
+        c0 = pm[p0] + bm0[i]
+        c1 = pm[p1] + bm1[i]
         take1 = c1 > c0
         pm = np.where(take1, c1, c0)
         dec[i] = take1
