@@ -191,7 +191,7 @@ See [PROTOCOL.md](PROTOCOL.md) for the complete wire-format specification (gzipp
 
 ## Debug dumps
 
-xHE-AAC audio is decoded when the system provides the Fraunhofer FDK AAC library: the plugin looks for `libfdk-aac` with `ctypes.util.find_library` (or the path in `BROWSDR_DRM_FDK`) and stays silent when it is absent, so no extra dependency is required. On Debian/Ubuntu `apt install libfdk-aac2` (non-free) is enough; the audio badge shows `xHE-AAC · mono · 32 kHz · FDK` when a decoder is active and `· no decoder` otherwise.
+xHE-AAC audio is decoded when the system provides the Fraunhofer FDK AAC library: the plugin looks for `libfdk-aac` with `ctypes.util.find_library` (or the path in `BROWSDR_DRM_FDK`) and stays silent when it is absent, so no extra dependency is required. On Debian/Ubuntu `apt install libfdk-aac2` (non-free) is enough; the audio badge shows `xHE-AAC · mono · 32 kHz · FDK` when a decoder is active and `· no decoder` otherwise. Super frames whose multiplex frame arrived with a bit error rate above 5% are not decoded (an entropy coded payload would turn into noise) but concealed with the decoder's own error concealment, which keeps the audio timing intact.
 
 The DRM decoder can write what it actually decodes to a folder, for offline analysis with Dream, ffmpeg or a custom decoder:
 

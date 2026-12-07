@@ -39,6 +39,8 @@ _MAX_FRAME = 512
 
 #: largest USAC output buffer (4096 samples, stereo)
 _MAX_PCM = 8192
+#: FDK flag: generate a concealed substitute frame
+_AACDEC_CONCEAL = 1
 
 
 # --------------------------------------------------------------------------
@@ -58,33 +60,48 @@ class XheAacFramer:
         self._payload = bytearray()
         self._last = 0                 # start of the pending frame inside _payload
         self._pending = bytearray()    # incomplete super frame
+        self._bad_until = -1           # payload position up to which data is suspect
         self.bad_superframes = 0
         self.frames = 0
 
     def reset(self) -> None:
         self.__init__()
 
-    def push(self, data: bytes, frame_len: int) -> List[bytes]:
+    def push(self, data: bytes, frame_len: int, ok: bool = True) -> List[Tuple[bytes, bool]]:
+        """Feed one multiplex frame; returns ``(access unit, intact)`` pairs."""
         if frame_len <= 0 or not data:
             return []
         self._pending += data
-        out: List[bytes] = []
+        out: List[Tuple[bytes, bool]] = []
         while len(self._pending) >= frame_len:
             sf = bytes(self._pending[:frame_len])
             del self._pending[:frame_len]
-            out.extend(self._parse(sf))
+            out.extend(self._parse(sf, ok))
         self.frames += len(out)
         return out
 
-    def _parse(self, sf: bytes) -> List[bytes]:
+    def _parse(self, sf: bytes, ok: bool = True) -> List[Tuple[bytes, bool]]:
         head = sf[0]
         b = head >> 4
         plen = len(sf) - 2 - 2 * b
-        if b == 0 or b > 15 or plen <= 0:
+        if b == 0 or b > 10 or plen <= 0:
+            # unusable header: drop the pending frame and wait for the next super
+            # frame instead of emitting data from a wrong position
             self.bad_superframes += 1
+            self._pending = bytearray()
+            self._last = len(self._payload)
+            self._bad_until = self._last
             return []
         base = len(self._payload)
         self._payload += sf[2:2 + plen]
+        if not ok:
+            # The directory of a damaged super frame cannot be trusted, but the
+            # header count still tells how many frames started in it: conceal that
+            # many and resynchronise on the next intact directory.
+            self._payload = bytearray()
+            self._last = 0
+            self._bad_until = -1
+            return [(b"", False)] * max(int(b), 1)
         borders: List[int] = []
         for i in range(b):
             j = len(sf) - 2 * (b - i)
@@ -99,11 +116,12 @@ class XheAacFramer:
             if 0 <= pos < plen:
                 borders.append(base + pos)
         borders.sort()
-        out: List[bytes] = []
+        out: List[Tuple[bytes, bool]] = []
         for pos in borders:
             if pos <= self._last:
                 continue
-            out.append(bytes(self._payload[self._last:pos]))
+            intact = pos > self._bad_until
+            out.append((bytes(self._payload[self._last:pos]), intact))
             self._last = pos
         if self._last > 4096:
             del self._payload[:self._last]
@@ -224,21 +242,34 @@ class FdkAacDecoder:
         values = (ctypes.c_int * 3).from_address(info)
         self.sample_rate, self.frame_size, self.channels = int(values[0]), int(values[1]), int(values[2])
 
+    def conceal(self) -> Optional[np.ndarray]:
+        """Generate a substitute frame through the built-in error concealment."""
+        return self._decode(None)
+
     def decode(self, access_unit: bytes) -> Optional[np.ndarray]:
-        """Decode one USAC access unit; returns int16 mono samples or ``None``."""
+        """Decode one USAC access unit; returns float32 mono samples or ``None``."""
+        return self._decode(access_unit)
+
+    def _decode(self, access_unit: Optional[bytes]) -> Optional[np.ndarray]:
         lib = self._lib
-        if self._handle is None or lib is None or not access_unit:
+        if self._handle is None or lib is None:
+            return None
+        if access_unit is not None and not access_unit:
             return None
         # USAC frame sizes go up to 4096 samples; CStreamInfo is only filled in
         # after the first frame, so always provide the largest buffer
         size = _MAX_PCM
-        buf = (ctypes.c_ubyte * len(access_unit)).from_buffer_copy(access_unit)
-        arr = (ctypes.POINTER(ctypes.c_ubyte) * 1)(buf)
-        length = (ctypes.c_uint * 1)(len(access_unit))
-        valid = (ctypes.c_uint * 1)(len(access_unit))
-        lib.aacDecoder_Fill(self._handle, arr, length, valid)
+        flags = 0
+        if access_unit is None:
+            flags = _AACDEC_CONCEAL
+        else:
+            buf = (ctypes.c_ubyte * len(access_unit)).from_buffer_copy(access_unit)
+            arr = (ctypes.POINTER(ctypes.c_ubyte) * 1)(buf)
+            length = (ctypes.c_uint * 1)(len(access_unit))
+            valid = (ctypes.c_uint * 1)(len(access_unit))
+            lib.aacDecoder_Fill(self._handle, arr, length, valid)
         out = (ctypes.c_int16 * size)()
-        err = int(lib.aacDecoder_DecodeFrame(self._handle, out, size, 0))
+        err = int(lib.aacDecoder_DecodeFrame(self._handle, out, size, flags))
         if err != _DEC_OK:
             return None
         if self.frame_size == 0:
@@ -279,13 +310,24 @@ class XheAacAudio:
         self._decoder = FdkAacDecoder(config)
         self._out_rate = float(out_rate)
         self._resampler = None
+        self._rate = 0.0
         self._fifo = np.zeros(0, dtype=np.float32)
         self.frames = 0
         self.errors = 0
-        if self._decoder.ready and self._decoder.sample_rate and self._out_rate != self._decoder.sample_rate:
-            self._resampler = LinearResampler(float(self._decoder.sample_rate), self._out_rate)
-        elif not self._decoder.ready:
+        self.concealed = 0
+        if self._decoder.ready:
+            self._set_rate(float(self._decoder.sample_rate or self.NATIVE_RATE))
+        else:
             self._decoder.close()
+
+    def _set_rate(self, rate: float) -> None:
+        """(Re)build the resampler once the real output rate of the stream is known."""
+        if rate <= 0.0:
+            return
+        self._rate = rate
+        self._resampler = (
+            LinearResampler(rate, self._out_rate) if abs(rate - self._out_rate) > 1e-6 else None
+        )
 
     # -- state -------------------------------------------------------------
     @property
@@ -307,26 +349,43 @@ class XheAacAudio:
         self._fifo = np.zeros(0, dtype=np.float32)
         self.frames = 0
         self.errors = 0
+        self.concealed = 0
         if self._resampler is not None:
             self._resampler.reset()
 
     # -- data --------------------------------------------------------------
-    def push(self, data: bytes) -> None:
-        """Feed the audio stream bytes of one multiplex frame."""
+    def push(self, data: bytes, ok: bool = True) -> None:
+        """Feed the audio stream bytes of one multiplex frame.
+
+        ``ok`` is false when the multiplex frame arrived with bit errors: its
+        frames are not decoded (the entropy coded payload would turn into noise)
+        but concealed instead, which keeps the timing intact.
+        """
         if not self._decoder.ready or not data:
             return
-        for au in self._framer.push(data, self._stream_len):
-            if len(au) > _MAX_FRAME:
-                self.errors += 1
-                continue
-            pcm = self._decoder.decode(au)
+        for au, intact in self._framer.push(data, self._stream_len, ok):
+            decoded = intact and 0 < len(au) <= _MAX_FRAME
+            if decoded:
+                pcm = self._decoder.decode(au)
+                if pcm is None:
+                    pcm = self._decoder.conceal()
+                    decoded = False
+            else:
+                pcm = self._decoder.conceal()
+            if not self._decoder.sample_rate:
+                self._decoder._read_info()
+                if self._decoder.sample_rate and self._rate != self._decoder.sample_rate:
+                    self._set_rate(float(self._decoder.sample_rate))
             if pcm is None:
                 self.errors += 1
                 continue
+            if decoded:
+                self.frames += 1
+            else:
+                self.concealed += 1
             if self._resampler is not None and pcm.size:
                 pcm = self._resampler.process(pcm)
             self._fifo = np.concatenate([self._fifo, pcm.astype(np.float32)])
-            self.frames += 1
         # never let an undecoded service grow without bound
         limit = int(self._out_rate * 2.0)
         if self._fifo.size > limit:
