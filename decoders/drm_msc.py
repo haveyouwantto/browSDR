@@ -65,6 +65,8 @@ class MscLayout:
     m_a: List[int] = field(default_factory=list)
     m_b: List[int] = field(default_factory=list)
     table: np.ndarray = None
+    _types: Dict[int, List[int]] = field(default_factory=dict, repr=False, compare=False)
+    _perm: Dict[int, Optional[np.ndarray]] = field(default_factory=dict, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         sc = _SCHEMES[self.msc_mode]
@@ -95,6 +97,9 @@ class MscLayout:
 
     def step_types(self, p: int) -> List[int]:
         """Trellis-step puncturing types of level ``p`` (part A, part B, tail)."""
+        cached = self._types.get(p)
+        if cached is not None:
+            return cached
         types: List[int] = []
         if self.m_a[p]:
             rx, _, pats = _pat(self.rates_a[p])
@@ -106,19 +111,26 @@ class MscLayout:
         types += list(F.TAIL_PATTERNS[tail_idx])
         coded = sum(len(F._PP_OUT[t]) for t in types)
         assert coded == 2 * self.n_mux, (coded, 2 * self.n_mux, self)
+        self._types[p] = types
         return types
 
     def bit_perm(self, p: int) -> Optional[np.ndarray]:
         """Bit-interleaver permutation (length 2N) of level ``p``; None = not interleaved."""
+        if p in self._perm:
+            return self._perm[p]
         q = _SCHEMES[self.msc_mode]["interl"][p]
         if q < 0:
+            self._perm[p] = None
             return None
         t0 = F._SDC_T0[q]
         parts = []
         if self.n1:
             parts.append(F.interleaver_table(2 * self.n1, t0))
         parts.append(2 * self.n1 + F.interleaver_table(2 * self.n2, t0))
-        return np.concatenate(parts)
+        perm = np.concatenate(parts)
+        perm.flags.writeable = False
+        self._perm[p] = perm
+        return perm
 
     # ----------------------------------------------------------------- stream split
     def split_streams(self, bits: np.ndarray, streams: List[Tuple[int, int]]) -> List[bytes]:
@@ -251,6 +263,9 @@ class TimeDeinterleaver:
         self.mem: Dict[int, np.ndarray] = {}
         self.got: Dict[int, np.ndarray] = {}
         self.first: Optional[int] = None
+        # the cell positions written by each of the ``depth`` frames never change
+        self._src = [np.arange(k, n_mux, depth) for k in range(depth)]
+        self._dst = [self.pi[idx] for idx in self._src]
 
     def push(self, index: int, cells: Optional[np.ndarray]) -> Optional[Tuple[int, np.ndarray, float]]:
         """``cells=None`` marks a missing frame: nothing is written, its cells stay erased."""
@@ -264,9 +279,9 @@ class TimeDeinterleaver:
                 self.got[tgt] = np.zeros(n, dtype=bool)
             if cells is None:
                 continue
-            idx = np.arange(k, n, d)
-            self.mem[tgt][self.pi[idx]] = cells[idx]
-            self.got[tgt][self.pi[idx]] = True
+            src, dst = self._src[k], self._dst[k]
+            self.mem[tgt][dst] = cells[src]
+            self.got[tgt][dst] = True
         done = index - (d - 1)
         for old in [k for k in self.mem if k < done]:
             del self.mem[old], self.got[old]

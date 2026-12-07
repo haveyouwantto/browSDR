@@ -27,7 +27,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from . import drm_fec, drm_msc
+from . import drm_accel, drm_fec, drm_msc
 from . import drm_tables as T
 
 #: working sample rate (Hz); an integer multiple (2x) of the DRM clock 12 kHz
@@ -415,6 +415,10 @@ def _ideal_levels(name: str) -> np.ndarray:
     }[name]
 
 
+#: noise-variance candidates fitted by the blind constellation classifier
+_LL_VARIANCES = np.geomspace(1e-5, 0.6, 28)
+
+
 def constellation_mer(cells: np.ndarray, name: str) -> float:
     """MER (dB) of unit-power cells against the nearest point of a square QAM grid."""
     lv = _ideal_levels(name)
@@ -443,15 +447,11 @@ def identify_constellation(cells: np.ndarray, max_cells: int = 1500) -> Tuple[Op
     if c.size > max_cells:
         c = c[np.linspace(0, c.size - 1, max_cells).astype(int)]
     c = c / math.sqrt(float(np.mean(np.abs(c) ** 2)) + 1e-18)
+    re = np.ascontiguousarray(c.real)
+    im = np.ascontiguousarray(c.imag)
     scores: Dict[str, float] = {}
     for name in ("4-QAM", "16-QAM", "64-QAM"):
-        lv = _ideal_levels(name)
-        pts = (lv[:, None] + 1j * lv[None, :]).ravel()
-        d2 = np.abs(c[:, None] - pts[None, :]) ** 2          # (n, M)
-        best = -1e18
-        for var in np.geomspace(1e-5, 0.6, 28):
-            ll = np.log(np.exp(-d2 / var).mean(axis=1) + 1e-300) - math.log(math.pi * var)
-            best = max(best, float(ll.mean()))
+        best, _ = drm_accel.qam_best_ll(re, im, _ideal_levels(name), _LL_VARIANCES)
         scores[name] = best
     return max(scores, key=scores.get), scores
 
@@ -496,6 +496,7 @@ class DrmReceiver:
     RETRY_SECONDS = 0.5
     LOCK_MIN_COH = 0.30
     LOCK_LOSS_FRAMES = 4
+    MSC_ID_RECHECK = 30           # frames between blind MSC re-classifications once stable
 
     def __init__(self, in_rate: float = FW, so_hint: Optional[int] = None):
         self.in_rate = float(in_rate)
@@ -538,6 +539,8 @@ class DrmReceiver:
         self.msc_detected: Optional[str] = None       # blind classification of the MSC grid
         self.msc_scores: Dict[str, float] = {}
         self._msc_recent: List[np.ndarray] = []
+        self._msc_stable = 0                          # consecutive identical classifications
+        self._msc_checked = -10 ** 9                  # frame index of the last classification
         self._forced_so: Optional[int] = None
         self._so_mismatch = 0
 
@@ -810,7 +813,9 @@ class DrmReceiver:
 
         sdc_cells = sdc_mer = sdc_res = None
         if frame_pos == 0:
-            sdc_cells = np.concatenate([buf[sy][g.sdc_idx[sy]] for sy in g.sdc_syms]).astype(np.complex64)
+            sdc_cells = np.concatenate(
+                [buf[sy][g.sdc_idx[sy]] for sy in g.sdc_syms], dtype=np.complex64
+            )
             if self._sdc_mode is not None:
                 sdc_mer = _sdc_mer(sdc_cells, self._sdc_mode)
                 self.sdc_mer_db = sdc_mer
@@ -823,17 +828,18 @@ class DrmReceiver:
 
         msc_cells = msc_mer = None
         if frame_pos is not None:
-            msc_cells = np.concatenate([buf[sy][g.msc_idx[frame_pos][sy]] for sy in range(g.nsym)])
+            msc_cells = np.concatenate(
+                [buf[sy][g.msc_idx[frame_pos][sy]] for sy in range(g.nsym)], dtype=np.complex64
+            )
             if frame_pos == 2 and g.n_dummy:
                 msc_cells = msc_cells[: msc_cells.size - g.n_dummy]
-            msc_cells = msc_cells.astype(np.complex64)
             if self.fac_info is not None:
                 msc_mer = constellation_mer(msc_cells, "16-QAM" if self.fac_info.msc_mode == 3 else "64-QAM")
                 self.msc_mer_db = msc_mer
             self._update_msc_identity(msc_cells)
         msc_frames = self._run_msc(fno, frame_pos, msc_cells)
         return FacFrame(
-            index=self.frames, cells=cells.astype(np.complex64), mer_db=mer, crc_ok=res.crc_ok,
+            index=self.frames, cells=cells.astype(np.complex64, copy=False), mer_db=mer, crc_ok=res.crc_ok,
             info=res.info, ber=res.ber, frame_pos=frame_pos, sdc_cells=sdc_cells, sdc_mer_db=sdc_mer,
             msc_cells=msc_cells, msc_mer_db=msc_mer, sdc=sdc_res, msc_frames=msc_frames,
         )
@@ -883,13 +889,25 @@ class DrmReceiver:
             break
 
     def _update_msc_identity(self, cells: np.ndarray) -> None:
-        """Blind constellation class from the most recent ~3 frames of MSC cells."""
+        """Blind constellation class from the most recent ~3 frames of MSC cells.
+
+        Once the class has been confirmed twice in a row it is only re-checked
+        every ``MSC_ID_RECHECK`` frames: the FAC already signals the mode, this is
+        just a cross-check, and the classifier is the most expensive part of the
+        receiver.
+        """
         self._msc_recent.append(cells)
         del self._msc_recent[:-3]
-        if self.frames % 3 == 0 or self.msc_detected is None:
-            name, scores = identify_constellation(np.concatenate(self._msc_recent))
-            if name is not None:
-                self.msc_detected, self.msc_scores = name, scores
+        if not (self.frames % 3 == 0 or self.msc_detected is None):
+            return
+        if self._msc_stable >= 2 and self.msc_detected is not None:
+            if (self.frames - self._msc_checked) < self.MSC_ID_RECHECK:
+                return
+        name, scores = identify_constellation(np.concatenate(self._msc_recent), max_cells=1000)
+        self._msc_checked = self.frames
+        if name is not None:
+            self._msc_stable = self._msc_stable + 1 if name == self.msc_detected else 0
+            self.msc_detected, self.msc_scores = name, scores
 
     def _drop_lock(self) -> None:
         self.locked = False

@@ -14,9 +14,12 @@ transmitter in the tests) and ``fac_decode`` (soft Viterbi) plus the field parse
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+
+from . import drm_accel as _ax
 
 FAC_BITS = 72
 FAC_CELLS = 65
@@ -24,6 +27,8 @@ _SQ = 1.0 / np.sqrt(2.0)
 
 # generator polynomials of the mother code, 7-bit masks over (newest ... oldest)
 _GEN = (0o155, 0o117, 0o123, 0o155)          # 133, 171, 145, 133 (octal, standard notation)
+_GEN_NP = np.asarray(_GEN, dtype=np.int64)
+_PARITY_NP = np.asarray([bin(i).count("1") & 1 for i in range(128)], dtype=np.uint8)
 # FAC puncturing pattern (rate 3/5): outputs kept per trellis step, repeating
 _FAC_PUNCT = ((0, 1), (0,), (0, 1))
 _BIT_INTERLEAVER_T0 = 21
@@ -47,26 +52,12 @@ def crc8(bits: np.ndarray) -> int:
 
 def prbs(n: int) -> np.ndarray:
     """Energy-dispersal sequence, P(x)=x^9+x^5+1, register initialised to all ones."""
-    reg = 0x1FF
-    out = np.empty(n, dtype=np.uint8)
-    for i in range(n):
-        bit = ((reg >> 4) ^ (reg >> 8)) & 1
-        reg = ((reg << 1) | bit) & 0x1FF
-        out[i] = bit
-    return out
+    return _ax.prbs(int(n))
 
 
 def interleaver_table(n: int, t0: int = _BIT_INTERLEAVER_T0) -> np.ndarray:
     """Block interleaver permutation: pi(0)=0, pi(i)=(t0*pi(i-1)+q) mod s, skipping values >= n."""
-    s = 1 << int(np.floor(np.log2(n)) + 1)
-    q = s // 4 - 1
-    pi = np.zeros(n, dtype=np.int64)
-    for i in range(1, n):
-        v = (t0 * pi[i - 1] + q) % s
-        while v >= n:
-            v = (t0 * v + q) % s
-        pi[i] = v
-    return pi
+    return _ax.interleaver_table(int(n), int(t0))
 
 
 _PI130 = interleaver_table(2 * FAC_CELLS)
@@ -99,21 +90,26 @@ _OUT, _NEXT = _build_trellis()
 _SIGN = (1 - 2 * _OUT.astype(np.float64))           # +1 for bit 0, -1 for bit 1
 _N_STEPS = FAC_BITS + 6
 
+# Viterbi butterflies: predecessor states and the branch-metric sign tables for each of
+# them, so the hot loop is a plain dot product per state.
+_NS = np.arange(64)
+_P0 = _NS >> 1                        # predecessor with oldest bit 0
+_P1 = _P0 | 32                        # predecessor with oldest bit 1
+_U_OF = _NS & 1
+_SIGN0 = np.ascontiguousarray(_SIGN[_P0, _U_OF, :])
+_SIGN1 = np.ascontiguousarray(_SIGN[_P1, _U_OF, :])
 
-def _fac_pattern() -> List[Tuple[int, ...]]:
-    return [_FAC_PUNCT[i % len(_FAC_PUNCT)] for i in range(_N_STEPS)]
+
+@lru_cache(maxsize=4)
+def _fac_pattern_types() -> List[int]:
+    """Puncturing pattern type of every FAC trellis step."""
+    types = [{(0, 1): 3, (0,): 4}[_FAC_PUNCT[i % len(_FAC_PUNCT)]] for i in range(_N_STEPS)]
+    return tuple(types)
 
 
 def conv_encode_fac(bits72: np.ndarray) -> np.ndarray:
     """Convolutional encoding + puncturing of the 72 FAC bits (+6 zero tail bits) -> 130 bits."""
-    data = np.concatenate([np.asarray(bits72, dtype=np.uint8), np.zeros(6, dtype=np.uint8)])
-    sr = 0
-    out: List[int] = []
-    for i, keep in enumerate(_fac_pattern()):
-        sr = ((sr << 1) | int(data[i])) & 0x7F
-        for j in keep:
-            out.append(_parity(sr & _GEN[j]))
-    return np.array(out, dtype=np.uint8)
+    return _encode_steps(np.asarray(bits72, dtype=np.uint8), _fac_pattern_types())
 
 
 def viterbi_steps(steps: np.ndarray) -> Tuple[np.ndarray, float]:
@@ -122,49 +118,22 @@ def viterbi_steps(steps: np.ndarray) -> Tuple[np.ndarray, float]:
     Positive values favour bit 0.  The last 6 steps are the zero tail bits, so the path
     must end in state 0.  Returns (decoded bits incl. tail, normalised path metric).
     """
-    n_steps = steps.shape[0]
-    ns = np.arange(64)
-    p0 = ns >> 1                       # predecessor with oldest bit 0
-    p1 = p0 | 32                       # predecessor with oldest bit 1
-    u_of = ns & 1
-    # branch metrics of all steps at once: (n_steps, 64) for each of the two predecessors
-    bm = np.einsum("sub,nb->nsu", _SIGN, steps)
-    bm0 = bm[:, p0, u_of]
-    bm1 = bm[:, p1, u_of]
-    pm = np.full(64, -1e18)
-    pm[0] = 0.0
-    dec = np.zeros((n_steps, 64), dtype=np.int8)
-    for i in range(n_steps):
-        c0 = pm[p0] + bm0[i]
-        c1 = pm[p1] + bm1[i]
-        take1 = c1 > c0
-        pm = np.where(take1, c1, c0)
-        dec[i] = take1
-    state = 0
-    bits = np.zeros(n_steps, dtype=np.uint8)
-    for i in range(n_steps - 1, -1, -1):
-        b = int(dec[i, state])
-        bits[i] = state & 1
-        state = (state >> 1) | (b << 5)
-    return bits, float(pm[0] / max(np.abs(steps).sum(), 1e-12))
+    return _ax.viterbi_decode(np.asarray(steps, dtype=np.float64), _SIGN0, _SIGN1, _P0, _P1)
 
 
 def depuncture(soft: np.ndarray, step_types: List[int]) -> np.ndarray:
     """Spread received soft bits (transmission order) over the (n_steps, 4) trellis matrix."""
+    rows, cols = _depuncture_index(tuple(step_types))
     steps = np.zeros((len(step_types), 4), dtype=np.float64)
-    pos = 0
-    for i, t in enumerate(step_types):
-        for j in _PP_OUT[t]:
-            steps[i, j] = soft[pos]
-            pos += 1
-    assert pos == soft.size, (pos, soft.size)
+    soft = np.asarray(soft, dtype=np.float64)
+    assert soft.size == rows.size, (soft.size, rows.size)
+    steps[rows, cols] = soft
     return steps
 
 
 def viterbi_fac(soft: np.ndarray) -> Tuple[np.ndarray, float]:
     """Soft-decision Viterbi decoder for the punctured FAC code (130 deinterleaved soft bits)."""
-    types = [{(0, 1): 3, (0,): 4}[k] for k in _fac_pattern()]
-    return viterbi_steps(depuncture(soft, types))
+    return viterbi_steps(depuncture(soft, _fac_pattern_types()))
 
 
 # --------------------------------------------------------------------------
@@ -326,6 +295,7 @@ def fac_decode(cells: np.ndarray) -> FacResult:
 
 # trellis-step pattern type -> mother-code outputs transmitted (x0..x3)
 _PP_OUT = {0: (), 1: (0, 1, 2, 3), 2: (0, 1, 2), 3: (0, 1), 4: (0,), 5: (0, 2)}
+_PP_OUT_T = tuple(_PP_OUT[i] for i in range(6))   # hashable form for the accelerator cache
 
 #: [RX, RY, pattern types...]: RX input bits per period produce RY coded bits
 PUNCT_PATTERNS = (
@@ -364,14 +334,25 @@ def _steps_for(rate_idx: int, m_info: int, n_coded: int) -> List[int]:
 
 
 def _encode_steps(bits: np.ndarray, types: List[int]) -> np.ndarray:
+    """Punctured convolutional encoding of ``bits`` (+6 tail bits) following ``types``."""
     data = np.concatenate([np.asarray(bits, dtype=np.uint8), np.zeros(6, dtype=np.uint8)])
-    sr = 0
-    out: List[int] = []
+    out_j, starts, lens = _ax.step_layout(tuple(types), _PP_OUT_T)
+    return _ax.conv_encode_steps(data, _GEN_NP, _PARITY_NP, out_j, starts, lens)
+
+
+@lru_cache(maxsize=64)
+def _depuncture_index(types: Tuple[int, ...]) -> Tuple[np.ndarray, np.ndarray]:
+    """(row, column) positions of the received soft bits inside the (n_steps, 4) matrix."""
+    rows: List[int] = []
+    cols: List[int] = []
     for i, t in enumerate(types):
-        sr = ((sr << 1) | int(data[i])) & 0x7F
         for j in _PP_OUT[t]:
-            out.append(_parity(sr & _GEN[j]))
-    return np.array(out, dtype=np.uint8)
+            rows.append(i)
+            cols.append(j)
+    return (
+        np.asarray(rows, dtype=np.int64),
+        np.asarray(cols, dtype=np.int64),
+    )
 
 
 # --------------------------------------------------------------------------
