@@ -496,7 +496,7 @@ class DrmReceiver:
     RETRY_SECONDS = 0.5
     LOCK_MIN_COH = 0.30
     LOCK_LOSS_FRAMES = 4
-    MSC_ID_RECHECK = 30           # frames between blind MSC re-classifications once stable
+    MSC_ID_RECHECK = 100          # frames between blind MSC re-classifications once stable
 
     def __init__(self, in_rate: float = FW, so_hint: Optional[int] = None):
         self.in_rate = float(in_rate)

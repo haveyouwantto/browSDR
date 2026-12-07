@@ -219,11 +219,11 @@ class DRMDecoder(BaseDecoder):
         sdc_w["id"] = "sdc"
         widgets.append(sdc_w)
 
-        msc_name = rx.msc_detected or (
-            "16-QAM" if (info and info.msc_mode == 3) else "64-QAM"
-        )
+        # The FAC is authoritative for the MSC grid: the blind estimate is only a
+        # sanity check and is far too unreliable on weak signals to drive the view.
+        msc_name = "16-QAM" if (info is not None and info.msc_mode == 3) else "64-QAM"
         msc_ref, msc_scale = _qam_grid(msc_name)
-        msc_label = f"MSC cells ({rx.msc_detected})" if (rx.msc_detected and self._msc.size) else "MSC cells"
+        msc_label = f"MSC cells ({msc_name})" if self._msc.size else "MSC cells"
         msc_w = self.build_constellation(
             self._msc, label=msc_label, max_pts=2000, scale=msc_scale, ref=msc_ref,
         )
@@ -240,20 +240,13 @@ class DRMDecoder(BaseDecoder):
 
     @staticmethod
     def _msc_badge(rx: DrmReceiver, info) -> Dict[str, object]:
-        """MSC mode as signalled by the FAC, flagged when the constellation disagrees."""
+        """MSC mode as signalled by the FAC (authoritative; no blind cross-check shown)."""
         if not (info and rx.locked):
             return {"id": "msc_mode", "type": "badge", "label": "MSC", "value": "--", "tone": "neutral"}
-        signalled = "16-QAM" if info.msc_mode == 3 else "64-QAM"
-        value, tone = info.msc_name, "info"
-        det = rx.msc_detected
-        if det is not None:
-            if det == signalled:
-                value, tone = f"{info.msc_name} ✓", "ok"
-            else:
-                value, tone = f"{info.msc_name} ≠ {det}", "warn"
+        value = info.msc_name
         if rx.grid is not None:
             value += f" · N={rx.grid.n_mux}"
-        return {"id": "msc_mode", "type": "badge", "label": "MSC", "value": value, "tone": tone}
+        return {"id": "msc_mode", "type": "badge", "label": "MSC", "value": value, "tone": "ok"}
 
     @staticmethod
     def _label_badge(rx: DrmReceiver) -> Dict[str, object]:
