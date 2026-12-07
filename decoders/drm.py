@@ -8,7 +8,10 @@ parameters) and the Main Service Channel (time deinterleaver, multi-level decode
 stream extraction, text message) and shows the FAC, SDC and MSC constellations.
 
 xHE-AAC audio is decoded when the system has the Fraunhofer FDK AAC library
-(``decoders.drm_audio``); without it the audio output stays silent.  AAC services
+(``decoders.drm_audio``); without it the audio output stays silent.  The audio
+path is experimental: it decodes the super frame directory, conceals damaged
+super frames and resamples the result, but it has no bit reservoir handling and
+no AAC (non xHE-AAC) support yet.  AAC services
 are not decoded yet.
 """
 
@@ -335,7 +338,7 @@ class DRMDecoder(BaseDecoder):
         if au.coding_code == 3:                              # xHE-AAC: decoded when FDK is present
             if decoder is not None and decoder.available:
                 return {"id": "audio", "type": "badge", "label": "Audio",
-                        "value": f"{value} · FDK", "tone": "ok"}
+                        "value": f"{value} · FDK (exp.)", "tone": "warn"}
             return {"id": "audio", "type": "badge", "label": "Audio",
                     "value": f"{value} · no decoder", "tone": "warn"}
         return {"id": "audio", "type": "badge", "label": "Audio", "value": value, "tone": "info"}
