@@ -1,12 +1,15 @@
-"""DRM30 (Digital Radio Mondiale, MF/HF) decoder -- stage 5: FAC, SDC and MSC decoding (no audio decoder).
+"""DRM30 (Digital Radio Mondiale, MF/HF) decoder -- FAC, SDC, MSC and optional xHE-AAC audio.
 
 Locks onto a DRM signal centred in the channel, equalises it with the pilot
 cells, decodes the Fast Access Channel (CRC-checked channel parameters), identifies
 the MSC mode (signalled by the FAC and cross-checked blindly from the constellation),
 decodes the Service Description Channel (multiplex description, service labels, audio
 parameters) and the Main Service Channel (time deinterleaver, multi-level decoder,
-stream extraction, text message) and shows the FAC, SDC and MSC constellations.  The
-audio itself is not decoded, so the audio output is silent.
+stream extraction, text message) and shows the FAC, SDC and MSC constellations.
+
+xHE-AAC audio is decoded when the system has the Fraunhofer FDK AAC library
+(``decoders.drm_audio``); without it the audio output stays silent.  AAC services
+are not decoded yet.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
+from . import drm_audio
 from . import drm_dump
 from . import drm_tables as T
 from .base import BaseDecoder, DecoderContext
@@ -85,6 +89,10 @@ class DRMDecoder(BaseDecoder):
         self._msc: np.ndarray = np.zeros(0, dtype=np.complex64)
         # optional raw dump of the coded audio stream (BROWSDR_DRM_DUMP=<folder>)
         self.dump = drm_dump.DrmAudioDump()
+        # xHE-AAC audio decoding, only when the FDK AAC library is installed
+        self.audio = None
+        self._audio_config = b""
+        self._audio_sid = -1
 
     def reset(self) -> None:
         super().reset()
@@ -92,6 +100,10 @@ class DRMDecoder(BaseDecoder):
         self._fac = np.zeros(0, dtype=np.complex64)
         self._sdc = np.zeros(0, dtype=np.complex64)
         self._msc = np.zeros(0, dtype=np.complex64)
+        if self.audio is not None:
+            self.audio.reset()
+        self._audio_config = b""
+        self._audio_sid = -1
         if self.dump.enabled:
             self.dump.mark("reset")
 
@@ -108,12 +120,15 @@ class DRMDecoder(BaseDecoder):
                 self._msc = frame.msc_cells
             if frame.msc_frames and self.dump.enabled:
                 self._dump_audio(frame)
+            if frame.msc_frames:
+                self._feed_audio(frame)
         if not self.rx.locked:
             self._fac = np.zeros(0, dtype=np.complex64)
             self._sdc = np.zeros(0, dtype=np.complex64)
             self._msc = np.zeros(0, dtype=np.complex64)
-        # no audio decoder yet: keep the audio path alive with silence of the right length
-        audio = self._audio_chain(np.zeros(y.size, dtype=np.float32), apply_lpf=False)
+        # decoded xHE-AAC audio when the FDK library is available, silence otherwise
+        pcm = self.audio.pull(y.size) if self.audio is not None else np.zeros(y.size, dtype=np.float32)
+        audio = self._audio_chain(pcm, apply_lpf=False)
         if not capture_diag:
             return audio, None
 
@@ -156,7 +171,7 @@ class DRMDecoder(BaseDecoder):
                 "tone": "info" if (info and rx.locked) else "neutral",
             },
             self._label_badge(rx),
-            self._audio_badge(rx),
+            self._audio_badge(rx, self.audio),
             self._mux_badge(rx),
             self._msc_dec_metric(rx),
             self._stream_badge(rx),
@@ -245,6 +260,27 @@ class DRMDecoder(BaseDecoder):
         )
         return audio, widgets
 
+    def _feed_audio(self, frame) -> None:
+        """Hand the coded audio stream to the xHE-AAC decoder (created on demand)."""
+        info = self.rx.sdc_info.audio
+        if not info:
+            return
+        sid = min(info)
+        au = info[sid]
+        mux = self.rx.sdc_info.mux
+        stream_len = mux.streams[au.stream_id][1] if mux and au.stream_id < len(mux.streams) else 0
+        if self.audio is None or self._audio_sid != sid or self._audio_config != au.config:
+            if self.audio is not None:
+                self.audio.reset()
+            self.audio = drm_audio.XheAacAudio(au.config, stream_len, self.audio_rate)
+            self._audio_config = au.config
+            self._audio_sid = sid
+        if not self.audio.available:
+            return
+        for msc_frame in frame.msc_frames:
+            if au.stream_id < len(msc_frame.streams):
+                self.audio.push(msc_frame.streams[au.stream_id])
+
     def _dump_audio(self, frame) -> None:
         """Write the coded audio stream of the selected service to the debug folder."""
         audio = self.rx.sdc_info.audio
@@ -285,13 +321,21 @@ class DRMDecoder(BaseDecoder):
         return {"id": "label", "type": "badge", "label": "Service", "value": text.strip() or "(blank)", "tone": "ok"}
 
     @staticmethod
-    def _audio_badge(rx: DrmReceiver) -> Dict[str, object]:
+    def _audio_badge(rx: DrmReceiver, decoder=None) -> Dict[str, object]:
         audio = rx.sdc_info.audio if rx.locked else {}
         if not audio:
             return {"id": "audio", "type": "badge", "label": "Audio", "value": "--", "tone": "neutral"}
         au = audio[min(audio)]
-        tone = "warn" if au.opus_extension else "info"       # not decodable with a standard DRM audio decoder
-        return {"id": "audio", "type": "badge", "label": "Audio", "value": au.describe(), "tone": tone}
+        value = au.describe()
+        if au.opus_extension:
+            return {"id": "audio", "type": "badge", "label": "Audio", "value": value, "tone": "warn"}
+        if au.coding_code == 3:                              # xHE-AAC: decoded when FDK is present
+            if decoder is not None and decoder.available:
+                return {"id": "audio", "type": "badge", "label": "Audio",
+                        "value": f"{value} · FDK", "tone": "ok"}
+            return {"id": "audio", "type": "badge", "label": "Audio",
+                    "value": f"{value} · no decoder", "tone": "warn"}
+        return {"id": "audio", "type": "badge", "label": "Audio", "value": value, "tone": "info"}
 
     @staticmethod
     def _mux_badge(rx: DrmReceiver) -> Dict[str, object]:

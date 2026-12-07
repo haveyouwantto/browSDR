@@ -556,6 +556,8 @@ class AudioInfo:
     enhancement: bool
     coder_field: int
     extra: bytes = b""
+    #: codec specific configuration: the entity body from the audio coding field on
+    config: bytes = b""
 
     @property
     def opus_extension(self) -> bool:
@@ -624,8 +626,11 @@ def update_sdc_info(info: SdcInfo, block: SdcBlock) -> SdcInfo:
             info.audio[sid] = AudioInfo(
                 short_id=sid, stream_id=int_from_bits(b[2:4]), coding_code=int_from_bits(b[4:6]),
                 sbr=bool(b[6]), mode_code=int_from_bits(b[7:9]), rate_code=int_from_bits(b[9:12]),
-                text_flag=bool(b[12]), enhancement=bool(b[13]), coder_field=int_from_bits(b[14:17]),
+                text_flag=bool(b[12]), enhancement=bool(b[13]), coder_field=int_from_bits(b[14:19]),
                 extra=_bits_to_bytes(b[20:]),
+                # the DRM xHE-AAC static config: everything the decoder needs to
+                # parse the stream, starting at the audio coding field (clause 5.3.2)
+                config=_bits_to_bytes(b[4:]),
             )
         elif e.type == 8 and b.size >= 4 + 28:
             mjd, hh, mm = int_from_bits(b[4:21]), int_from_bits(b[21:26]), int_from_bits(b[26:32])
