@@ -591,6 +591,7 @@ class DrmReceiver:
         self._sym_count = 0
         self._prev_fp: Optional[np.ndarray] = None
         self._fac_acc: Dict[int, np.ndarray] = {}
+        self._fac_w: Dict[int, np.ndarray] = {}
         self._eq_buf: Dict[int, Dict[int, np.ndarray]] = {}
         self._eq_w: Dict[int, Dict[int, np.ndarray]] = {}
         self._fac_done: Dict[int, Tuple[np.ndarray, "drm_fec.FacResult", float]] = {}
@@ -853,6 +854,8 @@ class DrmReceiver:
             cars, order = g.fac_by_sym[s]
             acc = self._fac_acc.setdefault(fno, np.full(FAC_CELLS, np.nan + 0j))
             acc[order] = xe[cars]
+            wacc = self._fac_w.setdefault(fno, np.zeros(FAC_CELLS))
+            wacc[order] = (h.real * h.real + h.imag * h.imag)[cars]
         if s == g.fac_syms[-1]:
             self._decode_fac(fno)
         if s != g.nsym - 1:
@@ -868,7 +871,7 @@ class DrmReceiver:
         err = float(np.mean(np.abs(cells - dec) ** 2))
         mer = 10.0 * math.log10(1.0 / max(err, 1e-9))
         self.fac_mer_db = mer
-        res = drm_fec.fac_decode(cells)
+        res = drm_fec.fac_decode(cells, self._fac_w.pop(fno, None))
         self.fac_total += 1
         self._fac_done[fno] = (cells, res, mer)
         if not res.crc_ok:
@@ -890,11 +893,13 @@ class DrmReceiver:
         buf = self._eq_buf.pop(fno, {})
         wbuf = self._eq_w.pop(fno, {})
         self._fac_acc.pop(fno, None)
+        self._fac_w.pop(fno, None)
         done = self._fac_done.pop(fno, None)
         self._frame_no += 1
         self._eq_buf = {k: v for k, v in self._eq_buf.items() if k >= self._frame_no - 2}
         self._eq_w = {k: v for k, v in self._eq_w.items() if k >= self._frame_no - 2}
         self._fac_acc = {k: v for k, v in self._fac_acc.items() if k >= self._frame_no - 2}
+        self._fac_w = {k: v for k, v in self._fac_w.items() if k >= self._frame_no - 2}
         self._fac_done = {k: v for k, v in self._fac_done.items() if k >= self._frame_no - 2}
         if done is None or len(buf) < g.nsym or not self.locked:
             return None
@@ -907,10 +912,15 @@ class DrmReceiver:
             sdc_cells = np.concatenate(
                 [buf[sy][g.sdc_idx[sy]] for sy in g.sdc_syms], dtype=np.complex64
             )
+            sdc_w = None
+            if wbuf:
+                sdc_w = np.concatenate(
+                    [wbuf[sy][g.sdc_idx[sy]] for sy in g.sdc_syms], dtype=np.float32
+                )
             if self._sdc_mode is not None:
                 sdc_mer = _sdc_mer(sdc_cells, self._sdc_mode)
                 self.sdc_mer_db = sdc_mer
-                sdc_res = drm_fec.sdc_decode(sdc_cells, self._sdc_mode)
+                sdc_res = drm_fec.sdc_decode(sdc_cells, self._sdc_mode, sdc_w)
                 self.sdc_total += 1
                 self.sdc_ber = sdc_res.ber
                 if sdc_res.crc_ok:

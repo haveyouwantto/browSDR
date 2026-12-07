@@ -348,6 +348,11 @@ class XheAacAudio:
         return self._decoder.ready
 
     @property
+    def stream_len(self) -> int:
+        """Length of one multiplex frame of this audio stream (from the SDC)."""
+        return self._stream_len
+
+    @property
     def sample_rate(self) -> int:
         return int(self._decoder.sample_rate or 0)
 
@@ -391,8 +396,11 @@ class XheAacAudio:
                 if self._decoder.sample_rate and self._rate != self._decoder.sample_rate:
                     self._set_rate(float(self._decoder.sample_rate))
             if pcm is None:
+                # even the concealment refused (no decoder state yet): keep the
+                # timeline intact with a silent frame of the nominal length
+                pcm = np.zeros(int(self._decoder.frame_size or 4096), dtype=np.float32)
+                decoded = False
                 self.errors += 1
-                continue
             if decoded:
                 self.frames += 1
             else:

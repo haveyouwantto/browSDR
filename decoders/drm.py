@@ -96,6 +96,7 @@ class DRMDecoder(BaseDecoder):
         self.audio = None
         self._audio_config = b""
         self._audio_sid = -1
+        self._audio_next_index = None
 
     def reset(self) -> None:
         super().reset()
@@ -107,6 +108,7 @@ class DRMDecoder(BaseDecoder):
             self.audio.reset()
         self._audio_config = b""
         self._audio_sid = -1
+        self._audio_next_index = None
         if self.dump.enabled:
             self.dump.mark("reset")
 
@@ -278,9 +280,17 @@ class DRMDecoder(BaseDecoder):
             self.audio = drm_audio.XheAacAudio(au.config, stream_len, self.audio_rate)
             self._audio_config = au.config
             self._audio_sid = sid
+            self._audio_next_index = None
         if not self.audio.available:
             return
+        stream_len = self.audio.stream_len
         for msc_frame in frame.msc_frames:
+            # keep the audio stream aligned when multiplex frames were lost: the
+            # super frame header CRC will reject the filler and conceal it
+            if self._audio_next_index is not None and msc_frame.index > self._audio_next_index:
+                for _ in range(min(msc_frame.index - self._audio_next_index, 3)):
+                    self.audio.push(bytes(stream_len))
+            self._audio_next_index = msc_frame.index + 1
             if au.stream_id < len(msc_frame.streams):
                 self.audio.push(msc_frame.streams[au.stream_id])
 
@@ -334,6 +344,9 @@ class DRMDecoder(BaseDecoder):
             return {"id": "audio", "type": "badge", "label": "Audio", "value": value, "tone": "warn"}
         if au.coding_code == 3:                              # xHE-AAC: decoded when FDK is present
             if decoder is not None and decoder.available:
+                if decoder.frames == 0:
+                    return {"id": "audio", "type": "badge", "label": "Audio",
+                            "value": f"{value} · waiting", "tone": "info"}
                 return {"id": "audio", "type": "badge", "label": "Audio",
                         "value": f"{value} · FDK (exp.)", "tone": "warn"}
             return {"id": "audio", "type": "badge", "label": "Audio",

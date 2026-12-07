@@ -270,12 +270,28 @@ class FacResult:
     margin: float
 
 
-def fac_decode(cells: np.ndarray) -> FacResult:
+def _weighted(soft: np.ndarray, weights) -> np.ndarray:
+    """Scale soft values by channel power (|H|^2) with a bounded, normalised weight."""
+    if weights is None:
+        return soft
+    w = np.asarray(weights, dtype=np.float64).ravel()
+    if w.size * 2 == soft.size:                 # one weight per cell, two soft values
+        w = np.repeat(w, 2)
+    if w.size != soft.size:
+        return soft
+    scale = float(np.mean(w))
+    if not np.isfinite(scale) or scale <= 0.0:
+        return soft
+    return soft * np.clip(w / scale, 0.05, 4.0)
+
+
+def fac_decode(cells: np.ndarray, weights=None) -> FacResult:
     """Decode 65 equalised FAC cells (any scale) into the FAC word and fields."""
     z = np.asarray(cells, dtype=np.complex128)
     soft = np.empty(2 * FAC_CELLS)
     soft[0::2] = z.real
     soft[1::2] = z.imag
+    soft = _weighted(soft, weights)
     deint = np.empty_like(soft)
     deint[_PI130] = soft                                # inverse of out[i] = in[pi(i)]
     bits78, margin = viterbi_fac(deint)
@@ -483,7 +499,7 @@ def _llr_axis(x: np.ndarray, hard_y0: Optional[np.ndarray]) -> np.ndarray:
     return d[rows, base + 1] - d[rows, base]
 
 
-def sdc_decode(cells: np.ndarray, sdc_mode: int) -> SdcResult:
+def sdc_decode(cells: np.ndarray, sdc_mode: int, weights=None) -> SdcResult:
     """Decode equalised SDC cells (unit power) into the SDC block."""
     z = np.asarray(cells, dtype=np.complex128)
     n_cells = z.size
@@ -498,11 +514,13 @@ def sdc_decode(cells: np.ndarray, sdc_mode: int) -> SdcResult:
         if sdc_mode == 1:
             soft = np.empty(n2)
             soft[0::2], soft[1::2] = z.real, z.imag
+            soft = _weighted(soft, weights)
         else:
             soft = np.empty(n2)
             h0 = None if li == 0 else y0_hard
             soft[0::2] = _llr_axis(z.real, None if li == 0 else h0[0::2])
             soft[1::2] = _llr_axis(z.imag, None if li == 0 else h0[1::2])
+            soft = _weighted(soft, weights)
         deint = np.empty_like(soft)
         deint[pi] = soft
         types = _steps_for(rate, m, n2)
