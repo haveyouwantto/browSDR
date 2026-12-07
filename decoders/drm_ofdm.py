@@ -774,8 +774,11 @@ class DrmReceiver:
         if self.wiener and len(uk) >= self.WIENER_MIN_PILOTS:
             sigma2 = None
             if diffs:
+                # the probe also sees the channel change between the two symbols, so
+                # halve it: over-estimating the noise makes the Wiener filter smooth
+                # away real fast-fading structure
                 dv = np.concatenate(diffs)
-                sigma2 = 0.5 * float(np.mean(np.abs(dv) ** 2))
+                sigma2 = 0.25 * float(np.mean(np.abs(dv) ** 2))
             wiener = self._wiener(uk, hh, grid_i, sigma2)
             if wiener is not None:
                 return wiener
