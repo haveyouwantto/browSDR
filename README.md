@@ -189,6 +189,21 @@ See [PROTOCOL.md](PROTOCOL.md) for the complete wire-format specification (gzipp
 | `GET /audio/{session}.pcm` | Lossless raw stereo `s16le` stream (I=L, Q=R in `RAW` mode, rate matches selected bandwidth) |
 | `GET /audio/{session}.wav` | Lossless streaming `s16le` WAV (stereo I=L, Q=R) |
 
+## Debug dumps
+
+xHE-AAC audio is decoded when the system provides the Fraunhofer FDK AAC library: the plugin looks for `libfdk-aac` with `ctypes.util.find_library` (or the path in `BROWSDR_DRM_FDK`) and stays silent when it is absent, so no extra dependency is required. On Debian/Ubuntu `apt install libfdk-aac2` (non-free) is enough; the audio badge shows `xHE-AAC · mono · 32 kHz · FDK` when a decoder is active and `· no decoder` otherwise. The xHE-AAC audio path is marked **experimental** in the UI: it decodes the super frame directory, conceals damaged super frames and resamples the result, but the bit reservoir level is not interpreted and AAC (non xHE-AAC) services are still silent.
+
+Super frames whose multiplex frame arrived with a bit error rate above 5% are not decoded (an entropy coded payload would turn into noise) but concealed with the decoder's own error concealment, which keeps the audio timing intact.
+
+The DRM decoder can write what it actually decodes to a folder, for offline analysis with Dream, ffmpeg or a custom decoder:
+
+```bash
+BROWSDR_DRM_DUMP=1 .venv/bin/python main.py          # -> ./drm_dump
+BROWSDR_DRM_DUMP=/tmp/drmout .venv/bin/python main.py
+```
+
+Per audio service it writes `audio_<sid>.bin` (the raw coded MSC stream — exactly the bytes an AAC/Opus decoder consumes), `index.jsonl` (one line per 400 ms frame: file offset, byte count, BER, erased fraction and the 12-bit audio frame borders) and `meta.json` (service label, audio coding/mode/sample rate/SBR, multiplex protection levels and stream lengths). Dumping is best effort: an unwritable path silently disables it, and a byte budget stops runaway files. Unset the variable (or set it to `0`) to turn it off.
+
 ## Tests
 
 ```bash

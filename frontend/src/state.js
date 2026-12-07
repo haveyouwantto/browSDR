@@ -1,6 +1,6 @@
 export const CANVAS_FONT_MONO = '"JetBrains Mono", "Cascadia Mono", "Consolas", "Roboto Mono", ui-monospace, monospace';
 
-export const MODES = ['AM', 'SAM', 'SAM-U', 'SAM-L', 'DSB', 'USB', 'LSB', 'CW', 'NFM', 'WFM', 'RAW', 'PSK31', 'RTTY', 'NAVTEX', 'WWV'];
+export const MODES = ['AM', 'SAM', 'SAM-U', 'SAM-L', 'DSB', 'USB', 'LSB', 'CW', 'NFM', 'WFM', 'RAW', 'PSK31', 'RTTY', 'NAVTEX', 'WWV', 'DRM'];
 
 export const MODE_GROUPS = {
     AM: ['AM', 'SAM', 'SAM-U', 'SAM-L'],
@@ -32,6 +32,12 @@ export const ADV_DECODERS = [
         badge: '100 Hz · SAM BCD',
         desc: 'NIST WWV / WWVH time code (progressive UTC reveal)',
     },
+    {
+        mode: 'DRM',
+        name: 'DRM',
+        badge: 'DRM30 · FAC SDC MSC data',
+        desc: 'Digital Radio Mondiale (MF/HF): FAC, SDC and MSC decoding (labels, stream data, text message), constellations',
+    },
 ];
 
 export const ADV_MODES = ADV_DECODERS.map(d => d.mode);
@@ -53,6 +59,7 @@ export const bwPresets = {
     'RTTY': [500, 1000, 2400],
     'NAVTEX': [500, 1000, 2400],
     'WWV': [3000, 6000, 9000],
+    'DRM': [4500, 5000, 9000, 10000, 18000, 20000],
 };
 
 export const PREFS_KEY = 'browSDR.prefs';

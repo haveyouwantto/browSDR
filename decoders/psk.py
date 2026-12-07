@@ -349,8 +349,11 @@ class BpskDemodulator:
         """Residual carrier frequency offset tracked by the Costas loop (Hz)."""
         return float(self._freq * self.symbol_rate / (2.0 * np.pi))
 
-    def constellation_points(self) -> np.ndarray:
+    def constellation_points(self, consume: bool = False) -> np.ndarray:
         """Recent unit-RMS normalized BPSK constellation symbols."""
         if self._const_ring is None or not self._const_ring:
             return np.zeros(0, dtype=np.complex64)
-        return normalize_constellation(np.asarray(self._const_ring, dtype=np.complex64))
+        pts = normalize_constellation(np.asarray(self._const_ring, dtype=np.complex64))
+        if consume:
+            self._const_ring.clear()
+        return pts

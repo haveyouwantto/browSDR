@@ -107,7 +107,7 @@ class PSK31Decoder(BaseDecoder):
             rrc_alpha=1.0,
             costas_bw=0.045,
             max_freq_offset_hz=12.0,
-            constellation_len=128,
+            constellation_len=max(1, round(31.25 * 0.125)),
         )
 
         # Coarse carrier acquisition probe (~3 kHz complex buffer)
@@ -306,9 +306,11 @@ class PSK31Decoder(BaseDecoder):
             self.log.widget("text", "Decoded Text", mono=True),
         ]
         const_w = self.build_constellation(
-            self.bpsk.constellation_points(), label="PSK31 BPSK"
+            self.bpsk.constellation_points(),
+            label="PSK31 BPSK",
+            scale=1.2,
+            ref=[[-1.0, 0.0], [1.0, 0.0]],
         )
-        const_w["ref"] = [[-1.0, 0.0], [1.0, 0.0]]
         widgets.append(const_w)
 
         half_khz = round(0.5 * self.bw / 1000.0, 2)

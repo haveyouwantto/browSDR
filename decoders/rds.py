@@ -209,7 +209,7 @@ class RdsDecoder:
         self._have_z_prev: bool = False
         self._phase_score: List[float] = [0.0, 0.0]
         self._locked_phase: int = 0
-        self._const_ring: deque = deque(maxlen=128)
+        self._const_ring: deque = deque(maxlen=max(1, round(self.CHIP_RATE * 0.5 * 0.125)))
 
         # Bit / block / group state
         self._synced: bool = False
@@ -497,10 +497,13 @@ class RdsDecoder:
     def snr_db(self) -> Optional[float]:
         return self.bpsk.snr_db()
 
-    def constellation_points(self) -> np.ndarray:
+    def constellation_points(self, consume: bool = False) -> np.ndarray:
         if not self._const_ring:
             return np.zeros(0, dtype=np.complex64)
-        return normalize_constellation(np.asarray(self._const_ring, dtype=np.complex64))
+        pts = normalize_constellation(np.asarray(self._const_ring, dtype=np.complex64))
+        if consume:
+            self._const_ring.clear()
+        return pts
 
     @property
     def ps(self) -> str:

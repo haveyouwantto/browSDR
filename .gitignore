@@ -22,3 +22,4 @@ rtl_tcp_async.py
 *.npy
 *.log
 nohup.out
+drm_dump/
