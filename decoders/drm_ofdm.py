@@ -22,6 +22,7 @@ frequency (``k = 0``, unused); the receiver expects the DRM channel centred on
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -43,7 +44,16 @@ FAC_CELLS = 65
 
 
 class FracResampler:
-    """Streaming windowed-sinc resampler for complex baseband (any ratio)."""
+    """Streaming windowed-sinc resampler for complex baseband (any ratio).
+
+    The filter is tabulated on a fixed grid of fractional phases, so a block only
+    costs one gather and one dot product per output sample instead of rebuilding a
+    Kaiser-windowed sinc (``np.i0``/``np.sinc``) every time - the per-block cost of
+    the naive form dominated the whole DRM receiver at 24 094 -> 24 000 Hz.
+    """
+
+    #: fractional-phase resolution of the polyphase table (1/512 sample)
+    PHASES = 512
 
     def __init__(self, in_rate: float, out_rate: float, taps: int = 32, beta: float = 8.0):
         self.in_rate = float(in_rate)
@@ -54,7 +64,19 @@ class FracResampler:
         self.cut = min(1.0, 1.0 / self.ratio) * 0.94
         self.beta = float(beta)
         self._i0_beta = float(np.i0(beta))
+        self._j = np.arange(-self.half + 1, self.half + 1, dtype=np.int64)
+        self._taps = self._design()
         self.reset()
+
+    def _design(self) -> np.ndarray:
+        """Kaiser-windowed sinc for every fractional phase, DC-normalised."""
+        f = np.arange(self.PHASES, dtype=np.float64) / self.PHASES
+        t = self._j[None, :] - f[:, None]
+        arg = np.clip(1.0 - (t / self.half) ** 2, 0.0, None)
+        win = np.i0(self.beta * np.sqrt(arg)) / self._i0_beta
+        h = self.cut * np.sinc(self.cut * t) * win
+        h /= np.maximum(h.sum(axis=1, keepdims=True), 1e-9)
+        return np.ascontiguousarray(h, dtype=np.float32)
 
     def reset(self) -> None:
         self._buf = np.zeros(self.L, dtype=np.complex64)
@@ -74,13 +96,8 @@ class FracResampler:
         n_out = int((last - self._pos) // self.ratio) + 1
         p = self._pos + np.arange(n_out, dtype=np.float64) * self.ratio
         i0 = np.floor(p).astype(np.int64)
-        f = p - i0
-        j = np.arange(-self.half + 1, self.half + 1)
-        t = j[None, :] - f[:, None]
-        arg = np.clip(1.0 - (t / self.half) ** 2, 0.0, None)
-        win = np.i0(self.beta * np.sqrt(arg)) / self._i0_beta
-        h = (self.cut * np.sinc(self.cut * t) * win).astype(np.float32)
-        y = np.einsum("nl,nl->n", buf[i0[:, None] + j[None, :]], h)
+        phase = np.rint((p - i0) * self.PHASES).astype(np.int64) % self.PHASES
+        y = np.einsum("nl,nl->n", buf[i0[:, None] + self._j[None, :]], self._taps[phase])
         p_next = p[-1] + self.ratio
         drop = max(0, int(math.floor(p_next)) - self.half)
         self._buf = buf[drop:]
@@ -497,6 +514,7 @@ class DrmReceiver:
     LOCK_MIN_COH = 0.30
     LOCK_LOSS_FRAMES = 4
     MSC_ID_RECHECK = 100          # frames between blind MSC re-classifications once stable
+    WIENER_MIN_PILOTS = 6         # fewer pilot estimates than this: keep the linear interpolation
 
     def __init__(self, in_rate: float = FW, so_hint: Optional[int] = None):
         self.in_rate = float(in_rate)
@@ -538,6 +556,9 @@ class DrmReceiver:
         self.sdc_info = drm_fec.SdcInfo()
         self.msc_detected: Optional[str] = None       # blind classification of the MSC grid
         self.msc_scores: Dict[str, float] = {}
+        # Wiener (MMSE) channel interpolation instead of the plain linear one
+        self.wiener = os.environ.get("BROWSDR_DRM_NO_WIENER", "").strip().lower() not in (
+            "1", "true", "yes", "on")
         self._msc_recent: List[np.ndarray] = []
         self._msc_stable = 0                          # consecutive identical classifications
         self._msc_checked = -10 ** 9                  # frame index of the last classification
@@ -715,7 +736,7 @@ class DrmReceiver:
         g = self.grid
         rec = self._hist[e]
         s = rec["s"]
-        ks_all, h_all = [], []
+        ks_all, h_all, diffs = [], [], []
         for n in range(g.y):
             lat = g.row_idx[n]
             d = (s - n) % g.y
@@ -731,6 +752,7 @@ class DrmReceiver:
             if hp is not None and hn is not None:
                 w = d / g.y
                 h = (1.0 - w) * hv + w * hnv
+                diffs.append(hv - hnv)      # noise probe: same pilots, y symbols apart
             else:
                 h = hv if hp is not None else hnv
             ks_all.append(lat)
@@ -749,7 +771,65 @@ class DrmReceiver:
         uk, ui = np.unique(kk, return_index=True)
         hh = hh[ui]
         grid_i = np.arange(g.nk)
+        if self.wiener and len(uk) >= self.WIENER_MIN_PILOTS:
+            sigma2 = None
+            if diffs:
+                dv = np.concatenate(diffs)
+                sigma2 = 0.5 * float(np.mean(np.abs(dv) ** 2))
+            wiener = self._wiener(uk, hh, grid_i, sigma2)
+            if wiener is not None:
+                return wiener
         return np.interp(grid_i, uk, hh.real) + 1j * np.interp(grid_i, uk, hh.imag)
+
+    def _wiener(self, uk: np.ndarray, hh: np.ndarray, grid_i: np.ndarray,
+                sigma2: Optional[float] = None) -> Optional[np.ndarray]:
+        """Wiener filtering of the channel estimate in the delay domain.
+
+        The linearly interpolated estimate is transformed to its impulse response,
+        every tap is scaled by ``|h_tau|^2 / (|h_tau|^2 + sigma^2/N)`` (the MMSE gain
+        for that tap) and the result is transformed back.  Taps that only carry noise
+        are attenuated, real echoes - including the ones that fall outside the guard
+        interval because of the receiver's timing offset - are kept, and no matrix
+        inversion is involved, so it stays stable on flat and multipath channels
+        alike.  ``sigma2`` is the per-carrier noise power measured on the pilots.
+        """
+        g = self.grid
+        n = int(g.N)
+        if n < 16 or uk.size < self.WIENER_MIN_PILOTS:
+            return None
+        if sigma2 is None or not np.isfinite(sigma2) or sigma2 <= 0.0:
+            sigma2 = self._pilot_noise(hh, uk)
+        if sigma2 is None:
+            return None
+        lin = np.interp(grid_i, uk, hh.real) + 1j * np.interp(grid_i, uk, hh.imag)
+        full = np.zeros(n, dtype=np.complex128)
+        full[g.k % n] = lin
+        ir = np.fft.ifft(full)
+        power = ir.real * ir.real + ir.imag * ir.imag
+        noise_tap = float(sigma2) / n
+        signal = np.clip(power - noise_tap, 0.0, None)
+        gain = signal / (signal + noise_tap + 1e-30)
+        filtered = np.fft.fft(ir * gain)
+        return filtered[g.k % n]
+
+    @staticmethod
+    def _pilot_noise(hh: np.ndarray, uk: np.ndarray) -> Optional[float]:
+        """Noise variance of the pilot estimates from their residual to the neighbours.
+
+        Only used when no time-domain probe is available (start of a lock): for a
+        slowly varying channel the second difference of the pilots is dominated by
+        noise, so ``|h[i] - (h[i-1]+h[i+1])/2|^2`` scaled by 2/3 estimates it.  The
+        value is capped at a quarter of the mean pilot power so that a strongly
+        frequency-selective channel cannot make the filter over-cautious.
+        """
+        if hh.size < 5 or np.any(np.diff(uk) <= 0):
+            return None
+        res = hh[1:-1] - 0.5 * (hh[:-2] + hh[2:])
+        var = float(np.mean(np.abs(res) ** 2)) * (2.0 / 3.0)
+        ref = float(np.mean(np.abs(hh) ** 2))
+        if not np.isfinite(var) or ref <= 0.0:
+            return None
+        return max(min(var, 0.25 * ref), 1e-9 * ref)
 
     def _equalise(self, e: int) -> Optional[FacFrame]:
         """Equalise symbol counter ``e``; return a finished frame after its last symbol."""
