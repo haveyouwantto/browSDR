@@ -191,10 +191,26 @@ class MscBlock:
     level_ber: List[float]
 
 
-def msc_decode(cells: np.ndarray, lay: MscLayout) -> MscBlock:
-    """Multi-level soft decoding of one (deinterleaved) multiplex frame."""
+def msc_decode(cells: np.ndarray, lay: MscLayout, weights: Optional[np.ndarray] = None) -> MscBlock:
+    """Multi-level soft decoding of one (deinterleaved) multiplex frame.
+
+    ``weights`` is the per-cell channel power (|H|^2).  The cells are equalised to
+    unit power, so their noise power is sigma^2 / |H|^2: scaling the soft values by
+    |H|^2 gives the Viterbi decoder the channel state information it needs to
+    discount carriers that sat in a fade.
+    """
     z = np.asarray(cells, dtype=np.complex128)
     n2 = 2 * lay.n_mux
+    w = None
+    if weights is not None:
+        w = np.asarray(weights, dtype=np.float64).ravel()
+        if w.size == n2 // 2:           # one weight per cell, two soft values each
+            w = np.repeat(w, 2)
+        if w.size != n2:
+            w = None
+        else:
+            scale = float(np.mean(w))
+            w = np.clip(w / scale, 0.05, 4.0) if scale > 0.0 else None
     prefix_re = np.zeros(lay.n_mux, dtype=int)
     prefix_im = np.zeros(lay.n_mux, dtype=int)
     lvl_bits: List[np.ndarray] = []
@@ -203,6 +219,8 @@ def msc_decode(cells: np.ndarray, lay: MscLayout) -> MscBlock:
         soft = np.empty(n2)
         soft[0::2] = _axis_llr(z.real, lay.table, lay.levels, p, prefix_re)
         soft[1::2] = _axis_llr(z.imag, lay.table, lay.levels, p, prefix_im)
+        if w is not None:
+            soft *= w
         perm = lay.bit_perm(p)
         deint = soft
         if perm is not None:
@@ -262,13 +280,20 @@ class TimeDeinterleaver:
         self.pi = symbol_interleaver_table(n_mux)
         self.mem: Dict[int, np.ndarray] = {}
         self.got: Dict[int, np.ndarray] = {}
+        self.wmem: Dict[int, np.ndarray] = {}
+        self.last_weights: Optional[np.ndarray] = None
         self.first: Optional[int] = None
         # the cell positions written by each of the ``depth`` frames never change
         self._src = [np.arange(k, n_mux, depth) for k in range(depth)]
         self._dst = [self.pi[idx] for idx in self._src]
 
-    def push(self, index: int, cells: Optional[np.ndarray]) -> Optional[Tuple[int, np.ndarray, float]]:
-        """``cells=None`` marks a missing frame: nothing is written, its cells stay erased."""
+    def push(self, index: int, cells: Optional[np.ndarray],
+             weights: Optional[np.ndarray] = None) -> Optional[Tuple[int, np.ndarray, float]]:
+        """``cells=None`` marks a missing frame: nothing is written, its cells stay erased.
+
+        ``weights`` (channel power per cell) is deinterleaved like the cells and left in
+        :attr:`last_weights` for the block that :meth:`push` returns.
+        """
         n, d = self.n, self.depth
         if self.first is None:
             self.first = index
@@ -277,16 +302,20 @@ class TimeDeinterleaver:
             if tgt not in self.mem:
                 self.mem[tgt] = np.zeros(n, dtype=np.complex128)
                 self.got[tgt] = np.zeros(n, dtype=bool)
+                self.wmem[tgt] = np.ones(n, dtype=np.float32)
             if cells is None:
                 continue
             src, dst = self._src[k], self._dst[k]
             self.mem[tgt][dst] = cells[src]
             self.got[tgt][dst] = True
+            if weights is not None and np.size(weights) == n:
+                self.wmem[tgt][dst] = weights[src]
         done = index - (d - 1)
         for old in [k for k in self.mem if k < done]:
-            del self.mem[old], self.got[old]
+            del self.mem[old], self.got[old], self.wmem[old]
         if done in self.mem:
             erased = 1.0 - float(self.got[done].mean())
+            self.last_weights = self.wmem.pop(done, None)
             return done, self.mem.pop(done), erased
         return None
 
@@ -482,7 +511,7 @@ class MscDecoder:
         self.deint = TimeDeinterleaver(n_mux, D_SHORT if short_interleaver else D_LONG)
         return True
 
-    def push(self, index: int, cells: np.ndarray) -> Optional[MscFrame]:
+    def push(self, index: int, cells: np.ndarray, weights: Optional[np.ndarray] = None) -> Optional[MscFrame]:
         """Add one received multiplex frame; return a decoded frame when one completes."""
         if self.layout is None or self.deint is None:
             return None
@@ -491,13 +520,13 @@ class MscDecoder:
             for miss in range(self.next_index, index):
                 self.deint.push(miss, None)
         self.next_index = index + 1
-        res = self.deint.push(index, np.asarray(cells, dtype=np.complex128))
+        res = self.deint.push(index, np.asarray(cells, dtype=np.complex128), weights)
         if res is None:
             return None
         done, block, erased = res
         if erased > 0.0:
             return None                 # incomplete at start-up: not decodable yet
-        blk = msc_decode(block, self.layout)
+        blk = msc_decode(block, self.layout, self.deint.last_weights)
         self.frames += 1
         self.last_ber = blk.ber
         return MscFrame(done, self.layout.split_streams(blk.bits, self.streams_def), blk.ber, erased)

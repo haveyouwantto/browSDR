@@ -550,6 +550,7 @@ class DrmReceiver:
         self.text = drm_msc.TextMessageDecoder()
         self.audio_sf: Optional[drm_msc.AudioSuperframe] = None
         self._sf_msc: Dict[int, Dict[int, np.ndarray]] = {}
+        self._sf_msc_w: Dict[int, Dict[int, np.ndarray]] = {}
         self.sdc_ok = 0
         self.sdc_total = 0
         self.sdc_ber = 0.0
@@ -591,9 +592,11 @@ class DrmReceiver:
         self._prev_fp: Optional[np.ndarray] = None
         self._fac_acc: Dict[int, np.ndarray] = {}
         self._eq_buf: Dict[int, Dict[int, np.ndarray]] = {}
+        self._eq_w: Dict[int, Dict[int, np.ndarray]] = {}
         self._fac_done: Dict[int, Tuple[np.ndarray, "drm_fec.FacResult", float]] = {}
         self._sf_offset: Optional[int] = None
         self._sf_msc = {}
+        self._sf_msc_w = {}
         self.msc_dec = drm_msc.MscDecoder()
         self.text = drm_msc.TextMessageDecoder()
         self.audio_sf = None
@@ -843,6 +846,9 @@ class DrmReceiver:
         xe = rec["x"] / h
         fno = self._frame_no
         self._eq_buf.setdefault(fno, {})[s] = xe
+        # |H|^2 per cell: the equalised cell noise is sigma^2 / |H|^2, so this is the
+        # channel state information the Viterbi decoder needs
+        self._eq_w.setdefault(fno, {})[s] = (h.real * h.real + h.imag * h.imag).astype(np.float32)
         if s in g.fac_by_sym:
             cars, order = g.fac_by_sym[s]
             acc = self._fac_acc.setdefault(fno, np.full(FAC_CELLS, np.nan + 0j))
@@ -882,10 +888,12 @@ class DrmReceiver:
     def _finish_frame(self, fno: int) -> Optional[FacFrame]:
         g = self.grid
         buf = self._eq_buf.pop(fno, {})
+        wbuf = self._eq_w.pop(fno, {})
         self._fac_acc.pop(fno, None)
         done = self._fac_done.pop(fno, None)
         self._frame_no += 1
         self._eq_buf = {k: v for k, v in self._eq_buf.items() if k >= self._frame_no - 2}
+        self._eq_w = {k: v for k, v in self._eq_w.items() if k >= self._frame_no - 2}
         self._fac_acc = {k: v for k, v in self._fac_acc.items() if k >= self._frame_no - 2}
         self._fac_done = {k: v for k, v in self._fac_done.items() if k >= self._frame_no - 2}
         if done is None or len(buf) < g.nsym or not self.locked:
@@ -909,25 +917,32 @@ class DrmReceiver:
                     self.sdc_ok += 1
                     drm_fec.update_sdc_info(self.sdc_info, sdc_res.block)
 
-        msc_cells = msc_mer = None
+        msc_cells = msc_mer = msc_w = None
         if frame_pos is not None:
             msc_cells = np.concatenate(
                 [buf[sy][g.msc_idx[frame_pos][sy]] for sy in range(g.nsym)], dtype=np.complex64
             )
+            if wbuf:
+                msc_w = np.concatenate(
+                    [wbuf[sy][g.msc_idx[frame_pos][sy]] for sy in range(g.nsym)], dtype=np.float32
+                )
             if frame_pos == 2 and g.n_dummy:
                 msc_cells = msc_cells[: msc_cells.size - g.n_dummy]
+                if msc_w is not None:
+                    msc_w = msc_w[: msc_w.size - g.n_dummy]
             if self.fac_info is not None:
                 msc_mer = constellation_mer(msc_cells, "16-QAM" if self.fac_info.msc_mode == 3 else "64-QAM")
                 self.msc_mer_db = msc_mer
             self._update_msc_identity(msc_cells)
-        msc_frames = self._run_msc(fno, frame_pos, msc_cells)
+        msc_frames = self._run_msc(fno, frame_pos, msc_cells, msc_w)
         return FacFrame(
             index=self.frames, cells=cells.astype(np.complex64, copy=False), mer_db=mer, crc_ok=res.crc_ok,
             info=res.info, ber=res.ber, frame_pos=frame_pos, sdc_cells=sdc_cells, sdc_mer_db=sdc_mer,
             msc_cells=msc_cells, msc_mer_db=msc_mer, sdc=sdc_res, msc_frames=msc_frames,
         )
 
-    def _run_msc(self, fno: int, frame_pos: Optional[int], msc_cells: Optional[np.ndarray]) -> List[drm_msc.MscFrame]:
+    def _run_msc(self, fno: int, frame_pos: Optional[int], msc_cells: Optional[np.ndarray],
+                 msc_w: Optional[np.ndarray] = None) -> List[drm_msc.MscFrame]:
         """Collect the MSC cells of a superframe and decode its three multiplex frames."""
         g = self.grid
         info, mux = self.fac_info, self.sdc_info.mux
@@ -935,8 +950,11 @@ class DrmReceiver:
             return []
         sf_id = (fno + self._sf_offset) // 3
         self._sf_msc.setdefault(sf_id, {})[frame_pos] = msc_cells
+        if msc_w is not None:
+            self._sf_msc_w.setdefault(sf_id, {})[frame_pos] = msc_w
         for old in [k for k in self._sf_msc if k < sf_id - 1]:
             del self._sf_msc[old]
+            self._sf_msc_w.pop(old, None)
         parts = self._sf_msc[sf_id]
         if frame_pos != 2 or len(parts) < 3 or info is None or mux is None:
             return []
@@ -947,9 +965,16 @@ class DrmReceiver:
         allc = np.concatenate([parts[0], parts[1], parts[2]])
         if allc.size != 3 * g.n_mux:
             return []
+        wparts = self._sf_msc_w.pop(sf_id, {})
+        allw = None
+        if len(wparts) == 3:
+            allw = np.concatenate([wparts[0], wparts[1], wparts[2]])
+            if allw.size != allc.size:
+                allw = None
         out: List[drm_msc.MscFrame] = []
         for k in range(3):
-            fr = self.msc_dec.push(3 * sf_id + k, allc[k * g.n_mux:(k + 1) * g.n_mux])
+            w = None if allw is None else allw[k * g.n_mux:(k + 1) * g.n_mux]
+            fr = self.msc_dec.push(3 * sf_id + k, allc[k * g.n_mux:(k + 1) * g.n_mux], w)
             if fr is not None:
                 out.append(fr)
                 self.msc_ok += 1

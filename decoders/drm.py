@@ -69,8 +69,6 @@ class DRMDecoder(BaseDecoder):
 
     modes = ("DRM",)
     titles = {"DRM": "DRM · Digital Radio Mondiale"}
-    #: above this MSC bit error rate the coded audio is concealed instead of decoded
-    AUDIO_BER_MAX = 0.05
 
     @classmethod
     def channel_target(cls, mode: str, bw: float, fs: float, audio_fs: int) -> float:
@@ -284,8 +282,7 @@ class DRMDecoder(BaseDecoder):
             return
         for msc_frame in frame.msc_frames:
             if au.stream_id < len(msc_frame.streams):
-                ber = float(getattr(msc_frame, "ber", 0.0) or 0.0)
-                self.audio.push(msc_frame.streams[au.stream_id], ok=ber <= self.AUDIO_BER_MAX)
+                self.audio.push(msc_frame.streams[au.stream_id])
 
     def _dump_audio(self, frame) -> None:
         """Write the coded audio stream of the selected service to the debug folder."""

@@ -33,9 +33,28 @@ _TRANSPORT_DRM = 12
 _DEC_OK = 0x0000
 _DEC_NOT_ENOUGH_BITS = 0x1002
 
-#: USAC frames are stored in the payload as full bytes; the payload of one
-#: super frame is limited to 510 bytes by the DRM multiplex frame size
-_MAX_FRAME = 512
+def header_crc_ok(superframe: bytes) -> bool:
+    """Validate the 8 bit fixed header CRC (ETSI ES 201 980 annex D).
+
+    The register holds ``n`` stages (n = 8 for the G8 polynomial
+    ``x^8 + x^4 + x^3 + x^2 + 1``), starts at all ones, shifts MSB first and the
+    CRC is inverted before transmission, so the received check word is
+    ``crc ^ 0xFF`` over the frame border count and bit reservoir level bits.
+    """
+    if len(superframe) < 2:
+        return False
+    reg = 0xFF
+    for bit in ((superframe[0] >> k) & 1 for k in range(7, -1, -1)):
+        msb = (reg >> 7) & 1
+        reg = (reg << 1) & 0xFF
+        if msb ^ bit:
+            reg ^= 0x1D
+    return (reg ^ 0xFF) == superframe[1]
+
+
+#: largest USAC access unit: the bit reservoir bounds it to 6144 bit per channel
+#: (ETSI ES 201 980 clause 5.3.1.3), i.e. 768 bytes for a mono service
+_MAX_FRAME = 6144 // 8
 
 #: largest USAC output buffer (4096 samples, stereo)
 _MAX_PCM = 8192
@@ -67,7 +86,7 @@ class XheAacFramer:
     def reset(self) -> None:
         self.__init__()
 
-    def push(self, data: bytes, frame_len: int, ok: bool = True) -> List[Tuple[bytes, bool]]:
+    def push(self, data: bytes, frame_len: int) -> List[Tuple[bytes, bool]]:
         """Feed one multiplex frame; returns ``(access unit, intact)`` pairs."""
         if frame_len <= 0 or not data:
             return []
@@ -76,32 +95,26 @@ class XheAacFramer:
         while len(self._pending) >= frame_len:
             sf = bytes(self._pending[:frame_len])
             del self._pending[:frame_len]
-            out.extend(self._parse(sf, ok))
+            out.extend(self._parse(sf))
         self.frames += len(out)
         return out
 
-    def _parse(self, sf: bytes, ok: bool = True) -> List[Tuple[bytes, bool]]:
+    def _parse(self, sf: bytes) -> List[Tuple[bytes, bool]]:
         head = sf[0]
         b = head >> 4
         plen = len(sf) - 2 - 2 * b
-        if b == 0 or b > 10 or plen <= 0:
-            # unusable header: drop the pending frame and wait for the next super
-            # frame instead of emitting data from a wrong position
+        intact = header_crc_ok(sf)
+        if not intact or b == 0 or b > 15 or plen <= 0:
+            # The header CRC (annex D) failed or the header is impossible: the
+            # frame count is unknown, so conceal the usual three frames and wait for
+            # the next super frame instead of emitting data from a wrong position.
             self.bad_superframes += 1
             self._pending = bytearray()
             self._last = len(self._payload)
             self._bad_until = self._last
-            return []
+            return [(b"", False)] * 3
         base = len(self._payload)
         self._payload += sf[2:2 + plen]
-        if not ok:
-            # The directory of a damaged super frame cannot be trusted, but the
-            # header count still tells how many frames started in it: conceal that
-            # many and resynchronise on the next intact directory.
-            self._payload = bytearray()
-            self._last = 0
-            self._bad_until = -1
-            return [(b"", False)] * max(int(b), 1)
         borders: List[int] = []
         for i in range(b):
             j = len(sf) - 2 * (b - i)
@@ -354,16 +367,17 @@ class XheAacAudio:
             self._resampler.reset()
 
     # -- data --------------------------------------------------------------
-    def push(self, data: bytes, ok: bool = True) -> None:
+    def push(self, data: bytes) -> None:
         """Feed the audio stream bytes of one multiplex frame.
 
-        ``ok`` is false when the multiplex frame arrived with bit errors: its
-        frames are not decoded (the entropy coded payload would turn into noise)
-        but concealed instead, which keeps the timing intact.
+        Damaged super frames are recognised by the fixed header CRC of clause
+        5.3.1.1 (annex D), not by an error rate: every super frame with an intact
+        header is decoded, and only the ones the decoder rejects or that lost their
+        header are concealed.
         """
         if not self._decoder.ready or not data:
             return
-        for au, intact in self._framer.push(data, self._stream_len, ok):
+        for au, intact in self._framer.push(data, self._stream_len):
             decoded = intact and 0 < len(au) <= _MAX_FRAME
             if decoded:
                 pcm = self._decoder.decode(au)
