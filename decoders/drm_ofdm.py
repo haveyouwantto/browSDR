@@ -724,7 +724,7 @@ class DrmReceiver:
         # Guard against 2*pi aliasing of the step = x*y slope (period N/step < Tg)
         half_alias = min(g.Tg // 2, max(4, g.N // (4 * step)))
         if self._ir_err_smooth is not None and abs(self._ir_err_smooth) > half_alias:
-            d_tau = max(-4.0, min(4.0, self._ir_err_smooth))
+            d_tau = max(-1.5, min(1.5, self._ir_err_smooth))
             rate_gain = 0.0
         else:
             if self.coherence < 0.4:
@@ -882,9 +882,19 @@ class DrmReceiver:
             full[g.k % g.N] = h
             p = np.abs(np.fft.ifft(full)) ** 2
             half = min(g.N // 4, max(g.Tg, 32))
-            pk = int(np.argmax(np.concatenate([p[-half:], p[:half + 1]]))) - half
+            win = np.concatenate([p[-half:], p[:half + 1]])
+            pk_idx = int(np.argmax(win))
+            pk = pk_idx - half
+            d = int(round(self._delta))
+            lo = max(0, half - d)
+            hi = min(win.size, half + d + 1)
+            near_zero = float(np.max(win[lo:hi]))
+            pk_pow = float(win[pk_idx])
+            # Do not chase secondary echoes inside [0, Tg] while a live path remains near 0.
+            displaced = (pk < -d) or (pk > g.Tg - d) or (near_zero < 0.20 * pk_pow)
+            target = float(pk) if displaced else 0.0
             self._ir_err_smooth = (
-                float(pk) if self._ir_err_smooth is None else 0.85 * self._ir_err_smooth + 0.15 * float(pk)
+                target if self._ir_err_smooth is None else 0.94 * self._ir_err_smooth + 0.06 * target
             )
         xe = rec["x"] / h
         fno = self._frame_no
