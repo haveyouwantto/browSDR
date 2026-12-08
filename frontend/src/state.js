@@ -90,6 +90,7 @@ export const S = {
     demodBw: 6000,
     fftMin: -110,
     fftMax: -20,
+    fftEnabled: true,
     lastFFT: null,
     autoRangeDone: false,
     firstFFTTime: null,

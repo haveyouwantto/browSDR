@@ -372,6 +372,9 @@ export function restoreGlobalPrefs() {
     }
     if (fftEnableCb && typeof p.fftEnabled === 'boolean') {
         fftEnableCb.checked = p.fftEnabled;
+        S.fftEnabled = p.fftEnabled;
+    } else if (fftEnableCb) {
+        S.fftEnabled = !!fftEnableCb.checked;
     }
     if (typeof p.denoise === 'boolean') S.denoiseOn = p.denoise;
     if (isFinite(p.denoiseStrength)) {

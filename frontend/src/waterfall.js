@@ -285,6 +285,51 @@ function buildRow(fft) {
     return row;
 }
 
+function drawWaterfallDisabledOverlay() {
+    if (!ctx || !canvas || S.fftEnabled !== false) return;
+    const w = canvas.width;
+    const h = canvas.height;
+    if (w < 4 || h < 4) return;
+    const dpi = canvas.clientWidth > 0 ? (w / canvas.clientWidth) : (window.devicePixelRatio || 1);
+    const mobile = isMobileViewport();
+    const fontSize = Math.round((mobile ? 14 : 13) * dpi);
+    const label = 'FFT not enabled';
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(15, 17, 21, 0.58)';
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.font = `600 ${fontSize}px ${CANVAS_FONT_MONO}`;
+    const m = ctx.measureText ? ctx.measureText(label) : null;
+    const tw = (m && typeof m.width === 'number') ? m.width : label.length * fontSize * 0.62;
+    const padX = Math.round(16 * dpi);
+    const padY = Math.round(9 * dpi);
+    const bw = Math.min(w - Math.round(16 * dpi), tw + padX * 2);
+    const bh = fontSize + padY * 2;
+    const bx = (w - bw) * 0.5;
+    const by = (h - bh) * 0.5;
+    const rad = Math.round(8 * dpi);
+
+    ctx.fillStyle = 'rgba(22, 24, 30, 0.92)';
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+    ctx.lineWidth = Math.max(1, dpi);
+    if (typeof ctx.beginPath === 'function' && typeof ctx.roundRect === 'function') {
+        ctx.beginPath();
+        ctx.roundRect(bx, by, bw, bh, rad);
+        ctx.fill();
+        ctx.stroke();
+    } else {
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.strokeRect(bx, by, bw, bh);
+    }
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, w * 0.5, h * 0.5 + 0.5 * dpi);
+    ctx.restore();
+}
+
 export function renderWaterfall(fft) {
     if (!ctx) return;
     const w = wfBuffer.width;
@@ -292,7 +337,14 @@ export function renderWaterfall(fft) {
     if (w < 1 || h < 1) return;
 
     if (fft && fft.length) lastRow = buildRow(fft);
-    if (!lastRow) return;
+    if (!lastRow) {
+        if (S.fftEnabled === false) {
+            ctx.fillStyle = '#0f1115';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            drawWaterfallDisabledOverlay();
+        }
+        return;
+    }
 
     if (transformActive()) {
         rebuildFromSnapshot();
@@ -307,14 +359,30 @@ export function renderWaterfall(fft) {
     wfView = viewMapping();
 
     ctx.drawImage(wfBuffer, 0, 0);
+    drawWaterfallDisabledOverlay();
 }
 
 export function redrawWaterfall() {
-    if (!ctx || !transformActive()) return;
-    rebuildFromSnapshot();
-    putTopRow();
-    wfView = viewMapping();
-    ctx.drawImage(wfBuffer, 0, 0);
+    if (!ctx) return;
+    if (transformActive()) {
+        rebuildFromSnapshot();
+        putTopRow();
+        wfView = viewMapping();
+        ctx.drawImage(wfBuffer, 0, 0);
+        drawWaterfallDisabledOverlay();
+        return;
+    }
+    if (S.fftEnabled === false) {
+        if (wfBuffer.width > 0 && wfBuffer.height > 0) {
+            ctx.drawImage(wfBuffer, 0, 0);
+        } else {
+            ctx.fillStyle = '#0f1115';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
+        drawWaterfallDisabledOverlay();
+    } else if (wfView && wfBuffer.width > 0 && wfBuffer.height > 0) {
+        ctx.drawImage(wfBuffer, 0, 0);
+    }
 }
 
 export function drawFrequencyScale() {

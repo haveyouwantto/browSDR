@@ -589,9 +589,12 @@ export function initControlBindings() {
         };
     }
     if (fftEnableCb) {
+        S.fftEnabled = !!fftEnableCb.checked;
         fftEnableCb.onchange = (e) => {
-            updateControl({ fft_enabled: e.target.checked });
+            S.fftEnabled = !!e.target.checked;
+            updateControl({ fft_enabled: S.fftEnabled });
             scheduleSavePrefs();
+            updateDisplay();
         };
     }
     if (fftFpsSelect) {
