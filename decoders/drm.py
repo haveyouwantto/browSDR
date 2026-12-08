@@ -1,18 +1,14 @@
-"""DRM30 (Digital Radio Mondiale, MF/HF) decoder -- FAC, SDC, MSC and optional xHE-AAC audio.
+"""DRM30 (Digital Radio Mondiale, MF/HF) decoder -- FAC, SDC, MSC and xHE-AAC audio.
 
 Locks onto a DRM signal centred in the channel, equalises it with the pilot
-cells, decodes the Fast Access Channel (CRC-checked channel parameters), identifies
-the MSC mode (signalled by the FAC and cross-checked blindly from the constellation),
-decodes the Service Description Channel (multiplex description, service labels, audio
-parameters) and the Main Service Channel (time deinterleaver, multi-level decoder,
-stream extraction, text message) and shows the FAC, SDC and MSC constellations.
+cells, decodes the Fast Access Channel (CRC-checked channel parameters),
+decodes the Service Description Channel (multiplex description, service labels,
+audio parameters) and the Main Service Channel (time deinterleaver, multi-level
+decoder, stream extraction, text message), and shows the FAC, SDC and MSC
+constellations.
 
 xHE-AAC audio is decoded when the system has the Fraunhofer FDK AAC library
-(``decoders.drm_audio``); without it the audio output stays silent.  The audio
-path is experimental: it decodes the super frame directory, conceals damaged
-super frames and resamples the result, but it has no bit reservoir handling and
-no AAC (non xHE-AAC) support yet.  AAC services
-are not decoded yet.
+(``decoders.drm_audio``); without it the audio output stays silent.
 """
 
 from __future__ import annotations
@@ -90,12 +86,15 @@ class DRMDecoder(BaseDecoder):
         self._fac: np.ndarray = np.zeros(0, dtype=np.complex64)
         self._sdc: np.ndarray = np.zeros(0, dtype=np.complex64)
         self._msc: np.ndarray = np.zeros(0, dtype=np.complex64)
+        self._ch_resp_smooth: Optional[np.ndarray] = None
+        self._ir_resp_smooth: Optional[np.ndarray] = None
         # optional raw dump of the coded audio stream (BROWSDR_DRM_DUMP=<folder>)
         self.dump = drm_dump.DrmAudioDump()
         # xHE-AAC audio decoding, only when the FDK AAC library is installed
         self.audio = None
         self._audio_config = b""
         self._audio_sid = -1
+        self._audio_stream_len = 0
         self._audio_next_index = None
 
     def reset(self) -> None:
@@ -104,10 +103,14 @@ class DRMDecoder(BaseDecoder):
         self._fac = np.zeros(0, dtype=np.complex64)
         self._sdc = np.zeros(0, dtype=np.complex64)
         self._msc = np.zeros(0, dtype=np.complex64)
+        self._ch_resp_smooth = None
+        self._ir_resp_smooth = None
         if self.audio is not None:
-            self.audio.reset()
+            self.audio.close()
+            self.audio = None
         self._audio_config = b""
         self._audio_sid = -1
+        self._audio_stream_len = 0
         self._audio_next_index = None
         if self.dump.enabled:
             self.dump.mark("reset")
@@ -156,43 +159,21 @@ class DRMDecoder(BaseDecoder):
                 "value": f"RM {rx.mode_name} · {rx.so_hz / 1000:.1f} kHz" if rx.locked else "--",
                 "tone": "info" if rx.locked else "neutral",
             },
-            self._msc_badge(rx, info),
-            {
-                "id": "sdc_mode",
-                "type": "badge",
-                "label": "SDC",
-                "value": info.sdc_name if (info and rx.locked) else "--",
-                "tone": "info" if (info and rx.locked) else "neutral",
-            },
-            {
-                "id": "services",
-                "type": "badge",
-                "label": "Services",
-                "value": (
-                    f"{info.n_audio} audio + {info.n_data} data · "
-                    f"{'short' if info.interleaver_short else 'long'} ilv"
-                    if (info and rx.locked) else "--"
-                ),
-                "tone": "info" if (info and rx.locked) else "neutral",
-            },
-            self._label_badge(rx),
             self._audio_badge(rx, self.audio),
-            self._mux_badge(rx),
-            self._msc_dec_metric(rx),
-            self._stream_badge(rx),
+            self._services_widget(rx),
             self._text_badge(rx),
-            {
-                "id": "sdc_crc",
-                "type": "metric",
-                "label": "SDC CRC",
-                "value": f"{rx.sdc_ok}/{rx.sdc_total}" if rx.sdc_total else "--",
-                "unit": "",
-            },
             {
                 "id": "fac_crc",
                 "type": "metric",
                 "label": "FAC CRC",
                 "value": f"{rx.fac_ok}/{rx.fac_total}" if rx.fac_total else "--",
+                "unit": "",
+            },
+            {
+                "id": "sdc_crc",
+                "type": "metric",
+                "label": "SDC CRC",
+                "value": f"{rx.sdc_ok}/{rx.sdc_total}" if rx.sdc_total else "--",
                 "unit": "",
             },
             {
@@ -216,6 +197,7 @@ class DRMDecoder(BaseDecoder):
                 "value": f"{rx.msc_mer_db:.1f}" if rx.msc_mer_db is not None else "--",
                 "unit": "dB" if rx.msc_mer_db is not None else "",
             },
+            self._msc_dec_metric(rx),
             {
                 "id": "offset",
                 "type": "metric",
@@ -223,22 +205,15 @@ class DRMDecoder(BaseDecoder):
                 "value": f"{rx.cfo_hz:+.1f}" if rx.locked else "--",
                 "unit": "Hz" if rx.locked else "",
             },
-            {
-                "id": "timing",
-                "type": "metric",
-                "label": "Delay",
-                "value": f"{rx.timing:.1f}" if rx.locked else "--",
-                "unit": "smp" if rx.locked else "",
-            },
         ]
         fac_w = self.build_constellation(
-            self._fac, label="FAC cells (4-QAM)", max_pts=65,
+            self._fac, label="FAC (4-QAM)", max_pts=65,
             scale=_QAM4_SCALE, ref=_QAM4_REF,
         )
         fac_w["id"] = "fac"
         widgets.append(fac_w)
 
-        sdc_label = f"SDC cells ({info.sdc_name})" if info else "SDC cells"
+        sdc_label = f"SDC ({info.sdc_name})" if info else "SDC"
         sdc_ref, sdc_scale = _qam_grid("4-QAM" if (info and info.sdc_mode == 1) else "16-QAM")
         sdc_w = self.build_constellation(
             self._sdc, label=sdc_label, max_pts=420, scale=sdc_scale, ref=sdc_ref,
@@ -250,19 +225,15 @@ class DRMDecoder(BaseDecoder):
         # sanity check and is far too unreliable on weak signals to drive the view.
         msc_name = "16-QAM" if (info is not None and info.msc_mode == 3) else "64-QAM"
         msc_ref, msc_scale = _qam_grid(msc_name)
-        msc_label = f"MSC cells ({msc_name})" if self._msc.size else "MSC cells"
+        msc_label = f"MSC ({info.msc_name})" if info else "MSC"
         msc_w = self.build_constellation(
             self._msc, label=msc_label, max_pts=2000, scale=msc_scale, ref=msc_ref,
         )
         msc_w["id"] = "msc"
         widgets.append(msc_w)
 
-        widgets.append(
-            self.build_spectrum(
-                y, self.ch_rate, -0.5 * self.bw * 1.2, 0.5 * self.bw * 1.2,
-                label="DRM channel", complex_in=True,
-            )
-        )
+        widgets.append(self._channel_response_widget(rx))
+        widgets.append(self._impulse_response_widget(rx))
         return audio, widgets
 
     def _feed_audio(self, frame) -> None:
@@ -273,13 +244,21 @@ class DRMDecoder(BaseDecoder):
         sid = min(info)
         au = info[sid]
         mux = self.rx.sdc_info.mux
-        stream_len = mux.streams[au.stream_id][1] if mux and au.stream_id < len(mux.streams) else 0
-        if self.audio is None or self._audio_sid != sid or self._audio_config != au.config:
+        stream_len = sum(mux.streams[au.stream_id]) if mux and au.stream_id < len(mux.streams) else 0
+        if stream_len <= 0:
+            return
+        if (
+            self.audio is None
+            or self._audio_sid != sid
+            or self._audio_config != au.config
+            or self._audio_stream_len != stream_len
+        ):
             if self.audio is not None:
-                self.audio.reset()
+                self.audio.close()
             self.audio = drm_audio.XheAacAudio(au.config, stream_len, self.audio_rate)
             self._audio_config = au.config
             self._audio_sid = sid
+            self._audio_stream_len = stream_len
             self._audio_next_index = None
         if not self.audio.available:
             return
@@ -316,22 +295,35 @@ class DRMDecoder(BaseDecoder):
             )
 
     @staticmethod
-    def _msc_badge(rx: DrmReceiver, info) -> Dict[str, object]:
-        """MSC mode as signalled by the FAC (authoritative; no blind cross-check shown)."""
-        if not (info and rx.locked):
-            return {"id": "msc_mode", "type": "badge", "label": "MSC", "value": "--", "tone": "neutral"}
-        value = info.msc_name
-        if rx.grid is not None:
-            value += f" · N={rx.grid.n_mux}"
-        return {"id": "msc_mode", "type": "badge", "label": "MSC", "value": value, "tone": "ok"}
-
-    @staticmethod
-    def _label_badge(rx: DrmReceiver) -> Dict[str, object]:
-        labels = rx.sdc_info.labels if rx.locked else {}
-        if not labels:
-            return {"id": "label", "type": "badge", "label": "Service", "value": "--", "tone": "neutral"}
-        text = " · ".join(f"{lab}" if len(labels) == 1 else f"{sid}: {lab}" for sid, lab in sorted(labels.items()))
-        return {"id": "label", "type": "badge", "label": "Service", "value": text.strip() or "(blank)", "tone": "ok"}
+    def _services_widget(rx: DrmReceiver) -> Dict[str, object]:
+        if not rx.locked:
+            return {"id": "label", "type": "text", "label": "Service", "value": "--"}
+        si = rx.sdc_info
+        sids = sorted(set(si.labels) | set(si.audio) | set(si.data))
+        if not sids:
+            return {"id": "label", "type": "text", "label": "Service", "value": "--"}
+        mux = si.mux
+        lines: List[str] = []
+        for sid in sids:
+            name = si.labels.get(sid, "").strip() or f"Service {sid}"
+            if sid in si.audio:
+                au = si.audio[sid]
+                kind = au.coding
+                stream_id = au.stream_id
+            elif sid in si.data:
+                da = si.data[sid]
+                kind = "Data (pkt)" if da.packet_mode else "Data"
+                stream_id = da.stream_id
+            else:
+                kind = "Service"
+                stream_id = -1
+            parts = [name, kind]
+            if mux is not None and 0 <= stream_id < len(mux.streams):
+                a, b = mux.streams[stream_id]
+                kbps = (a + b) * 8 / 0.4 / 1000.0
+                parts.append(f"{kbps:.1f} kbps")
+            lines.append(" · ".join(parts))
+        return {"id": "label", "type": "text", "label": "Service", "value": chr(10).join(lines)}
 
     @staticmethod
     def _audio_badge(rx: DrmReceiver, decoder=None) -> Dict[str, object]:
@@ -339,7 +331,8 @@ class DRMDecoder(BaseDecoder):
         if not audio:
             return {"id": "audio", "type": "badge", "label": "Audio", "value": "--", "tone": "neutral"}
         au = audio[min(audio)]
-        value = au.describe()
+        rate = au.sample_rate
+        value = " · ".join([au.coding, au.mode, f"{rate / 1000:g} kHz" if rate else "rate ?"])
         if au.opus_extension:
             return {"id": "audio", "type": "badge", "label": "Audio", "value": value, "tone": "warn"}
         if au.coding_code == 3:                              # xHE-AAC: decoded when FDK is present
@@ -348,20 +341,10 @@ class DRMDecoder(BaseDecoder):
                     return {"id": "audio", "type": "badge", "label": "Audio",
                             "value": f"{value} · waiting", "tone": "info"}
                 return {"id": "audio", "type": "badge", "label": "Audio",
-                        "value": f"{value} · FDK (exp.)", "tone": "warn"}
+                        "value": value, "tone": "ok"}
             return {"id": "audio", "type": "badge", "label": "Audio",
                     "value": f"{value} · no decoder", "tone": "warn"}
         return {"id": "audio", "type": "badge", "label": "Audio", "value": value, "tone": "info"}
-
-    @staticmethod
-    def _mux_badge(rx: DrmReceiver) -> Dict[str, object]:
-        mux = rx.sdc_info.mux if rx.locked else None
-        if mux is None:
-            return {"id": "mux", "type": "badge", "label": "Multiplex", "value": "--", "tone": "neutral"}
-        kbps = mux.total_bytes * 8 / 0.4 / 1000.0
-        parts = [f"{len(mux.streams)} stream{'s' if len(mux.streams) != 1 else ''}",
-                 f"PL A{mux.prot_a}/B{mux.prot_b}", f"{kbps:.1f} kbit/s"]
-        return {"id": "mux", "type": "badge", "label": "Multiplex", "value": " · ".join(parts), "tone": "info"}
 
     @staticmethod
     def _msc_dec_metric(rx: DrmReceiver) -> Dict[str, object]:
@@ -374,22 +357,81 @@ class DRMDecoder(BaseDecoder):
             "unit": f"BER {rx.msc_ber:.3f}" if have else "",
         }
 
-    @staticmethod
-    def _stream_badge(rx: DrmReceiver) -> Dict[str, object]:
-        if not (rx.locked and rx.msc_streams):
-            return {"id": "stream", "type": "badge", "label": "Stream 0", "value": "--", "tone": "neutral"}
-        sf = rx.audio_sf
-        text = f"{len(rx.msc_streams[0])} B/frame"
-        tone = "info"
-        if sf is not None:
-            if sf.borders_ok:
-                spacing = sorted(set(sf.frame_lengths))
-                text += f" · {sf.n_borders} frame borders ok" + (f" ({spacing[0]} B)" if len(spacing) == 1 else "")
-                tone = "ok"
-            else:
-                text += " · frame header invalid"
-                tone = "warn"
-        return {"id": "stream", "type": "badge", "label": "Stream 0", "value": text, "tone": tone}
+    def _channel_response_widget(self, rx: DrmReceiver) -> Dict[str, object]:
+        y_min, y_max = -30.0, 8.0
+        n_bins = 160
+        g = rx.grid
+        h = rx.channel_h
+        if rx.locked and g is not None and h is not None and h.size >= 2:
+            mag = np.abs(h).astype(np.float64, copy=False)
+            ref = max(float(np.sqrt(np.mean(mag * mag))), 1e-12)
+            rel = mag / ref
+            if rel.size != n_bins:
+                rel = np.interp(np.linspace(0.0, rel.size - 1.0, n_bins), np.arange(rel.size), rel)
+            vals = (20.0 * np.log10(rel + 1e-9)).astype(np.float32)
+            x_min = round(float(g.kmin * g.spacing) / 1000.0, 2)
+            x_max = round(float(g.kmax * g.spacing) / 1000.0, 2)
+        else:
+            half_khz = round(0.5 * self.bw / 1000.0, 2)
+            x_min, x_max = -half_khz, half_khz
+            vals = np.full(n_bins, y_min, dtype=np.float32)
+        if self._ch_resp_smooth is not None and self._ch_resp_smooth.shape == vals.shape:
+            vals = (0.5 * self._ch_resp_smooth + 0.5 * vals).astype(np.float32)
+        self._ch_resp_smooth = vals
+        return {
+            "id": "channel_resp",
+            "type": "spectrum",
+            "label": "Channel response",
+            "data": vals,
+            "x_min": x_min,
+            "x_max": x_max,
+            "x_unit": "kHz",
+            "y_min": y_min,
+            "y_max": y_max,
+            "y_unit": "dB",
+            "markers": [{"x": 0.0, "label": "0", "color": "rgba(148, 163, 184, 0.45)"}],
+        }
+
+    def _impulse_response_widget(self, rx: DrmReceiver) -> Dict[str, object]:
+        y_min, y_max = -40.0, 2.0
+        g = rx.grid
+        h = rx.channel_h
+        if rx.locked and g is not None and h is not None and h.size >= 2:
+            full = np.zeros(g.N, dtype=np.complex128)
+            full[g.k % g.N] = h
+            ir = np.fft.ifft(full)
+            pre = min(g.N // 4, max(24, g.Tg // 2))
+            post = min(g.N // 2, max(64, int(1.5 * g.Tg)))
+            ir_win = np.abs(np.concatenate([ir[-pre:], ir[:post]]))
+            peak = max(float(np.max(ir_win)), 1e-12)
+            vals = (20.0 * np.log10(ir_win / peak + 1e-9)).astype(np.float32)
+            x_min = round(-pre / FW * 1000.0, 2)
+            x_max = round((post - 1) / FW * 1000.0, 2)
+            tg_ms = round(g.Tg / FW * 1000.0, 2)
+            markers = [
+                {"x": 0.0, "label": "0", "color": "rgba(148, 163, 184, 0.45)"},
+                {"x": tg_ms, "label": "Tg", "color": "rgba(250, 204, 21, 0.55)"},
+            ]
+        else:
+            x_min, x_max = -1.33, 4.0
+            vals = np.full(128, y_min, dtype=np.float32)
+            markers = [{"x": 0.0, "label": "0", "color": "rgba(148, 163, 184, 0.45)"}]
+        if self._ir_resp_smooth is not None and self._ir_resp_smooth.shape == vals.shape:
+            vals = (0.5 * self._ir_resp_smooth + 0.5 * vals).astype(np.float32)
+        self._ir_resp_smooth = vals
+        return {
+            "id": "impulse_resp",
+            "type": "spectrum",
+            "label": "Impulse response",
+            "data": vals,
+            "x_min": x_min,
+            "x_max": x_max,
+            "x_unit": "ms",
+            "y_min": y_min,
+            "y_max": y_max,
+            "y_unit": "dB",
+            "markers": markers,
+        }
 
     @staticmethod
     def _text_badge(rx: DrmReceiver) -> Dict[str, object]:

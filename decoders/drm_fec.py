@@ -608,6 +608,17 @@ class AudioInfo:
 
 
 @dataclass
+class DataInfo:
+    """Entity type 5: application / data service description."""
+
+    short_id: int
+    stream_id: int
+    packet_mode: bool
+    app_domain: int = 0
+    user_app_id: Optional[int] = None
+
+
+@dataclass
 class SdcInfo:
     """What the SDC has told us so far (merged over superframes)."""
 
@@ -615,6 +626,7 @@ class SdcInfo:
     mux: Optional[MuxDescription] = None
     labels: Dict[int, str] = field(default_factory=dict)
     audio: Dict[int, AudioInfo] = field(default_factory=dict)
+    data: Dict[int, DataInfo] = field(default_factory=dict)
     utc: Optional[str] = None
     other_types: List[int] = field(default_factory=list)
 
@@ -639,6 +651,16 @@ def update_sdc_info(info: SdcInfo, block: SdcBlock) -> SdcInfo:
         elif e.type == 1 and b.size >= 4:
             sid = int_from_bits(b[0:2])
             info.labels[sid] = _bits_to_bytes(b[4:]).decode("utf-8", errors="replace")
+        elif e.type == 5 and b.size >= 12:
+            sid = int_from_bits(b[0:2])
+            stream_id = int_from_bits(b[2:4])
+            pkt_mode = bool(b[4])
+            app_domain = int_from_bits(b[7:10]) if pkt_mode else int_from_bits(b[8:11])
+            app_id = int_from_bits(b[20:36]) if (pkt_mode and app_domain == 0 and b.size >= 36) else None
+            info.data[sid] = DataInfo(
+                short_id=sid, stream_id=stream_id, packet_mode=pkt_mode,
+                app_domain=app_domain, user_app_id=app_id,
+            )
         elif e.type == 9 and b.size >= 20:
             sid = int_from_bits(b[0:2])
             info.audio[sid] = AudioInfo(

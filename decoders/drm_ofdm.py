@@ -543,6 +543,7 @@ class DrmReceiver:
         self.fac_total = 0
         self.sdc_mer_db: Optional[float] = None
         self.msc_mer_db: Optional[float] = None
+        self.channel_h: Optional[np.ndarray] = None
         self.msc_dec = drm_msc.MscDecoder()
         self.msc_ok = 0                                # multiplex frames decoded
         self.msc_ber = 0.0
@@ -844,6 +845,7 @@ class DrmReceiver:
         rec = self._hist[e]
         s = rec["s"]
         h = self._channel(e)
+        self.channel_h = h
         xe = rec["x"] / h
         fno = self._frame_no
         self._eq_buf.setdefault(fno, {})[s] = xe
@@ -1033,3 +1035,4 @@ class DrmReceiver:
         self._buf0 = self._total - self._buf.size
         self._since_try = 10 ** 9
         self.fac_mer_db = None
+        self.channel_h = None
