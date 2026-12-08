@@ -79,7 +79,7 @@ class XheAacFramer:
         self._payload = bytearray()
         self._last = 0                 # start of the pending frame inside _payload
         self._pending = bytearray()    # incomplete super frame
-        self._bad_until = -1           # payload position up to which data is suspect
+        self._after_bad = False        # next frame's head was inside a bad super frame
         self.bad_superframes = 0
         self.frames = 0
 
@@ -111,34 +111,57 @@ class XheAacFramer:
             self.bad_superframes += 1
             self._pending = bytearray()
             self._last = len(self._payload)
-            self._bad_until = self._last
+            self._after_bad = True
             return [(b"", False)] * 3
         base = len(self._payload)
-        self._payload += sf[2:2 + plen]
         borders: List[int] = []
+        prev_pos = plen
+        dir_ok = True
         for i in range(b):
             j = len(sf) - 2 * (b - i)
             value = (sf[j] << 8) | sf[j + 1]
             idx = value >> 4
-            if idx == 0xFFF:           # frame starts at the last payload byte
-                pos = plen - 1
-            elif idx == 0xFFE:         # frame starts 2 payload bytes before the end
-                pos = plen - 2
-            else:
+            if idx == 0xFFF:           # border 1 byte before this super frame (in previous)
+                pos = -1
+            elif idx == 0xFFE:         # border 2 bytes before this super frame (in previous)
+                pos = -2
+            elif 0 <= idx < plen:
                 pos = idx
-            if 0 <= pos < plen:
+            else:
+                dir_ok = False
+                break
+            if pos >= prev_pos:
+                dir_ok = False
+                break
+            prev_pos = pos
+            if base + pos >= 0:
                 borders.append(base + pos)
-        borders.sort()
+        if not dir_ok:
+            self.bad_superframes += 1
+            self._pending = bytearray()
+            self._last = len(self._payload)
+            self._after_bad = True
+            return [(b"", False)] * 3
+        self._payload += sf[2:2 + plen]
+        borders.reverse()
         out: List[Tuple[bytes, bool]] = []
         for pos in borders:
-            if pos <= self._last:
+            if pos < self._last:
                 continue
-            intact = pos > self._bad_until
-            out.append((bytes(self._payload[self._last:pos]), intact))
+            if pos == self._last:
+                self._after_bad = False
+                continue
+            frame_ok = not self._after_bad
+            self._after_bad = False
+            out.append((bytes(self._payload[self._last:pos]), frame_ok))
             self._last = pos
         if self._last > 4096:
             del self._payload[:self._last]
             self._last = 0
+        elif len(self._payload) - self._last > 4 * _MAX_FRAME:
+            del self._payload[:len(self._payload) - _MAX_FRAME]
+            self._last = 0
+            self._after_bad = True
         return out
 
 
@@ -300,6 +323,12 @@ class FdkAacDecoder:
             self._lib.aacDecoder_Close(self._handle)
         self._handle = None
 
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
 
 # --------------------------------------------------------------------------
 # Audio pipeline
@@ -361,6 +390,15 @@ class XheAacAudio:
         if not self._decoder.ready:
             return self._decoder.error or "unavailable"
         return f"{self.sample_rate / 1000:g} kHz"
+
+    def close(self) -> None:
+        self._decoder.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def reset(self) -> None:
         self._framer.reset()

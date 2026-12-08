@@ -516,9 +516,13 @@ class MscDecoder:
         if self.layout is None or self.deint is None:
             return None
         if self.next_index is not None and index != self.next_index:
-            # a gap: feed erased frames so the interleaver memory stays aligned
-            for miss in range(self.next_index, index):
-                self.deint.push(miss, None)
+            gap = index - self.next_index
+            if gap > self.deint.depth + 2 or gap < 0:
+                self.deint = TimeDeinterleaver(self.layout.n_mux, self.deint.depth)
+            else:
+                # a short gap: feed erased frames so the interleaver memory stays aligned
+                for miss in range(self.next_index, index):
+                    self.deint.push(miss, None)
         self.next_index = index + 1
         res = self.deint.push(index, np.asarray(cells, dtype=np.complex128), weights)
         if res is None:
