@@ -779,6 +779,18 @@ def encode_decoder_data(
                 out += np.ascontiguousarray(q[:n_pts, :2]).tobytes()
             else:
                 out += struct.pack("<BfH", slot, scale, 0)
+            grid = int(val.get("grid") or 0)
+            dens_raw = val.get("density")
+            if grid > 0 and dens_raw is not None:
+                dens = np.ascontiguousarray(dens_raw, dtype=np.uint8).ravel()
+                need = grid * grid
+                if dens.size >= need:
+                    out += struct.pack("<B", grid & 0xFF)
+                    out += dens[:need].tobytes()
+                else:
+                    out += b"\x00"
+            else:
+                out += b"\x00"
         elif wtype == "spectrum":
             raw_data = val.get("data")
             arr = np.asarray(raw_data if raw_data is not None else (), dtype=np.float32)
@@ -819,6 +831,12 @@ def decoder_widgets_for_json(widgets: List[Dict[str, object]]) -> List[Dict[str,
             q = np.asarray(item.pop("q"), dtype=np.int8)
             sc = float(item.get("scale", 1.0) or 1.0)
             item["points"] = np.round(q.astype(np.float32) * (sc / 127.0), 6).tolist()
+        if "density" in item:
+            dens = np.asarray(item.pop("density"), dtype=np.uint8)
+            if dens.size > 0:
+                item["density"] = dens.tolist()
+            else:
+                item.pop("grid", None)
         if "data" in item and isinstance(item["data"], np.ndarray):
             item["data"] = [round(float(v), 1) for v in item["data"]]
         if item.get("type") == "mltext_inc":

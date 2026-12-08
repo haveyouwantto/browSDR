@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
+from . import constellation
 from ._accel import sosfilt_fast
 from .common import AudioAgc, Decimator, FirDecimator, LinearResampler, MultiFirDecimator
 
@@ -64,6 +65,7 @@ class BaseDecoder(ABC):
         self._audio_phase: int = 0
         self._diag_iq_scale: float = 0.0
         self._diag_spec_smooth: Optional[np.ndarray] = None
+        self._spec_windows: Dict[int, Tuple[np.ndarray, float]] = {}
 
     # -- front-end planning hooks -----------------------------------------
     @classmethod
@@ -203,6 +205,8 @@ class BaseDecoder(ABC):
         max_pts: int = 128,
         scale: Optional[float] = None,
         ref: Optional[List[List[float]]] = None,
+        pdf_threshold: int = constellation.MAX_POINTS,
+        sample_pts: int = constellation.SAMPLE_POINTS,
     ) -> Dict[str, object]:
         arr = np.asarray(samples)
         if arr.size == 0:
@@ -211,13 +215,18 @@ class BaseDecoder(ABC):
                 "type": "constellation",
                 "label": label,
                 "q": np.zeros((0, 2), dtype=np.int8),
+                "density": np.zeros(0, dtype=np.uint8),
+                "grid": 0,
                 "scale": float(scale) if scale is not None and scale > 0 else 1.0,
                 "axes": ["I", "Q"],
             }
             if ref is not None:
                 out["ref"] = ref
             return out
-        if arr.size > max_pts:
+        summarize = arr.size > int(pdf_threshold)
+        if summarize:
+            pts = arr.ravel()
+        elif arr.size > max_pts:
             idx = np.linspace(0, arr.size - 1, max_pts, dtype=np.int32)
             pts = arr[idx]
         else:
@@ -225,18 +234,28 @@ class BaseDecoder(ABC):
         if scale is not None and scale > 0:
             fixed = float(scale)
         else:
-            mags = np.abs(pts)
+            mag_src = pts[:: max(1, pts.size // 2048)] if pts.size > 4096 else pts
+            mags = np.abs(mag_src)
             peak = float(np.percentile(mags, 98)) if mags.size >= 8 else float(np.max(mags))
             fixed = max(peak * 1.15, 1e-9)
         inv = np.float32(127.0 / fixed)
         q = np.empty((pts.size, 2), dtype=np.int8)
         q[:, 0] = np.rint(np.clip(pts.real * inv, -127.0, 127.0)).astype(np.int8)
         q[:, 1] = np.rint(np.clip(pts.imag * inv, -127.0, 127.0)).astype(np.int8)
+        if summarize:
+            n_keep = max(1, min(int(max_pts), int(sample_pts)))
+            q, density = constellation.summarize(q, sample_points=n_keep, grid=constellation.GRID)
+            grid = constellation.GRID if density.size else 0
+        else:
+            density = np.zeros(0, dtype=np.uint8)
+            grid = 0
         out = {
             "id": "iq",
             "type": "constellation",
             "label": label,
             "q": q,
+            "density": density,
+            "grid": grid,
             "scale": float(fixed),
             "axes": ["I", "Q"],
         }
@@ -270,8 +289,15 @@ class BaseDecoder(ABC):
             vals = np.full(n_bins, y_min, dtype=np.float32)
         else:
             seg = x[-n_seg:]
-            win = np.hanning(n_seg).astype(np.float32)
-            norm = float(np.sum(win)) * 0.5
+            cached = self._spec_windows.get(n_seg)
+            if cached is None:
+                if len(self._spec_windows) > 8:
+                    self._spec_windows.clear()
+                win = np.hanning(n_seg).astype(np.float32)
+                norm = float(np.sum(win)) * 0.5
+                cached = (win, norm)
+                self._spec_windows[n_seg] = cached
+            win, norm = cached
             w_seg = seg * win if np.iscomplexobj(seg) else seg.astype(np.float32) * win
             if n_seg < nfft:
                 pad = np.zeros(nfft, dtype=w_seg.dtype)

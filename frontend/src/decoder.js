@@ -5,6 +5,9 @@ import { PacketParser, decodeSpectrumDb } from './waterfall.js';
 const DECODER_TONES = ['neutral', 'ok', 'warn', 'bad', 'info'];
 const decoderSpecBuf = new Float32Array(512);
 const decoderSpecLin = new Float32Array(512);
+let densityCanvas = null;
+let densityCtx = null;
+let densityImg = null;
 
 let decoderAbort = null;
 let decoderRetryTimer = null;
@@ -111,6 +114,68 @@ function drawConstellationWidget(canvas, w) {
     c.fillText(String(axes[1]), cx + 4, cy - r * 1.1);
 
     const scale = (typeof w.scale === 'number' && w.scale > 0) ? w.scale : 1.0;
+
+    // Continuous 2D PDF density cloud (rendered beneath grid overlays and sample points)
+    const g = (typeof w.grid === 'number' && w.grid > 0) ? (w.grid | 0) : 0;
+    const dens = w.density;
+    if (g > 0 && dens && dens.length >= g * g) {
+        if (!densityCanvas && typeof document !== 'undefined' && document.createElement) {
+            densityCanvas = document.createElement('canvas');
+            densityCtx = densityCanvas && densityCanvas.getContext ? densityCanvas.getContext('2d') : null;
+        }
+        if (densityCtx && typeof densityCtx.createImageData === 'function'
+            && typeof densityCtx.putImageData === 'function'
+            && typeof c.drawImage === 'function') {
+            if (densityCanvas.width !== g || densityCanvas.height !== g) {
+                densityCanvas.width = g;
+                densityCanvas.height = g;
+                densityImg = null;
+            }
+            if (!densityImg || densityImg.width !== g || densityImg.height !== g) {
+                densityImg = densityCtx.createImageData(g, g);
+            }
+        }
+        if (densityImg && densityImg.data && densityCtx && typeof c.drawImage === 'function') {
+            const px = densityImg.data;
+            for (let gx = 0; gx < g; gx++) {
+                const base = gx * g;
+                for (let gy = 0; gy < g; gy++) {
+                    const v = dens[base + gy];
+                    const p = ((g - 1 - gy) * g + gx) * 4;
+                    if (v <= 0) {
+                        px[p] = 0;
+                        px[p + 1] = 0;
+                        px[p + 2] = 0;
+                        px[p + 3] = 0;
+                    } else {
+                        const u = v / 255;
+                        px[p] = 138;
+                        px[p + 1] = 180;
+                        px[p + 2] = 248;
+                        px[p + 3] = Math.min(180, Math.round(Math.pow(u, 1.35) * 145));
+                    }
+                }
+            }
+            densityCtx.putImageData(densityImg, 0, 0);
+            c.save();
+            if ('imageSmoothingEnabled' in c) c.imageSmoothingEnabled = true;
+            if ('imageSmoothingQuality' in c) c.imageSmoothingQuality = 'high';
+            c.drawImage(densityCanvas, cx - r, cy - r, 2 * r, 2 * r);
+            c.restore();
+        } else {
+            const cw = (2 * r) / g;
+            for (let gx = 0; gx < g; gx++) {
+                const base = gx * g;
+                for (let gy = 0; gy < g; gy++) {
+                    const v = dens[base + gy];
+                    if (v <= 0) continue;
+                    const a = Math.pow(v / 255, 1.35) * 0.57;
+                    c.fillStyle = `rgba(138, 180, 248, ${a.toFixed(3)})`;
+                    c.fillRect(cx - r + gx * cw, cy + r - (gy + 1) * cw, cw + 0.5, cw + 0.5);
+                }
+            }
+        }
+    }
 
     if (Array.isArray(w.ref) && w.ref.length) {
         c.strokeStyle = 'rgba(138, 180, 248, 0.45)';
@@ -600,7 +665,7 @@ export function handleDecoderPacket(packet) {
             const scale = dv.getFloat32(pos, true);
             const nPts = dv.getUint16(pos + 4, true);
             pos += 6;
-            if (pos + nPts * 2 > packet.length) break;
+            if (pos + nPts * 2 + 1 > packet.length) break;
             const f32 = new Float32Array(nPts * 2);
             const step = (scale || 1.0) / 127.0;
             for (let i = 0; i < nPts; i++) {
@@ -609,7 +674,12 @@ export function handleDecoderPacket(packet) {
                 f32[i * 2] = qi * step;
                 f32[i * 2 + 1] = qq * step;
             }
-            delta = { scale, points_f32: f32 };
+            const grid = packet[pos++];
+            const needDens = grid * grid;
+            if (pos + needDens > packet.length) break;
+            const density = needDens > 0 ? packet.slice(pos, pos + needDens) : null;
+            pos += needDens;
+            delta = { scale, points_f32: f32, density, grid };
         } else if (wtype === 'spectrum') {
             if (pos + 2 > packet.length) break;
             const encLen = dv.getUint16(pos, true);

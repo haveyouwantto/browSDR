@@ -140,9 +140,10 @@ After `[0x02][schema_uid: uint32 LE]`, the remainder of the packet is a sequence
 - **`meter`**:
   `[slot: u8][tone: u8][value: float32 LE][disp_len: u8][display: UTF-8 (disp_len bytes, max 255)]`
 - **`constellation`**:
-  `[slot: u8][scale: float32 LE][n_pts: uint16 LE][n_pts × (i: int8, q: int8)]`
+  `[slot: u8][scale: float32 LE][n_pts: uint16 LE][n_pts × (i: int8, q: int8)][grid: uint8][grid² × density: uint8]`
   - Each `(i, q)` pair is quantized as `round(clip((sample / scale) * 127, -127, 127))`.
   - Client reconstructs `I = i * (scale / 127.0)`, `Q = q * (scale / 127.0)`.
+  - When input point count exceeds `2000`, the server fits a `grid × grid` 2D PDF (`grid = 32`, `uint8` `sqrt(pdf / peak) * 255`, row-major `gx * grid + gy`) and sends `200` representative points sampled from the PDF; otherwise `grid = 0` and no density bytes follow.
 - **`spectrum`**:
   `[slot: u8][enc_len: uint16 LE][encode_spectrum_db(vals) (enc_len bytes)]`
   - Reuses the Section 2.3 varint dB encoder/decoder directly.
