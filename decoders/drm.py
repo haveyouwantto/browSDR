@@ -167,32 +167,20 @@ class DRMDecoder(BaseDecoder):
             widgets.append({"id": "utc", "type": "badge", "label": "UTC", "value": rx.sdc_info.utc, "tone": "info"})
         widgets.extend([
             {
-                "id": "fac_crc",
-                "type": "metric",
-                "label": "FAC CRC",
-                "value": f"{rx.fac_ok}/{rx.fac_total}" if rx.fac_total else "--",
-                "unit": "",
-            },
-            {
-                "id": "sdc_crc",
-                "type": "metric",
-                "label": "SDC CRC",
-                "value": f"{rx.sdc_ok}/{rx.sdc_total}" if rx.sdc_total else "--",
-                "unit": "",
-            },
-            {
                 "id": "mer",
                 "type": "metric",
                 "label": "FAC MER",
-                "value": f"{mer:.1f}" if mer is not None else "--",
+                "value": f"{mer:.1f}{' ✗' if rx.fac_last_ok is False else ''}" if mer is not None else "--",
                 "unit": "dB" if mer is not None else "",
+                "tone": "bad" if (mer is not None and rx.fac_last_ok is False) else "neutral",
             },
             {
                 "id": "sdc_mer",
                 "type": "metric",
                 "label": "SDC MER",
-                "value": f"{rx.sdc_mer_db:.1f}" if rx.sdc_mer_db is not None else "--",
+                "value": f"{rx.sdc_mer_db:.1f}{' ✗' if rx.sdc_last_ok is False else ''}" if rx.sdc_mer_db is not None else "--",
                 "unit": "dB" if rx.sdc_mer_db is not None else "",
+                "tone": "bad" if (rx.sdc_mer_db is not None and rx.sdc_last_ok is False) else "neutral",
             },
             {
                 "id": "msc_mer",

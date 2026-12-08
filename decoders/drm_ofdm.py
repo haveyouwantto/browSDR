@@ -542,6 +542,7 @@ class DrmReceiver:
         self.fac_services: Dict[int, drm_fec.FacInfo] = {}
         self.fac_ok = 0
         self.fac_total = 0
+        self.fac_last_ok: Optional[bool] = None
         self.sdc_mer_db: Optional[float] = None
         self.msc_mer_db: Optional[float] = None
         self.channel_h: Optional[np.ndarray] = None
@@ -555,6 +556,7 @@ class DrmReceiver:
         self._sf_msc_w: Dict[int, Dict[int, np.ndarray]] = {}
         self.sdc_ok = 0
         self.sdc_total = 0
+        self.sdc_last_ok: Optional[bool] = None
         self.sdc_ber = 0.0
         self.sdc_info = drm_fec.SdcInfo()
         self.msc_detected: Optional[str] = None       # blind classification of the MSC grid
@@ -876,6 +878,7 @@ class DrmReceiver:
         self.fac_mer_db = mer
         res = drm_fec.fac_decode(cells, self._fac_w.pop(fno, None))
         self.fac_total += 1
+        self.fac_last_ok = bool(res.crc_ok)
         self._fac_done[fno] = (cells, res, mer)
         if not res.crc_ok:
             return
@@ -928,6 +931,7 @@ class DrmReceiver:
                 self.sdc_mer_db = sdc_mer
                 sdc_res = drm_fec.sdc_decode(sdc_cells, self._sdc_mode, sdc_w)
                 self.sdc_total += 1
+                self.sdc_last_ok = bool(sdc_res.crc_ok)
                 self.sdc_ber = sdc_res.ber
                 if sdc_res.crc_ok:
                     self.sdc_ok += 1
@@ -1039,5 +1043,7 @@ class DrmReceiver:
         self._buf0 = self._total - self._buf.size
         self._since_try = 10 ** 9
         self.fac_mer_db = None
+        self.fac_last_ok = None
+        self.sdc_last_ok = None
         self.channel_h = None
         self.fac_services.clear()
