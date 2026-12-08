@@ -162,6 +162,10 @@ class DRMDecoder(BaseDecoder):
             self._audio_badge(rx, self.audio),
             self._services_widget(rx),
             self._text_badge(rx),
+        ]
+        if rx.locked and rx.sdc_info.utc:
+            widgets.append({"id": "utc", "type": "badge", "label": "UTC", "value": rx.sdc_info.utc, "tone": "info"})
+        widgets.extend([
             {
                 "id": "fac_crc",
                 "type": "metric",
@@ -205,7 +209,7 @@ class DRMDecoder(BaseDecoder):
                 "value": f"{rx.cfo_hz:+.1f}" if rx.locked else "--",
                 "unit": "Hz" if rx.locked else "",
             },
-        ]
+        ])
         fac_w = self.build_constellation(
             self._fac, label="FAC (4-QAM)", max_pts=65,
             scale=_QAM4_SCALE, ref=_QAM4_REF,
@@ -299,21 +303,32 @@ class DRMDecoder(BaseDecoder):
         if not rx.locked:
             return {"id": "label", "type": "text", "label": "Service", "value": "--"}
         si = rx.sdc_info
-        sids = sorted(set(si.labels) | set(si.audio) | set(si.data))
+        fac_map = rx.fac_services
+        sids = sorted(set(si.labels) | set(si.audio) | set(si.data) | set(fac_map))
         if not sids:
             return {"id": "label", "type": "text", "label": "Service", "value": "--"}
         mux = si.mux
         lines: List[str] = []
         for sid in sids:
+            fac = fac_map.get(sid)
             name = si.labels.get(sid, "").strip() or f"Service {sid}"
+            pty = ""
             if sid in si.audio:
                 au = si.audio[sid]
                 kind = au.coding
                 stream_id = au.stream_id
+                if fac is not None:
+                    pty = fac.programme_type_name
             elif sid in si.data:
                 da = si.data[sid]
-                kind = "Data (pkt)" if da.packet_mode else "Data"
+                app = da.app_name or (fac.data_app_name if fac is not None else "")
+                kind = f"Data ({app})" if app else ("Data (pkt)" if da.packet_mode else "Data")
                 stream_id = da.stream_id
+            elif fac is not None:
+                app = fac.data_app_name
+                kind = f"Data ({app})" if (fac.is_data and app) else ("Data" if fac.is_data else "Audio")
+                pty = fac.programme_type_name
+                stream_id = -1
             else:
                 kind = "Service"
                 stream_id = -1
@@ -322,6 +337,24 @@ class DRMDecoder(BaseDecoder):
                 a, b = mux.streams[stream_id]
                 kbps = (a + b) * 8 / 0.4 / 1000.0
                 parts.append(f"{kbps:.1f} kbps")
+            if pty:
+                parts.append(pty)
+            lang_name = fac.language_name if (fac is not None and fac.language != 0) else ""
+            lc = si.lang_country.get(sid)
+            if lc is not None:
+                iso_lang, country = lc
+                if lang_name and country:
+                    parts.append(f"{lang_name} ({country})")
+                elif lang_name:
+                    parts.append(lang_name)
+                elif iso_lang and country:
+                    parts.append(f"{iso_lang} ({country})")
+                elif iso_lang or country:
+                    parts.append(iso_lang or country)
+            elif lang_name:
+                parts.append(lang_name)
+            if fac is not None and fac.ca_indication:
+                parts.append("CA")
             lines.append(" · ".join(parts))
         return {"id": "label", "type": "text", "label": "Service", "value": chr(10).join(lines)}
 

@@ -539,6 +539,7 @@ class DrmReceiver:
         self.frames = 0
         self._bad_frames = 0
         self.fac_info: Optional[drm_fec.FacInfo] = None
+        self.fac_services: Dict[int, drm_fec.FacInfo] = {}
         self.fac_ok = 0
         self.fac_total = 0
         self.sdc_mer_db: Optional[float] = None
@@ -879,7 +880,10 @@ class DrmReceiver:
         if not res.crc_ok:
             return
         self.fac_ok += 1
+        if self.fac_info is not None and res.info.reconfig_index != self.fac_info.reconfig_index:
+            self.fac_services.clear()
         self.fac_info = res.info
+        self.fac_services[res.info.short_id] = res.info
         self._sf_offset = (res.info.frame_in_superframe - fno) % 3
         self._sdc_mode = res.info.sdc_mode
         if res.info.spectrum_occupancy != g.so:
@@ -1036,3 +1040,4 @@ class DrmReceiver:
         self._since_try = 10 ** 9
         self.fac_mer_db = None
         self.channel_h = None
+        self.fac_services.clear()

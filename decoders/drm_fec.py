@@ -190,6 +190,16 @@ class FacInfo:
         "none", "Arabic", "Bengali", "Chinese (Mandarin)", "Dutch", "English", "French", "German",
         "Hindi", "Japanese", "Javanese", "Korean", "Portuguese", "Russian", "Spanish", "Other",
     )
+    # ETSI TS 101 756 Table 12 / ES 201 980 Table 19 (0, 30, 31 are unspecified / not used)
+    PROGRAMME_TYPES = (
+        "", "News", "Current Affairs", "Information", "Sport", "Education", "Drama", "Culture",
+        "Science", "Varied", "Pop Music", "Rock Music", "Easy Listening", "Light Classical",
+        "Serious Classical", "Other Music", "Weather", "Finance", "Children's", "Social Affairs",
+        "Religion", "Phone-In", "Travel", "Leisure", "Jazz Music", "Country Music",
+        "National Music", "Oldies Music", "Folk Music", "Documentary", "", "",
+    )
+    # ETSI TS 101 968 Table 1: FAC Application identifiers when is_data is True
+    DATA_APPS = {1: "EPG", 2: "Journaline", 3: "TMC", 4: "SlideShow"}
 
     @property
     def msc_name(self) -> str:
@@ -202,6 +212,16 @@ class FacInfo:
     @property
     def language_name(self) -> str:
         return self.LANGUAGES[self.language] if self.language < len(self.LANGUAGES) else str(self.language)
+
+    @property
+    def programme_type_name(self) -> str:
+        if self.is_data or not (0 <= self.service_descriptor < len(self.PROGRAMME_TYPES)):
+            return ""
+        return self.PROGRAMME_TYPES[self.service_descriptor]
+
+    @property
+    def data_app_name(self) -> str:
+        return self.DATA_APPS.get(self.service_descriptor, "") if self.is_data else ""
 
 
 _SERVICES_CODE = {1: (0, 1), 2: (0, 2), 3: (0, 3), 15: (0, 4), 4: (1, 0), 5: (1, 1), 6: (1, 2), 7: (1, 3),
@@ -617,6 +637,20 @@ class DataInfo:
     app_domain: int = 0
     user_app_id: Optional[int] = None
 
+    _APP_NAMES = {
+        0x0002: "SlideShow",
+        0x0003: "BWS",
+        0x0004: "TPEG",
+        0x0007: "EPG",
+        0x044A: "Journaline",
+    }
+
+    @property
+    def app_name(self) -> str:
+        if self.app_domain in (0, 1) and self.user_app_id is not None:
+            return self._APP_NAMES.get(self.user_app_id, "")
+        return ""
+
 
 @dataclass
 class SdcInfo:
@@ -627,6 +661,7 @@ class SdcInfo:
     labels: Dict[int, str] = field(default_factory=dict)
     audio: Dict[int, AudioInfo] = field(default_factory=dict)
     data: Dict[int, DataInfo] = field(default_factory=dict)
+    lang_country: Dict[int, Tuple[str, str]] = field(default_factory=dict)
     utc: Optional[str] = None
     other_types: List[int] = field(default_factory=list)
 
@@ -655,12 +690,22 @@ def update_sdc_info(info: SdcInfo, block: SdcBlock) -> SdcInfo:
             sid = int_from_bits(b[0:2])
             stream_id = int_from_bits(b[2:4])
             pkt_mode = bool(b[4])
-            app_domain = int_from_bits(b[7:10]) if pkt_mode else int_from_bits(b[8:11])
-            app_id = int_from_bits(b[20:36]) if (pkt_mode and app_domain == 0 and b.size >= 36) else None
+            if pkt_mode:
+                app_domain = int_from_bits(b[17:20]) if b.size >= 20 else 0
+                app_id = int_from_bits(b[20:36]) if (app_domain in (0, 1) and b.size >= 36) else None
+            else:
+                app_domain = int_from_bits(b[9:12])
+                app_id = int_from_bits(b[12:28]) if (app_domain in (0, 1) and b.size >= 28) else None
             info.data[sid] = DataInfo(
                 short_id=sid, stream_id=stream_id, packet_mode=pkt_mode,
                 app_domain=app_domain, user_app_id=app_id,
             )
+        elif e.type == 12 and b.size >= 44:
+            sid = int_from_bits(b[0:2])
+            lang = _bits_to_bytes(b[4:28]).decode("latin-1", errors="ignore").strip("\x00 -").lower()
+            country = _bits_to_bytes(b[28:44]).decode("latin-1", errors="ignore").strip("\x00 -").upper()
+            if lang or country:
+                info.lang_country[sid] = (lang, country)
         elif e.type == 9 and b.size >= 20:
             sid = int_from_bits(b[0:2])
             info.audio[sid] = AudioInfo(
