@@ -56,7 +56,6 @@ function renderAdvList() {
     const cur = demodModeSelect ? demodModeSelect.value : '';
     const items = ADV_DECODERS.filter(d => !q
         || d.name.toLowerCase().includes(q)
-        || d.badge.toLowerCase().includes(q)
         || d.desc.toLowerCase().includes(q));
     advListEl.innerHTML = '';
     if (!items.length) {
@@ -72,22 +71,15 @@ function renderAdvList() {
         btn.className = `adv-item${cur === d.mode ? ' active' : ''}`;
         btn.dataset.advMode = d.mode;
 
-        const top = document.createElement('div');
-        top.className = 'adv-item-top';
-        const name = document.createElement('span');
+        const name = document.createElement('div');
         name.className = 'adv-item-name';
         name.textContent = d.name;
-        const badge = document.createElement('span');
-        badge.className = 'adv-item-badge';
-        badge.textContent = d.badge;
-        top.appendChild(name);
-        top.appendChild(badge);
 
         const desc = document.createElement('div');
         desc.className = 'adv-item-desc';
         desc.textContent = d.desc;
 
-        btn.appendChild(top);
+        btn.appendChild(name);
         btn.appendChild(desc);
         btn.onclick = () => selectAdvDecoder(d.mode);
         advListEl.appendChild(btn);

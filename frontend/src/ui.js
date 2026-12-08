@@ -534,7 +534,7 @@ export function renderPresets() {
 }
 
 const MODE_KEY_CYCLE = {
-    1: ['AM', 'SAM', 'SAM-U', 'SAM-L'],
+    1: ['AM', 'SAM', 'SAM-U', 'SAM-L', 'SAM-B'],
     2: ['USB', 'LSB', 'DSB'],
 };
 const MODE_KEYS = { 3: 'LSB', 4: 'CW', 5: 'NFM', 6: 'WFM', 7: 'RAW' };

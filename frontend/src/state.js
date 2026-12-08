@@ -1,9 +1,9 @@
 export const CANVAS_FONT_MONO = '"JetBrains Mono", "Cascadia Mono", "Consolas", "Roboto Mono", ui-monospace, monospace';
 
-export const MODES = ['AM', 'SAM', 'SAM-U', 'SAM-L', 'DSB', 'USB', 'LSB', 'CW', 'NFM', 'WFM', 'RAW', 'PSK31', 'RTTY', 'NAVTEX', 'WWV', 'DRM'];
+export const MODES = ['AM', 'SAM', 'SAM-U', 'SAM-L', 'SAM-B', 'DSB', 'USB', 'LSB', 'CW', 'NFM', 'WFM', 'RAW', 'PSK31', 'RTTY', 'NAVTEX', 'WWV', 'DRM'];
 
 export const MODE_GROUPS = {
-    AM: ['AM', 'SAM', 'SAM-U', 'SAM-L'],
+    AM: ['AM', 'SAM', 'SAM-U', 'SAM-L', 'SAM-B'],
     SSB: ['USB', 'LSB', 'DSB'],
 };
 
@@ -11,32 +11,27 @@ export const ADV_DECODERS = [
     {
         mode: 'PSK31',
         name: 'PSK31',
-        badge: '31.25 Bd · BPSK',
         desc: 'Narrowband HF keyboard chat (G3PLX Varicode)',
     },
     {
         mode: 'RTTY',
         name: 'RTTY',
-        badge: '45.45 Bd · 170 Hz',
         desc: 'Classic FSK radioteletype (ITA2 Baudot)',
     },
     {
         mode: 'NAVTEX',
         name: 'NAVTEX',
-        badge: '100 Bd · CCIR 476',
         desc: 'Maritime safety / SITOR-B FEC (170 / 200 Hz)',
     },
     {
         mode: 'WWV',
         name: 'WWV',
-        badge: '100 Hz · SAM BCD',
         desc: 'NIST WWV / WWVH time code (progressive UTC reveal)',
     },
     {
         mode: 'DRM',
         name: 'DRM',
-        badge: 'DRM30 · FAC SDC MSC data',
-        desc: 'Digital Radio Mondiale (MF/HF): FAC, SDC and MSC decoding (labels, stream data, text message), constellations',
+        desc: 'Digital Radio Mondiale (MF/HF broadcast)',
     },
 ];
 
@@ -48,6 +43,7 @@ export const bwPresets = {
     'SAM': [3000, 6000, 9000, 12000],
     'SAM-U': [2400, 3000, 4500, 6000],
     'SAM-L': [2400, 3000, 4500, 6000],
+    'SAM-B': [3000, 6000, 9000, 12000],
     'DSB': [3000, 5000, 6000, 9000],
     'USB': [1800, 2400, 2700, 3000, 3200],
     'LSB': [1800, 2400, 2700, 3000, 3200],

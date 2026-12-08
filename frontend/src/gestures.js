@@ -24,7 +24,7 @@ export function isMwFreq(freq) {
 }
 
 export function isAmMode(mode) {
-    return mode === 'AM' || mode === 'SAM' || mode === 'SAM-U' || mode === 'SAM-L';
+    return mode === 'AM' || mode === 'SAM' || mode === 'SAM-U' || mode === 'SAM-L' || mode === 'SAM-B';
 }
 
 export function stickyStep(mode, freq) {
