@@ -75,6 +75,7 @@ class Nco:
     def __init__(self, fs: float, freq: float = 0.0):
         self.fs = float(fs)
         self._freq = float(freq)
+        self._phase = 0.0
         self.state = np.complex64(1.0)
         self._tables: Dict[int, np.ndarray] = {}
 
@@ -105,12 +106,12 @@ class Nco:
         if n == 0 or abs(self._freq) < 1e-6:
             return x
         y = nco_mul_fast(x, self._table(n), self.state)
-        self.state = np.complex64(
-            self.state * np.exp(-2j * np.pi * self._freq * n / self.fs)
-        )
+        self._phase = (self._phase - 2.0 * np.pi * self._freq * n / self.fs) % (2.0 * np.pi)
+        self.state = np.complex64(np.exp(1j * self._phase))
         return y
 
     def reset(self) -> None:
+        self._phase = 0.0
         self.state = np.complex64(1.0)
 
 

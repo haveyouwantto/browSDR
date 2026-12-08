@@ -12,6 +12,7 @@ let bufferStatusElement = null;
 let audioObjectUrl = null;
 let audioReader = null;
 let audioStopped = false;
+let audioStreamGen = 0;
 let audioBuffering = false;
 let audioBufferTimer = null;
 
@@ -224,8 +225,26 @@ function tickAudioBuffer() {
         updateBufferStatus(null);
         return;
     }
-    const bufferedStart = audioPlayer.buffered.start(0);
-    const bufferedEnd = audioPlayer.buffered.end(audioPlayer.buffered.length - 1);
+    const ranges = audioPlayer.buffered;
+    const bufferedStart = ranges.start(0);
+    const lastIdx = ranges.length - 1;
+    const bufferedEnd = ranges.end(lastIdx);
+    // If MSE produced a gap between ranges and playback stalled at the end of an
+    // earlier range, jump into the live range so playback does not hang.
+    if (lastIdx > 0) {
+        const cur = audioPlayer.currentTime;
+        const lastStart = ranges.start(lastIdx);
+        if (cur < lastStart) {
+            for (let i = 0; i < lastIdx; i++) {
+                if (cur >= ranges.end(i) - 0.05 && cur < ranges.start(i + 1)) {
+                    try {
+                        audioPlayer.currentTime = Math.max(ranges.start(lastIdx), bufferedEnd - BUFFER_TARGET);
+                    } catch (e) { /* ignore */ }
+                    break;
+                }
+            }
+        }
+    }
     let bufferLength = bufferedEnd - audioPlayer.currentTime;
 
     if (bufferLength > BUFFER_MAX) {
@@ -234,7 +253,8 @@ function tickAudioBuffer() {
             bufferLength = bufferedEnd - audioPlayer.currentTime;
         } catch (e) { /* ignore */ }
     }
-    if (sourceBuffer && !sourceBuffer.updating && audioPlayer.currentTime - bufferedStart > 12.0) {
+    if (sourceBuffer && !sourceBuffer.updating && mediaSource && mediaSource.readyState === 'open'
+        && audioPlayer.currentTime - bufferedStart > 12.0) {
         try {
             sourceBuffer.remove(bufferedStart, audioPlayer.currentTime - 4.0);
         } catch (e) { /* ignore */ }
@@ -260,7 +280,7 @@ function tickAudioBuffer() {
     updateBufferStatus(bufferLength, 'optimal');
 }
 
-async function startAudioPCM() {
+async function startAudioPCM(gen) {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) {
         console.error('Web Audio API not supported in this browser');
@@ -270,7 +290,7 @@ async function startAudioPCM() {
     try {
         const response = await fetch(`/audio/${S.sessionId}.pcm`);
         if (!response.ok || !response.body) throw new Error(`PCM stream ${response.status}`);
-        if (audioStopped) return;
+        if (audioStopped || gen !== audioStreamGen) return;
 
         const streamRate = Math.max(8000, Number(response.headers.get('X-Audio-Sample-Rate')) || 48000);
         const fmt = (response.headers.get('X-Audio-Format') || 's16le').toLowerCase();
@@ -337,7 +357,7 @@ async function startAudioPCM() {
         audioReader = reader;
         for (; ;) {
             const { done, value } = await reader.read();
-            if (done || audioStopped) break;
+            if (done || audioStopped || gen !== audioStreamGen) break;
             const merged = new Uint8Array(carry.length + value.length);
             merged.set(carry, 0);
             merged.set(value, carry.length);
@@ -401,8 +421,33 @@ async function startAudioPCM() {
     }
 }
 
+function pumpSourceBuffer() {
+    if (audioStopped || !sourceBuffer || sourceBuffer.updating || !mediaSource || mediaSource.readyState !== 'open') {
+        return;
+    }
+    if (bufferQueue.length === 0) return;
+    const nextChunk = bufferQueue.shift();
+    try {
+        sourceBuffer.appendBuffer(nextChunk);
+    } catch (e) {
+        if (e && e.name === 'QuotaExceededError' && audioPlayer && audioPlayer.buffered.length > 0) {
+            const start = audioPlayer.buffered.start(0);
+            const cutEnd = Math.max(start, audioPlayer.currentTime - 1.0);
+            if (cutEnd > start) {
+                bufferQueue.unshift(nextChunk);
+                try {
+                    sourceBuffer.remove(start, cutEnd);
+                    return;
+                } catch (re) { /* ignore */ }
+            }
+        }
+        console.error('appendBuffer failed', e);
+    }
+}
+
 export async function startAudioMSE() {
     if (S.audioStreaming) return;
+    const gen = ++audioStreamGen;
     audioStopped = false;
     audioBuffering = false;
     S.audioStreaming = true;
@@ -414,7 +459,7 @@ export async function startAudioMSE() {
     }
 
     if (S.activeAudioRaw) {
-        startAudioPCM();
+        startAudioPCM(gen);
         syncAudioFftLoop();
         return;
     }
@@ -428,7 +473,7 @@ export async function startAudioMSE() {
     audioPlayer.src = audioObjectUrl;
 
     mediaSource.addEventListener('sourceopen', async () => {
-        if (audioStopped) return;
+        if (audioStopped || gen !== audioStreamGen) return;
         const mime = 'audio/mpeg';
         if (!MediaSource.isTypeSupported(mime)) {
             console.error('MSE: audio/mpeg not supported by this browser');
@@ -437,35 +482,32 @@ export async function startAudioMSE() {
         sourceBuffer = mediaSource.addSourceBuffer(mime);
         sourceBuffer.mode = 'sequence';
         sourceBuffer.addEventListener('updateend', () => {
-            if (bufferQueue.length > 0 && !sourceBuffer.updating) {
-                try {
-                    sourceBuffer.appendBuffer(bufferQueue.shift());
-                } catch (e) {
-                    console.error('appendBuffer failed', e);
-                }
-            }
+            if (gen === audioStreamGen) pumpSourceBuffer();
         });
 
         try {
             const response = await fetch(`/audio/${S.sessionId}.mp3`);
+            if (!response.ok || !response.body) throw new Error(`MP3 stream ${response.status}`);
+            if (audioStopped || gen !== audioStreamGen) return;
             const reader = response.body.getReader();
             audioReader = reader;
             for (; ;) {
                 const { done, value } = await reader.read();
-                if (done || audioStopped) break;
+                if (done || audioStopped || gen !== audioStreamGen) break;
                 if (recording && !recIsRaw && value && value.length) {
                     recFeedChunk(value);
                 }
-                if (sourceBuffer.updating || bufferQueue.length > 0) {
-                    if (bufferQueue.length > 100) bufferQueue.shift();
+                if (value && value.length) {
+                    if (bufferQueue.length > 200) bufferQueue.shift();
                     bufferQueue.push(value);
-                } else {
-                    sourceBuffer.appendBuffer(value);
+                    pumpSourceBuffer();
                 }
             }
-            if (!audioStopped && mediaSource.readyState === 'open') mediaSource.endOfStream();
+            if (!audioStopped && gen === audioStreamGen && mediaSource && mediaSource.readyState === 'open') {
+                mediaSource.endOfStream();
+            }
         } catch (e) {
-            if (!audioStopped) console.error('MSE fetch error:', e);
+            if (!audioStopped && gen === audioStreamGen) console.error('MSE fetch error:', e);
         }
     });
 
@@ -473,6 +515,7 @@ export async function startAudioMSE() {
 }
 
 export function stopAudioMSE() {
+    audioStreamGen++;
     if (recording) stopRecording();
     if (audioBufferTimer) {
         clearInterval(audioBufferTimer);

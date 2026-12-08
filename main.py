@@ -909,6 +909,8 @@ async def mp3_generator(session_id: str):
 
             samples, _agc, audio_fs = res
             samples = _to_stereo_f32(samples, clip=True)
+            if not samples.size:
+                continue
 
             if sf_file is None:
                 sf_file = sf.SoundFile(

@@ -1176,6 +1176,10 @@ class SDRWorker:
         if client is None:
             return None
         client.touch()
+        n_in = max(1024, int(self.sample_rate * AUDIO_BLOCK_SECONDS))
+        avail = self.ring.total - client.audio_ptr
+        if 0 <= avail < n_in:
+            return None
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._executor, self._compute_audio, client)
 
@@ -1188,13 +1192,14 @@ class SDRWorker:
         self, client: Client
     ) -> Optional[Tuple[np.ndarray, float, int]]:
         n_in = max(1024, int(self.sample_rate * AUDIO_BLOCK_SECONDS))
-        lag_limit = int(self.sample_rate * MAX_AUDIO_LAG_SECONDS)
+        lag_limit = min(int(self.sample_rate * MAX_AUDIO_LAG_SECONDS), int(self.ring.cap * 0.8))
 
-        if self.ring.total - client.audio_ptr > lag_limit:
-            # client fell behind (or just tuned): jump to the live edge
-            client.audio_ptr = max(0, self.ring.total - int(self.sample_rate * 0.08))
+        total = self.ring.total
+        if client.audio_ptr > total or total - client.audio_ptr > lag_limit:
+            # client fell behind, ring wrapped/reset, or just tuned: jump to the live edge
+            client.audio_ptr = max(0, total - int(self.sample_rate * 0.08))
 
-        if self.ring.total - client.audio_ptr < n_in:
+        if total - client.audio_ptr < n_in:
             return None
 
         segment, start = self.ring.read(client.audio_ptr, n_in)
