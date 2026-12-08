@@ -52,6 +52,32 @@ def header_crc_ok(superframe: bytes) -> bool:
     return (reg ^ 0xFF) == superframe[1]
 
 
+def _make_crc16_table() -> Tuple[int, ...]:
+    tbl = []
+    for byte in range(256):
+        reg = byte << 8
+        for _ in range(8):
+            reg = ((reg << 1) ^ 0x1021) & 0xFFFF if (reg & 0x8000) else (reg << 1) & 0xFFFF
+        tbl.append(reg)
+    return tuple(tbl)
+
+
+_CRC16_TABLE = _make_crc16_table()
+
+
+def audio_crc_ok(au: bytes) -> bool:
+    """Validate the 16-bit audio frame content CRC (ETSI ES 201 980 clause 5.3.1.2, annex D)."""
+    if len(au) < 3:
+        return False
+    reg = 0xFFFF
+    tbl = _CRC16_TABLE
+    mv = memoryview(au)
+    for b in mv[:-2]:
+        reg = ((reg << 8) & 0xFFFF) ^ tbl[((reg >> 8) ^ b) & 0xFF]
+    expected = (mv[-2] << 8) | mv[-1]
+    return (reg ^ 0xFFFF) == expected
+
+
 #: largest USAC access unit: the bit reservoir bounds it to 6144 bit per channel
 #: (ETSI ES 201 980 clause 5.3.1.3), i.e. 768 bytes for a mono service
 _MAX_FRAME = 6144 // 8
@@ -120,6 +146,9 @@ class XheAacFramer:
         for i in range(b):
             j = len(sf) - 2 * (b - i)
             value = (sf[j] << 8) | sf[j + 1]
+            if (value & 0x0F) != b:
+                dir_ok = False
+                break
             idx = value >> 4
             if idx == 0xFFF:           # border 1 byte before this super frame (in previous)
                 pos = -1
@@ -421,7 +450,7 @@ class XheAacAudio:
         if not self._decoder.ready or not data:
             return
         for au, intact in self._framer.push(data, self._stream_len):
-            decoded = intact and 0 < len(au) <= _MAX_FRAME
+            decoded = intact and 2 < len(au) <= _MAX_FRAME and audio_crc_ok(au)
             if decoded:
                 pcm = self._decoder.decode(au)
                 if pcm is None:
