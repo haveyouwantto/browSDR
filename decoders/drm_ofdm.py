@@ -412,6 +412,22 @@ def acquire(
         return None
     sel = np.arange(r_best, nsyms, nsym)
     tau_hat = float(taus[int(np.argmax((d[:, sel]).mean(axis=1)))])
+    # Refine delay using coherent y-symbol scattered-pilot groups (unambiguous spacing x)
+    n_blk = (nsyms - r_best) // grid.y
+    if n_blk >= 1:
+        pdp = np.zeros(taus.size, dtype=np.float64)
+        for blk in range(n_blk):
+            ks_list, hs_list = [], []
+            for j in range(grid.y):
+                sym_i = r_best + blk * grid.y + j
+                sm = (blk * grid.y + j) % nsym
+                ks_l = grid.k[grid.scat_idx[sm]]
+                ks_list.append(ks_l)
+                hs_list.append(X[sym_i, ks_l % n] / grid.scat_val[sm])
+            ks_b = np.concatenate(ks_list)
+            hs_b = np.concatenate(hs_list)
+            pdp += np.abs(np.exp(2j * np.pi * np.outer(taus, ks_b) / n) @ hs_b) ** 2
+        tau_hat = float(taus[int(np.argmax(pdp))])
     return Acquisition(
         mode=mode, so=so, f_total=f_total, w0=int(w_first + r_best * ts), tau=tau_hat,
         delta=delta, cp_metric=float(rho_max), pilot_metric=pilot_metric,
@@ -546,6 +562,7 @@ class DrmReceiver:
         self.sdc_mer_db: Optional[float] = None
         self.msc_mer_db: Optional[float] = None
         self.channel_h: Optional[np.ndarray] = None
+        self._ir_err_smooth: Optional[float] = None
         self.msc_dec = drm_msc.MscDecoder()
         self.msc_ok = 0                                # multiplex frames decoded
         self.msc_ber = 0.0
@@ -611,6 +628,7 @@ class DrmReceiver:
         self._bad_frames = 0
         self.cfo_hz = self._f
         self.timing = self._tau
+        self._ir_err_smooth = None
 
     # ------------------------------------------------------------- input
     def push(self, y: np.ndarray) -> List[FacFrame]:
@@ -703,8 +721,18 @@ class DrmReceiver:
             else:
                 self._bad_frames = 0
 
+        # Guard against 2*pi aliasing of the step = x*y slope (period N/step < Tg)
+        half_alias = min(g.Tg // 2, max(4, g.N // (4 * step)))
+        if self._ir_err_smooth is not None and abs(self._ir_err_smooth) > half_alias:
+            d_tau = max(-4.0, min(4.0, self._ir_err_smooth))
+            rate_gain = 0.0
+        else:
+            if self.coherence < 0.4:
+                d_tau *= 0.25
+            rate_gain = 0.002 if (self.coherence >= 0.65 and abs(d_tau) <= 3.0) else 0.0
+
         # loops
-        self._tau_rate += 0.002 * d_tau
+        self._tau_rate = max(-0.4, min(0.4, self._tau_rate + rate_gain * d_tau))
         self._tau += 0.15 * d_tau + self._tau_rate
         self._f += 0.25 * d_f
         slip = 0
@@ -849,6 +877,15 @@ class DrmReceiver:
         s = rec["s"]
         h = self._channel(e)
         self.channel_h = h
+        if h.size >= 2:
+            full = np.zeros(g.N, dtype=np.complex128)
+            full[g.k % g.N] = h
+            p = np.abs(np.fft.ifft(full)) ** 2
+            half = min(g.N // 4, max(g.Tg, 32))
+            pk = int(np.argmax(np.concatenate([p[-half:], p[:half + 1]]))) - half
+            self._ir_err_smooth = (
+                float(pk) if self._ir_err_smooth is None else 0.85 * self._ir_err_smooth + 0.15 * float(pk)
+            )
         xe = rec["x"] / h
         fno = self._frame_no
         self._eq_buf.setdefault(fno, {})[s] = xe
@@ -1046,4 +1083,5 @@ class DrmReceiver:
         self.fac_last_ok = None
         self.sdc_last_ok = None
         self.channel_h = None
+        self._ir_err_smooth = None
         self.fac_services.clear()
