@@ -12,6 +12,7 @@ import ctypes
 import ctypes.util
 import os
 import struct
+import sys
 from typing import List, Optional
 
 import numpy as np
@@ -260,24 +261,28 @@ class OpusEncoder:
         if bitrate is None:
             env_br = os.environ.get("BROWSDR_OPUS_BITRATE", "").strip()
             bitrate = int(env_br) if env_br.isdigit() else 64000
-        try:
-            self._lib.opus_encoder_ctl(
-                handle, ctypes.c_int(_OPUS_SET_BITRATE_REQUEST), ctypes.c_int32(int(bitrate))
-            )
-            self._lib.opus_encoder_ctl(
-                handle, ctypes.c_int(_OPUS_SET_COMPLEXITY_REQUEST), ctypes.c_int32(int(complexity))
-            )
-            lookahead = ctypes.c_int32(0)
-            if (
+        # NOTE: opus_encoder_ctl is variadic with no argtypes set; handle MUST be
+        # passed as c_void_p so ctypes does not truncate 64-bit pointers to c_int.
+        if sys.platform != "darwin":
+            try:
+                h_ptr = ctypes.c_void_p(handle)
                 self._lib.opus_encoder_ctl(
-                    handle, ctypes.c_int(_OPUS_GET_LOOKAHEAD_REQUEST), ctypes.byref(lookahead)
+                    h_ptr, ctypes.c_int(_OPUS_SET_BITRATE_REQUEST), ctypes.c_int32(int(bitrate))
                 )
-                == _OPUS_OK
-                and lookahead.value > 0
-            ):
-                self.pre_skip = int(round(lookahead.value * 48000.0 / self.sample_rate))
-        except Exception:
-            pass
+                self._lib.opus_encoder_ctl(
+                    h_ptr, ctypes.c_int(_OPUS_SET_COMPLEXITY_REQUEST), ctypes.c_int32(int(complexity))
+                )
+                lookahead = ctypes.c_int32(0)
+                if (
+                    self._lib.opus_encoder_ctl(
+                        h_ptr, ctypes.c_int(_OPUS_GET_LOOKAHEAD_REQUEST), ctypes.byref(lookahead)
+                    )
+                    == _OPUS_OK
+                    and lookahead.value > 0
+                ):
+                    self.pre_skip = int(round(lookahead.value * 48000.0 / self.sample_rate))
+            except Exception:
+                pass
 
     @property
     def ready(self) -> bool:
