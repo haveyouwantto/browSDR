@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 import dsp
+import opus_webm
 from sdr_worker import SDRWorker, WorkerManager, list_devices
 
 app = FastAPI(title="browSDR")
@@ -113,6 +114,7 @@ def _resolve_worker(device_id: str | None = None,
 
 def _status_payload(worker: SDRWorker) -> dict:
     st = worker.status()
+    st["audio_codecs"] = ["opus", "mp3"] if opus_webm.available() else ["mp3"]
     st["devices"] = manager.summaries() if manager is not None else [
         {
             "id": worker.device_id,
@@ -809,6 +811,17 @@ async def audio_mp3_view(session_id: str) -> StreamingResponse:
     )
 
 
+@app.get("/audio/{session_id}.webm")
+async def audio_webm_view(session_id: str) -> Response:
+    if not opus_webm.available():
+        return Response(status_code=501, content=b"opus encoder unavailable")
+    return StreamingResponse(
+        _stream_guard(webm_opus_generator(session_id)),
+        media_type='audio/webm; codecs="opus"',
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.get("/audio/{session_id}.pcm")
 async def audio_pcm_view(session_id: str) -> StreamingResponse:
     """Lossless raw stereo s16le stream (I=L, Q=R in RAW mode)."""
@@ -936,6 +949,56 @@ async def mp3_generator(session_id: str):
                 sf_file.close()
             except Exception:  # noqa: BLE001
                 pass
+
+
+async def webm_opus_generator(session_id: str):
+    enc = None
+    mux = None
+    snapped_dev: str | None = None
+
+    try:
+        while True:
+            worker = _resolve_worker(session_id=session_id)
+            if worker is None:
+                await asyncio.sleep(0.1)
+                continue
+            if snapped_dev != worker.device_id:
+                snapped_dev = worker.device_id
+                worker.snap_audio_live(session_id)
+
+            res = await worker.demodulate_audio(session_id)
+            if not res:
+                known = session_id in worker.clients
+                await asyncio.sleep(0.005 if known else 0.25)
+                continue
+
+            samples, _agc, audio_fs = res
+            samples = _to_stereo_f32(samples, clip=True)
+            if not samples.size:
+                continue
+
+            if enc is None:
+                enc = opus_webm.OpusEncoder(sample_rate=int(audio_fs), channels=2)
+                if not enc.ready:
+                    return
+                mux = opus_webm.WebmOpusMuxer(
+                    sample_rate=enc.sample_rate,
+                    channels=2,
+                    pre_skip=enc.pre_skip,
+                )
+
+            out = bytearray()
+            for pkt in enc.encode(samples):
+                out += mux.write_packet(pkt, duration_ms=20)
+            if out:
+                yield bytes(out)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        print(f"WebM/Opus stream error: {type(exc).__name__}: {exc}")
+    finally:
+        if enc is not None:
+            enc.close()
 
 
 if __name__ == "__main__":
