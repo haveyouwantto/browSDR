@@ -19,6 +19,7 @@ const hooks = {
     sliderFromPpm: null,
     formatPpm: null,
     resetWaterfallOnDeviceSwitch: null,
+    updateRecordingUi: null,
     onUiStatus: null,
     onUiRelayout: null,
     onUiRangeChange: null,
@@ -235,6 +236,7 @@ export async function removeHardwareDevice() {
 export function applyStatus(st) {
     if (!st) return;
     S.status = st;
+    if (st.audio_codecs && hooks.updateRecordingUi) hooks.updateRecordingUi();
     if (st.device_id) S.currentDeviceId = st.device_id;
     if (st.devices) applyDevicesList(st.devices);
     const dev = st.device || {};

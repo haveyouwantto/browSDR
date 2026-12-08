@@ -17,7 +17,7 @@ import {
     initAudioBindings, setAudioUi, updateBufferStatus, updateRecordingUi,
     updateDenoiseUi, startAudioMSE, stopAudioMSE, toggleAudioMse,
     getBrowserAudioRate, buildWavHeader, findMp3Sync, startRecording,
-    stopRecording, recFeedChunk,
+    stopRecording, recFeedChunk, createJitterTracker, jitterRecord, jitterBounds,
 } from './audio.js';
 import {
     registerDecoderHooks, initDecoderBindings, syncDecoderStream,
@@ -48,6 +48,7 @@ registerApiHooks({
     sliderFromPpm,
     formatPpm,
     resetWaterfallOnDeviceSwitch,
+    updateRecordingUi,
 });
 
 registerWaterfallHooks({
@@ -118,6 +119,9 @@ if (typeof globalThis !== 'undefined') {
         startRecording,
         stopRecording,
         recFeedChunk,
+        createJitterTracker,
+        jitterRecord,
+        jitterBounds,
         handleDecoderPacket,
         openDecoderPanel,
         syncDecoderStream,
