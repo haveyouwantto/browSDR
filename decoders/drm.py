@@ -236,7 +236,9 @@ class DRMDecoder(BaseDecoder):
         sid = min(info)
         au = info[sid]
         mux = self.rx.sdc_info.mux
-        stream_len = sum(mux.streams[au.stream_id]) if mux and au.stream_id < len(mux.streams) else 0
+        text_bytes = 4 if au.text_flag else 0
+        raw_len = sum(mux.streams[au.stream_id]) if mux and au.stream_id < len(mux.streams) else 0
+        stream_len = raw_len - text_bytes
         if stream_len <= 0:
             return
         if (
@@ -263,7 +265,10 @@ class DRMDecoder(BaseDecoder):
                     self.audio.push(bytes(stream_len))
             self._audio_next_index = msc_frame.index + 1
             if au.stream_id < len(msc_frame.streams):
-                self.audio.push(msc_frame.streams[au.stream_id])
+                payload = msc_frame.streams[au.stream_id]
+                if text_bytes and len(payload) >= text_bytes:
+                    payload = payload[:-text_bytes]
+                self.audio.push(payload)
 
     def _dump_audio(self, frame) -> None:
         """Write the coded audio stream of the selected service to the debug folder."""
@@ -457,7 +462,7 @@ class DRMDecoder(BaseDecoder):
     @staticmethod
     def _text_badge(rx: DrmReceiver) -> Dict[str, object]:
         msg = rx.text.text if rx.locked else ""
-        if not msg:
+        line = " / ".join(p.strip() for p in msg.replace("\r", "").split("\n") if p.strip()) if msg else ""
+        if not line:
             return {"id": "text", "type": "badge", "label": "Text", "value": "--", "tone": "neutral"}
-        line = " / ".join(p.strip() for p in msg.replace("\r", "").split("\n") if p.strip())
         return {"id": "text", "type": "badge", "label": "Text", "value": line, "tone": "ok"}

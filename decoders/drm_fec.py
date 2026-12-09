@@ -717,13 +717,14 @@ def update_sdc_info(info: SdcInfo, block: SdcBlock) -> SdcInfo:
                 # parse the stream, starting at the audio coding field (clause 5.3.2)
                 config=_bits_to_bytes(b[4:]),
             )
-        elif e.type == 8 and b.size >= 4 + 28:
-            mjd, hh, mm = int_from_bits(b[4:21]), int_from_bits(b[21:26]), int_from_bits(b[26:32])
-            try:
-                d = date(1858, 11, 17) + timedelta(days=mjd)
-                info.utc = f"{d.isoformat()} {hh:02d}:{mm:02d} UTC"
-            except OverflowError:
-                pass
+        elif e.type == 8 and b.size >= 28:
+            mjd, hh, mm = int_from_bits(b[0:17]), int_from_bits(b[17:22]), int_from_bits(b[22:28])
+            if 0 <= hh < 24 and 0 <= mm < 60:
+                try:
+                    d = date(1858, 11, 17) + timedelta(days=mjd)
+                    info.utc = f"{d.isoformat()} {hh:02d}:{mm:02d} UTC"
+                except OverflowError:
+                    pass
         else:
             seen_other.append(e.type)
     info.other_types = sorted(set(seen_other))
