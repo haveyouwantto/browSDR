@@ -152,7 +152,7 @@ function drawConstellationWidget(canvas, w) {
                         px[p] = 138;
                         px[p + 1] = 180;
                         px[p + 2] = 248;
-                        px[p + 3] = Math.min(180, Math.round(Math.pow(u, 1.35) * 145));
+                        px[p + 3] = Math.min(255, Math.round(Math.pow(u, 2) * 255));
                     }
                 }
             }
@@ -169,7 +169,7 @@ function drawConstellationWidget(canvas, w) {
                 for (let gy = 0; gy < g; gy++) {
                     const v = dens[base + gy];
                     if (v <= 0) continue;
-                    const a = Math.pow(v / 255, 1.35) * 0.57;
+                    const a = Math.min(0.86, Math.pow(v / 255, 0.9) * 0.82);
                     c.fillStyle = `rgba(138, 180, 248, ${a.toFixed(3)})`;
                     c.fillRect(cx - r + gx * cw, cy + r - (gy + 1) * cw, cw + 0.5, cw + 0.5);
                 }
