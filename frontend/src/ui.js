@@ -31,11 +31,19 @@ let presetRangeKey = '';
 export function toast(text, kind) {
     const host = $('toast-host');
     if (!host) return;
+    while (host.children && host.children.length >= 3 && host.firstChild) {
+        host.removeChild(host.firstChild);
+    }
     const el = document.createElement('div');
-    el.className = 'toast ' + (kind || '');
+    el.className = kind ? `toast ${kind}` : 'toast';
+    if (typeof el.setAttribute === 'function') el.setAttribute('role', 'status');
     el.textContent = text;
     host.appendChild(el);
-    setTimeout(() => { if (el.parentNode) el.parentNode.removeChild(el); }, 3800);
+    setTimeout(() => {
+        if (!el.parentNode) return;
+        if (el.classList) el.classList.add('closing');
+        setTimeout(() => { if (el.parentNode) el.parentNode.removeChild(el); }, 180);
+    }, 3600);
 }
 
 export function parseFreq(text) {

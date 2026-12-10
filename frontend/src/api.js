@@ -87,35 +87,22 @@ export function fillSelect(select, values, current, formatter) {
 export function applyDevicesList(devices) {
     if (!Array.isArray(devices)) return;
     S.devicesList = devices;
-    const deviceSelect = $('device-select');
     const hwDeviceSelect = $('hw-device-select');
     const hwRemoveBtn = $('hw-remove-btn');
-    const fillDevSelect = (sel) => {
-        if (!sel) return;
-        const prev = sel.value;
-        sel.innerHTML = '';
+    if (hwDeviceSelect) {
+        const prev = hwDeviceSelect.value;
+        hwDeviceSelect.innerHTML = '';
         devices.forEach((d) => {
             const opt = document.createElement('option');
             opt.value = d.id;
             const stateTag = d.connected === false ? ' (offline)' : '';
             opt.textContent = `${d.name || d.id}${stateTag}`;
-            sel.appendChild(opt);
+            hwDeviceSelect.appendChild(opt);
         });
         if (S.currentDeviceId && devices.some(d => d.id === S.currentDeviceId)) {
-            sel.value = S.currentDeviceId;
+            hwDeviceSelect.value = S.currentDeviceId;
         } else if (prev && devices.some(d => d.id === prev)) {
-            sel.value = prev;
-        }
-    };
-    fillDevSelect(deviceSelect);
-    fillDevSelect(hwDeviceSelect);
-    if (deviceSelect) {
-        const wasHidden = deviceSelect.hidden;
-        deviceSelect.hidden = devices.length <= 1;
-        if (wasHidden !== deviceSelect.hidden) {
-            const ui = getUi();
-            if (ui && ui.relayout) ui.relayout();
-            else if (hooks.onUiRelayout) hooks.onUiRelayout();
+            hwDeviceSelect.value = prev;
         }
     }
     if (hwRemoveBtn) hwRemoveBtn.hidden = devices.length <= 1;
@@ -124,7 +111,6 @@ export function applyDevicesList(devices) {
 export async function switchDevice(deviceId) {
     if (!S.sessionId || !deviceId || deviceId === S.currentDeviceId) return;
     flushSavePrefs();
-    const deviceSelect = $('device-select');
     const hwDeviceSelect = $('hw-device-select');
     const zoomSlider = $('zoom-slider');
     const zoomDisplay = $('zoom-display');
@@ -164,7 +150,6 @@ export async function switchDevice(deviceId) {
         if (ui && ui.toast) ui.toast(`Switched to ${dev ? dev.name : deviceId}`, 'ok');
     } catch (e) {
         console.error('switchDevice failed', e);
-        if (deviceSelect && S.currentDeviceId) deviceSelect.value = S.currentDeviceId;
         if (hwDeviceSelect && S.currentDeviceId) hwDeviceSelect.value = S.currentDeviceId;
     }
 }
@@ -609,12 +594,10 @@ export async function register() {
 }
 
 export function initApiBindings() {
-    const deviceSelect = $('device-select');
     const hwDeviceSelect = $('hw-device-select');
     const hwScanBtn = $('hw-scan-btn');
     const hwAddBtn = $('hw-add-btn');
     const hwRemoveBtn = $('hw-remove-btn');
-    if (deviceSelect) deviceSelect.onchange = () => switchDevice(deviceSelect.value);
     if (hwDeviceSelect) hwDeviceSelect.onchange = () => switchDevice(hwDeviceSelect.value);
     if (hwScanBtn) hwScanBtn.onclick = () => scanHardwareDevices();
     if (hwAddBtn) hwAddBtn.onclick = () => addHardwareDevice();
