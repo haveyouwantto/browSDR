@@ -81,10 +81,29 @@ export function bwLabel(bw) {
     return (bw % 1000 ? k.toFixed(1) : k.toFixed(0)) + 'k';
 }
 
+const SI_PREFIXES = ['', 'K', 'M', 'G', 'T', 'P'];
+
+export function fmtSI(value, unit = '') {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return '--';
+    const sign = n < 0 ? '-' : '';
+    let v = Math.abs(n);
+    let idx = 0;
+    while (v >= 1000 && idx + 1 < SI_PREFIXES.length) {
+        v /= 1000;
+        idx++;
+    }
+    let num;
+    if (idx === 0) num = String(Math.round(v));
+    else if (v < 10) num = v.toFixed(2);
+    else if (v < 100) num = v.toFixed(1);
+    else num = v.toFixed(0);
+    const suffix = SI_PREFIXES[idx] + unit;
+    return suffix ? `${sign}${num} ${suffix}` : `${sign}${num}`;
+}
+
 export function fmtBytes(n) {
-    if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
-    if (n >= 1024) return (n / 1024).toFixed(0) + ' KB';
-    return n + ' B';
+    return fmtSI(n, 'B');
 }
 
 export function fmtDuration(sec) {

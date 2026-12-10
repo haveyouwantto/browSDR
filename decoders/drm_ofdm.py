@@ -565,6 +565,7 @@ class DrmReceiver:
         self._ir_err_smooth: Optional[float] = None
         self.msc_dec = drm_msc.MscDecoder()
         self.msc_ok = 0                                # multiplex frames decoded
+        self.msc_bytes = 0
         self.msc_ber = 0.0
         self.msc_streams: List[bytes] = []             # streams of the latest decoded frame
         self.text = drm_msc.TextMessageDecoder()
@@ -1045,6 +1046,7 @@ class DrmReceiver:
             if fr is not None:
                 out.append(fr)
                 self.msc_ok += 1
+                self.msc_bytes += sum(len(s) for s in fr.streams)
                 self.msc_ber = fr.ber
                 self.msc_streams = fr.streams
                 self._on_msc_frame(fr)

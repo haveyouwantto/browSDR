@@ -1,5 +1,5 @@
 import { S, CANVAS_FONT_MONO } from './state.js';
-import { $, getUi, isMobileViewport, decodeUtf8 } from './utils.js';
+import { $, getUi, isMobileViewport, decodeUtf8, fmtSI } from './utils.js';
 import { PacketParser, decodeSpectrumDb } from './waterfall.js';
 
 const DECODER_TONES = ['neutral', 'ok', 'warn', 'bad', 'info'];
@@ -148,11 +148,10 @@ function drawConstellationWidget(canvas, w) {
                         px[p + 2] = 0;
                         px[p + 3] = 0;
                     } else {
-                        const u = v / 255;
                         px[p] = 138;
                         px[p + 1] = 180;
                         px[p + 2] = 248;
-                        px[p + 3] = Math.min(255, Math.round(Math.pow(u, 2) * 255));
+                        px[p + 3] = Math.min(255, v);
                     }
                 }
             }
@@ -169,7 +168,7 @@ function drawConstellationWidget(canvas, w) {
                 for (let gy = 0; gy < g; gy++) {
                     const v = dens[base + gy];
                     if (v <= 0) continue;
-                    const a = Math.min(0.86, Math.pow(v / 255, 0.9) * 0.82);
+                    const a = Math.min(1, v / 255);
                     c.fillStyle = `rgba(138, 180, 248, ${a.toFixed(3)})`;
                     c.fillRect(cx - r + gx * cw, cy + r - (gy + 1) * cw, cw + 0.5, cw + 0.5);
                 }
@@ -379,7 +378,12 @@ function createDecoderSlot(w) {
             update(nw) {
                 lbl.textContent = nw.label || '';
                 valRow.className = `dec-metric-val dec-tone-${nw.tone || 'neutral'}`;
-                valTxt.textContent = nw.value !== undefined ? String(nw.value) : '--';
+                if (nw.format === 'si_bytes' && nw.value !== undefined && nw.value !== '--' && nw.value !== '') {
+                    const n = Number(nw.value);
+                    valTxt.textContent = Number.isFinite(n) ? fmtSI(n, 'B') : String(nw.value);
+                } else {
+                    valTxt.textContent = nw.value !== undefined ? String(nw.value) : '--';
+                }
                 unit.textContent = nw.unit ? String(nw.unit) : '';
             },
         };

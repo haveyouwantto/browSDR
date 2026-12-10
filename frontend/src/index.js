@@ -28,7 +28,7 @@ import {
     initFabBindings, buildDial, renderFab, stepBw, setDemodFreq, stepDemod,
 } from './fab.js';
 import { initUi, openSidebar, updateCanvasClock } from './ui.js';
-import { bwLabel } from './utils.js';
+import { bwLabel, fmtSI } from './utils.js';
 
 registerApiHooks({
     applyStatus,
@@ -108,6 +108,7 @@ if (typeof globalThis !== 'undefined') {
         renderFab,
         stepBw,
         bwLabel,
+        fmtSI,
         toggleAudioMse,
         stopAudioMSE,
         autoScaleFft,

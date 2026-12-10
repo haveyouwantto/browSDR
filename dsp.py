@@ -242,7 +242,7 @@ class Demodulator:
 
     DIAG_INTERVAL = 0.08
     _SCHEMA_KEYS = (
-        "id", "type", "label", "unit", "min", "max", "axes", "ref",
+        "id", "type", "label", "unit", "format", "min", "max", "axes", "ref",
         "x_min", "x_max", "x_unit", "y_min", "y_max", "y_unit",
         "markers", "mono", "max_lines",
     )

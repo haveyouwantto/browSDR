@@ -378,8 +378,9 @@ class DRMDecoder(BaseDecoder):
         return {
             "id": "msc_dec",
             "type": "metric",
-            "label": "MSC frames",
-            "value": f"{rx.msc_ok}" if have else "--",
+            "label": "MSC",
+            "format": "si_bytes",
+            "value": int(rx.msc_bytes) if have else "--",
             "unit": f"BER {rx.msc_ber:.3f}" if have else "",
         }
 
