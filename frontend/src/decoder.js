@@ -568,6 +568,11 @@ export function applyDecoderSchema(schema) {
     decoderUpdaters = [];
     decoderSlotsById = {};
     decoderView.innerHTML = '';
+    if (decoderView.classList) {
+        decoderView.classList.remove('dec-enter');
+        void decoderView.offsetWidth;
+        decoderView.classList.add('dec-enter');
+    }
 
     if (schema.title) {
         const head = document.createElement('div');

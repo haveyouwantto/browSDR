@@ -123,12 +123,43 @@ export function closeSidebar() {
 }
 
 const isPhone = () => !!(window.matchMedia && window.matchMedia('(max-width: 768px)').matches);
+const prefersReducedMotion = () => !!(typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+let sidebarResizeTimer = null;
 
 function setSidebarHidden(hidden) {
     if (document.body && document.body.classList) document.body.classList.toggle('sidebar-hidden', hidden);
     store.set(KEY.sidebar, hidden);
     syncDecoderStream();
-    setTimeout(() => window.dispatchEvent && window.dispatchEvent(new Event('resize')), 230);
+    if (sidebarResizeTimer) {
+        clearTimeout(sidebarResizeTimer);
+        sidebarResizeTimer = null;
+    }
+    const fireResize = () => {
+        if (sidebarResizeTimer) {
+            clearTimeout(sidebarResizeTimer);
+            sidebarResizeTimer = null;
+        }
+        if (window.dispatchEvent) window.dispatchEvent(new Event('resize'));
+    };
+    const sidebar = $('sidebar');
+    if (sidebar && typeof sidebar.addEventListener === 'function' && !prefersReducedMotion()) {
+        const onEnd = (e) => {
+            if (e && e.target !== sidebar) return;
+            if (e && e.propertyName && e.propertyName !== 'margin-left') return;
+            sidebar.removeEventListener('transitionend', onEnd);
+            fireResize();
+        };
+        sidebar.addEventListener('transitionend', onEnd);
+        sidebarResizeTimer = setTimeout(() => {
+            sidebar.removeEventListener('transitionend', onEnd);
+            fireResize();
+        }, 360);
+    } else {
+        sidebarResizeTimer = setTimeout(fireResize, 340);
+    }
 }
 
 export function showSidebar() {
@@ -159,6 +190,84 @@ function initSections() {
             const cur = store.get(KEY.sections, {});
             cur[k] = d.open;
             store.set(KEY.sections, cur);
+        });
+
+        const summary = d.querySelector ? d.querySelector('summary') : null;
+        if (!summary || typeof d.animate !== 'function') return;
+        let seq = 0;
+        let anim = null;
+        let bodyAnim = null;
+        const clearAnims = () => {
+            if (anim) { try { anim.cancel(); } catch (err) { /* ignore */ } anim = null; }
+            if (bodyAnim) { try { bodyAnim.cancel(); } catch (err) { /* ignore */ } bodyAnim = null; }
+        };
+        const finishStyles = (mySeq) => {
+            if (mySeq !== seq) return;
+            if (bodyAnim) { try { bodyAnim.cancel(); } catch (err) { /* ignore */ } bodyAnim = null; }
+            d.style.height = '';
+            d.style.overflow = '';
+            if (d.classList) d.classList.remove('closing');
+            anim = null;
+        };
+        summary.addEventListener('click', (e) => {
+            if (prefersReducedMotion()) return;
+            e.preventDefault();
+            const mySeq = ++seq;
+            clearAnims();
+            const body = d.querySelector('.panel-body');
+            const rectH = () => (typeof d.getBoundingClientRect === 'function' ? d.getBoundingClientRect().height : d.offsetHeight);
+            const sumH = () => (typeof summary.getBoundingClientRect === 'function' ? summary.getBoundingClientRect().height : summary.offsetHeight);
+            const bt = (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function')
+                ? (parseFloat(window.getComputedStyle(d).borderTopWidth) || 0) : 0;
+
+            d.style.overflow = 'hidden';
+
+            if (!d.open || (d.classList && d.classList.contains('closing'))) {
+                if (d.classList) d.classList.remove('closing');
+                const startH = rectH();
+                d.open = true;
+                d.style.height = '';
+                const endH = rectH();
+                anim = d.animate([{ height: `${startH}px` }, { height: `${endH}px` }], {
+                    duration: 280,
+                    easing: 'cubic-bezier(0.2, 0, 0, 1)',
+                });
+                if (body && typeof body.animate === 'function') {
+                    bodyAnim = body.animate([
+                        { opacity: 0, transform: 'translateY(-6px)' },
+                        { opacity: 1, transform: 'translateY(0)' },
+                    ], {
+                        duration: 240,
+                        easing: 'cubic-bezier(0.05, 0.7, 0.1, 1)',
+                    });
+                }
+                anim.onfinish = () => finishStyles(mySeq);
+                anim.oncancel = () => finishStyles(mySeq);
+            } else {
+                const startH = rectH();
+                const endH = sumH() + bt;
+                if (d.classList) d.classList.add('closing');
+                anim = d.animate([{ height: `${startH}px` }, { height: `${endH}px` }], {
+                    duration: 240,
+                    easing: 'cubic-bezier(0.2, 0, 0, 1)',
+                });
+                if (body && typeof body.animate === 'function') {
+                    bodyAnim = body.animate([
+                        { opacity: 1, transform: 'translateY(0)' },
+                        { opacity: 0, transform: 'translateY(-4px)' },
+                    ], {
+                        duration: 160,
+                        easing: 'cubic-bezier(0.3, 0, 1, 1)',
+                        fill: 'forwards',
+                    });
+                }
+                anim.onfinish = () => {
+                    if (mySeq !== seq) return;
+                    d.open = false;
+                    finishStyles(mySeq);
+                };
+                anim.oncancel = () => finishStyles(mySeq);
+            }
         });
     });
 }
@@ -718,6 +827,39 @@ function initCanvasClock() {
     tick();
 }
 
+function initRipples() {
+    if (typeof document === 'undefined' || !document.addEventListener) return;
+    document.addEventListener('pointerdown', (e) => {
+        if (prefersReducedMotion()) return;
+        if (e.button !== undefined && e.button !== 0) return;
+        const target = e.target && e.target.closest
+            ? e.target.closest('button:not(.half), .panel > summary, .mem-item')
+            : null;
+        if (!target || target.disabled || typeof target.getBoundingClientRect !== 'function') return;
+        if (target.classList && target.classList.contains('rec-item')) return;
+        const rect = target.getBoundingClientRect();
+        if (!(rect.width > 0 && rect.height > 0)) return;
+        const size = Math.max(rect.width, rect.height) * 1.15;
+        const hasCoords = typeof e.clientX === 'number' && typeof e.clientY === 'number' && (e.clientX || e.clientY);
+        const x = (hasCoords ? (e.clientX - rect.left) : rect.width / 2) - size / 2;
+        const y = (hasCoords ? (e.clientY - rect.top) : rect.height / 2) - size / 2;
+        const wave = document.createElement('span');
+        wave.className = 'md-ripple-wave';
+        wave.style.width = `${size}px`;
+        wave.style.height = `${size}px`;
+        wave.style.left = `${x}px`;
+        wave.style.top = `${y}px`;
+        const cleanup = () => {
+            if (wave.parentNode) wave.parentNode.removeChild(wave);
+        };
+        if (wave.addEventListener) {
+            wave.addEventListener('animationend', cleanup, { once: true });
+        }
+        setTimeout(cleanup, 520);
+        target.appendChild(wave);
+    });
+}
+
 export function initUi() {
     const uiApi = {
         onStatus,
@@ -741,6 +883,7 @@ export function initUi() {
     initVolume();
     initMemory();
     initKeys();
+    initRipples();
     initCanvasClock();
     renderPresets();
 

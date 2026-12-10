@@ -6,6 +6,9 @@ import { toggleAudioMse, getBrowserAudioRate } from './audio.js';
 import { openDecoderPanel } from './decoder.js';
 
 let fabDigits = '';
+let lastDialFreq = NaN;
+let lastDialTime = 0;
+let lastFabBwVal = NaN;
 let fabRepeatDelay = null;
 let fabRepeatTimer = null;
 let modeGroupMenu = null;
@@ -186,14 +189,34 @@ function cycleModeGroup(groupKey) {
     return idx >= 0 ? list[(idx + 1) % list.length] : list[0];
 }
 
+function prefersReducedMotion() {
+    return typeof window !== 'undefined'
+        && typeof window.matchMedia === 'function'
+        && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+function removeMenuNode(menu) {
+    if (!menu) return;
+    if (menu.parentNode && typeof menu.parentNode.removeChild === 'function') {
+        menu.parentNode.removeChild(menu);
+    } else if (typeof menu.remove === 'function') {
+        menu.remove();
+    }
+}
+
 function closeModeGroupMenu() {
     if (!modeGroupMenu) return;
-    if (modeGroupMenu.parentNode && typeof modeGroupMenu.parentNode.removeChild === 'function') {
-        modeGroupMenu.parentNode.removeChild(modeGroupMenu);
-    } else if (typeof modeGroupMenu.remove === 'function') {
-        modeGroupMenu.remove();
-    }
+    const menu = modeGroupMenu;
     modeGroupMenu = null;
+    const canAnimate = typeof window !== 'undefined'
+        && typeof window.getComputedStyle === 'function'
+        && !prefersReducedMotion();
+    if (canAnimate && menu.classList) {
+        menu.classList.add('closing');
+        setTimeout(() => removeMenuNode(menu), 120);
+    } else {
+        removeMenuNode(menu);
+    }
 }
 
 function selectModeValue(mode) {
@@ -249,9 +272,11 @@ function openModeGroupMenu(groupKey, anchorBtn) {
         const mw = mr.width || 160;
         const mh = mr.height || 32;
         const left = Math.max(8, Math.min(vw - mw - 8, r.left + r.width / 2 - mw / 2));
-        const top = (r.top - mh - 6 >= 8) ? (r.top - mh - 6) : Math.min(vh - mh - 8, r.bottom + 6);
+        const openAbove = r.top - mh - 6 >= 8;
+        const top = openAbove ? (r.top - mh - 6) : Math.min(vh - mh - 8, r.bottom + 6);
         menu.style.left = `${Math.round(left)}px`;
         menu.style.top = `${Math.round(top)}px`;
+        if (!openAbove && menu.classList) menu.classList.add('below');
     }
 }
 
@@ -316,6 +341,58 @@ function fabModeButton(mode) {
     return b;
 }
 
+function rollDigitCell(cell, span, oldChar, newChar, dir, dur) {
+    if (span._rollAnim) {
+        try { span._rollAnim.cancel(); } catch (e) { /* ignore */ }
+        span._rollAnim = null;
+    }
+    if (cell._ghostEl) {
+        if (cell._ghostAnim) {
+            try { cell._ghostAnim.cancel(); } catch (e) { /* ignore */ }
+        }
+        if (cell._ghostEl.parentNode) cell._ghostEl.parentNode.removeChild(cell._ghostEl);
+        cell._ghostEl = null;
+        cell._ghostAnim = null;
+    }
+    span.textContent = newChar;
+    if (!dir || prefersReducedMotion() || typeof span.animate !== 'function') return;
+
+    const ghost = document.createElement('span');
+    ghost.className = 'digit-ghost';
+    if (typeof ghost.setAttribute === 'function') ghost.setAttribute('aria-hidden', 'true');
+    ghost.textContent = oldChar;
+    cell.appendChild(ghost);
+    cell._ghostEl = ghost;
+
+    const exitY = dir > 0 ? '-80%' : '80%';
+    const enterY = dir > 0 ? '80%' : '-80%';
+    const easing = 'cubic-bezier(0.2, 0, 0, 1)';
+
+    const gAnim = ghost.animate([
+        { transform: 'translateY(0)', opacity: 1 },
+        { transform: `translateY(${exitY})`, opacity: 0 },
+    ], { duration: dur, easing, fill: 'forwards' });
+    cell._ghostAnim = gAnim;
+    const cleanGhost = () => {
+        if (ghost.parentNode) ghost.parentNode.removeChild(ghost);
+        if (cell._ghostEl === ghost) {
+            cell._ghostEl = null;
+            cell._ghostAnim = null;
+        }
+    };
+    gAnim.onfinish = cleanGhost;
+    gAnim.oncancel = cleanGhost;
+
+    const sAnim = span.animate([
+        { transform: `translateY(${enterY})`, opacity: 0.2 },
+        { transform: 'translateY(0)', opacity: 1 },
+    ], { duration: dur, easing });
+    span._rollAnim = sAnim;
+    const cleanSpan = () => { if (span._rollAnim === sAnim) span._rollAnim = null; };
+    sAnim.onfinish = cleanSpan;
+    sAnim.oncancel = cleanSpan;
+}
+
 export function renderFab(force) {
     const tuneDial = $('tune-dial');
     const fabInfo = $('fab-info');
@@ -323,9 +400,19 @@ export function renderFab(force) {
     const fabBwValue = $('fab-bw-value');
     const demodModeSelect = $('demod-mode');
 
-    const digits = String(Math.max(0, Math.round(S.demodFreq))).padStart(12, '0').slice(-12);
+    const freqRounded = Math.max(0, Math.round(S.demodFreq));
+    const digits = String(freqRounded).padStart(12, '0').slice(-12);
     if ((digits !== fabDigits || force) && tuneDial) {
+        const prevDigits = fabDigits;
+        const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+        const dt = now - lastDialTime;
+        const dir = (!prevDigits || !Number.isFinite(lastDialFreq) || freqRounded === lastDialFreq)
+            ? 0 : (freqRounded > lastDialFreq ? 1 : -1);
+        const dur = dt < 65 ? 75 : 150;
         fabDigits = digits;
+        lastDialFreq = freqRounded;
+        if (dir) lastDialTime = now;
+
         const firstSignificant = digits.search(/[1-9]/);
         const cells = tuneDial.querySelectorAll('.tune-digit');
         for (let i = 0; i < cells.length; i++) {
@@ -333,7 +420,15 @@ export function renderFab(force) {
             const place = Number(cell.dataset.place);
             const idx = 11 - place;
             const span = cell.querySelector('.digit-value');
-            if (span) span.textContent = digits[idx];
+            const nextChar = digits[idx];
+            if (span) {
+                const oldChar = prevDigits ? prevDigits[idx] : nextChar;
+                if (dir && oldChar !== nextChar) {
+                    rollDigitCell(cell, span, oldChar, nextChar, dir, dur);
+                } else {
+                    span.textContent = nextChar;
+                }
+            }
             const dim = firstSignificant < 0 ? place > 0 : idx < firstSignificant;
             cell.classList.toggle('dim', dim);
         }
@@ -371,7 +466,25 @@ export function renderFab(force) {
         }
     }
 
-    if (fabBwValue) fabBwValue.textContent = bwLabel(S.demodBw);
+    if (fabBwValue) {
+        const nextBw = Math.round(S.demodBw);
+        const nextTxt = bwLabel(S.demodBw);
+        const bwDir = (Number.isFinite(lastFabBwVal) && nextBw !== lastFabBwVal)
+            ? (nextBw > lastFabBwVal ? 1 : -1) : 0;
+        lastFabBwVal = nextBw;
+        fabBwValue.textContent = nextTxt;
+        if (bwDir && !prefersReducedMotion() && typeof fabBwValue.animate === 'function') {
+            if (fabBwValue._bwAnim) {
+                try { fabBwValue._bwAnim.cancel(); } catch (e) { /* ignore */ }
+            }
+            fabBwValue._bwAnim = fabBwValue.animate([
+                { transform: `translateY(${bwDir > 0 ? '60%' : '-60%'})`, opacity: 0.2 },
+                { transform: 'translateY(0)', opacity: 1 },
+            ], { duration: 150, easing: 'cubic-bezier(0.2, 0, 0, 1)' });
+            fabBwValue._bwAnim.onfinish = () => { fabBwValue._bwAnim = null; };
+            fabBwValue._bwAnim.oncancel = () => { fabBwValue._bwAnim = null; };
+        }
+    }
 }
 
 export function initFabBindings() {
