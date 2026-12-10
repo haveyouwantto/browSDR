@@ -14,6 +14,8 @@ let decoderRetryTimer = null;
 let decoderStreamGen = 0;
 let decoderActive = false;
 let decoderSig = '';
+let decoderAnimMode = '';
+let decoderAnimActive = null;
 let decoderSchema = null;
 let decoderUpdaters = [];
 let decoderSlotsById = {};
@@ -561,17 +563,34 @@ export function applyDecoderSchema(schema) {
     if (schema.mode) updateDecoderModeTag(schema.mode);
 
     const widgets = Array.isArray(schema.widgets) ? schema.widgets : [];
-    const sig = `${schema.schema_id || ''}|${schema.title || ''}|${widgets.map(w => `${w.id || ''}:${w.type || 'text'}`).join(',')}`;
-    if (sig === decoderSig) return;
+    const curMode = schema.mode || '';
+    const curActive = Boolean(schema.active);
+    const sig = `${curMode}|${curActive ? 1 : 0}|${schema.title || ''}|${widgets.map(w => `${w.id || ''}:${w.type || 'text'}:${typeof w.slot === 'number' ? w.slot : ''}`).join(',')}`;
+    if (sig === decoderSig) {
+        for (let i = 0; i < widgets.length; i++) {
+            const w = widgets[i];
+            const slotId = typeof w.slot === 'number' ? w.slot : i;
+            if (decoderSlotsById[slotId]) decoderSlotsById[slotId].schema = w;
+        }
+        return;
+    }
 
+    const shouldAnimate = curMode !== decoderAnimMode || curActive !== decoderAnimActive;
     decoderSig = sig;
+    decoderAnimMode = curMode;
+    decoderAnimActive = curActive;
     decoderUpdaters = [];
     decoderSlotsById = {};
     decoderView.innerHTML = '';
     if (decoderView.classList) {
         decoderView.classList.remove('dec-enter');
-        void decoderView.offsetWidth;
-        decoderView.classList.add('dec-enter');
+        if (shouldAnimate) {
+            void decoderView.offsetWidth;
+            decoderView.classList.add('dec-enter');
+            setTimeout(() => {
+                if (decoderView.classList) decoderView.classList.remove('dec-enter');
+            }, 220);
+        }
     }
 
     if (schema.title) {
