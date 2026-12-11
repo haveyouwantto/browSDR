@@ -36,6 +36,12 @@ export function getBookmarks() {
 
 const chanKey = (f) => String(Math.round(f / 1000));
 
+function isBookmarked(entry) {
+    if (!entry || !isFinite(entry.freq)) return false;
+    return bookmarks.some(b => Math.abs(b.freq - entry.freq) < 1
+        && (!b.mode || !entry.mode || b.mode === entry.mode));
+}
+
 function bandShort(freq) {
     const b = bandsAt(freq, BAND_PLAN)[0];
     return b ? (b.short || b.name) : '';
@@ -385,12 +391,14 @@ function editTop(entry) {
 
 function commitUse(cur) {
     const k = chanKey(cur.freq);
-    const prevRecent = recent.find(r => chanKey(r.freq) === k);
-    recent = recent.filter(r => chanKey(r.freq) !== k);
-    const nextRecent = { ...cur, ts: Date.now() };
-    if (prevRecent && prevRecent.name) nextRecent.name = prevRecent.name;
-    recent.unshift(nextRecent);
-    recent.length = Math.min(recent.length, RECENT_MAX);
+    if (!isBookmarked(cur)) {
+        const prevRecent = recent.find(r => chanKey(r.freq) === k);
+        recent = recent.filter(r => chanKey(r.freq) !== k);
+        const nextRecent = { ...cur, ts: Date.now() };
+        if (prevRecent && prevRecent.name) nextRecent.name = prevRecent.name;
+        recent.unshift(nextRecent);
+        recent.length = Math.min(recent.length, RECENT_MAX);
+    }
     const u = usage[k] || { count: 0 };
     const nextUsage = { freq: cur.freq, mode: cur.mode, bw: cur.bw, count: u.count + 1, last: Date.now() };
     if (u.name) nextUsage.name = u.name;
@@ -488,7 +496,7 @@ export function renderMemory() {
 
     const top = Object.keys(usage)
         .map(k => usage[k])
-        .filter(u => u.count >= 2)
+        .filter(u => u.count >= 2 && !isBookmarked(u))
         .sort((a, b) => (b.count - a.count) || (b.last - a.last))
         .slice(0, TOP_MAX);
     fill('top-list', top.map(u => memItem(u, {
@@ -498,15 +506,17 @@ export function renderMemory() {
         onDelete: () => { delete usage[chanKey(u.freq)]; saveMemory(); renderMemory(); },
     })));
 
-    fill('recent-list', recent.map(r => memItem(r, {
-        name: r.name,
-        onEdit: () => editRecent(r),
-        onDelete: () => {
-            recent = recent.filter(x => x !== r);
-            saveMemory();
-            renderMemory();
-        },
-    })));
+    fill('recent-list', recent
+        .filter(r => !isBookmarked(r))
+        .map(r => memItem(r, {
+            name: r.name,
+            onEdit: () => editRecent(r),
+            onDelete: () => {
+                recent = recent.filter(x => x !== r);
+                saveMemory();
+                renderMemory();
+            },
+        })));
 
     const n = $('bm-count');
     if (n) n.textContent = bookmarks.length ? String(bookmarks.length) : '';
