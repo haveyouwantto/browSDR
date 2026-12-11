@@ -68,12 +68,16 @@ class DRMDecoder(BaseDecoder):
 
     @classmethod
     def channel_target(cls, mode: str, bw: float, fs: float, audio_fs: int) -> float:
-        return FW
+        return 48000.0 if bw > 12000.0 else FW
 
     @classmethod
     def channel_edges(
         cls, mode: str, bw: float, ch_rate: float, out_fs: int
     ) -> Optional[Tuple[float, float]]:
+        if bw > 12000.0:
+            pb = min(0.78 * bw + 200.0, 0.38 * ch_rate)
+            sb = min(pb + 2500.0, 0.48 * ch_rate)
+            return (pb, max(sb, pb * 1.08))
         pb = min(0.5 * bw + 150.0, 0.30 * ch_rate)
         sb = min(pb + 0.25 * bw, 0.46 * ch_rate)
         return (pb, max(sb, pb * 1.1))
@@ -90,11 +94,12 @@ class DRMDecoder(BaseDecoder):
         self._ir_resp_smooth: Optional[np.ndarray] = None
         # optional raw dump of the coded audio stream (BROWSDR_DRM_DUMP=<folder>)
         self.dump = drm_dump.DrmAudioDump()
-        # xHE-AAC audio decoding, only when the FDK AAC library is installed
+        # decoded DRM audio (Standard AAC / xHE-AAC via FDK, Dream Opus via libopus)
         self.audio = None
         self._audio_config = b""
         self._audio_sid = -1
         self._audio_stream_len = 0
+        self._audio_len_a = 0
         self._audio_next_index = None
 
     def reset(self) -> None:
@@ -111,6 +116,7 @@ class DRMDecoder(BaseDecoder):
         self._audio_config = b""
         self._audio_sid = -1
         self._audio_stream_len = 0
+        self._audio_len_a = 0
         self._audio_next_index = None
         if self.dump.enabled:
             self.dump.mark("reset")
@@ -229,7 +235,7 @@ class DRMDecoder(BaseDecoder):
         return audio, widgets
 
     def _feed_audio(self, frame) -> None:
-        """Hand the coded audio stream to the xHE-AAC decoder (created on demand)."""
+        """Hand the coded audio stream to the DRM audio decoder (created on demand)."""
         info = self.rx.sdc_info.audio
         if not info:
             return
@@ -237,24 +243,29 @@ class DRMDecoder(BaseDecoder):
         au = info[sid]
         mux = self.rx.sdc_info.mux
         text_bytes = 4 if au.text_flag else 0
-        raw_len = sum(mux.streams[au.stream_id]) if mux and au.stream_id < len(mux.streams) else 0
+        if mux and au.stream_id < len(mux.streams):
+            len_a, len_b = mux.streams[au.stream_id]
+        else:
+            len_a, len_b = 0, 0
+        raw_len = len_a + len_b
         stream_len = raw_len - text_bytes
         if stream_len <= 0:
             return
         if (
-            self.audio is None
-            or self._audio_sid != sid
+            self._audio_sid != sid
             or self._audio_config != au.config
             or self._audio_stream_len != stream_len
+            or self._audio_len_a != len_a
         ):
             if self.audio is not None:
                 self.audio.close()
-            self.audio = drm_audio.XheAacAudio(au.config, stream_len, self.audio_rate)
+            self.audio = drm_audio.create_drm_audio(au, stream_len, len_a, self.audio_rate)
             self._audio_config = au.config
             self._audio_sid = sid
             self._audio_stream_len = stream_len
+            self._audio_len_a = len_a
             self._audio_next_index = None
-        if not self.audio.available:
+        if self.audio is None or not self.audio.available:
             return
         stream_len = self.audio.stream_len
         for msc_frame in frame.msc_frames:
@@ -359,9 +370,7 @@ class DRMDecoder(BaseDecoder):
         au = audio[min(audio)]
         rate = au.sample_rate
         value = " · ".join([au.coding, au.mode, f"{rate / 1000:g} kHz" if rate else "rate ?"])
-        if au.opus_extension:
-            return {"id": "audio", "type": "badge", "label": "Audio", "value": value, "tone": "warn"}
-        if au.coding_code == 3:                              # xHE-AAC: decoded when FDK is present
+        if au.opus_extension or au.coding_code in (0, 3):
             if decoder is not None and decoder.available:
                 if decoder.frames == 0:
                     return {"id": "audio", "type": "badge", "label": "Audio",
@@ -432,9 +441,10 @@ class DRMDecoder(BaseDecoder):
             ir_win = np.abs(np.concatenate([ir[-pre:], ir[:post]]))
             peak = max(float(np.max(ir_win)), 1e-12)
             vals = (20.0 * np.log10(ir_win / peak + 1e-9)).astype(np.float32)
-            x_min = round(-pre / FW * 1000.0, 2)
-            x_max = round((post - 1) / FW * 1000.0, 2)
-            tg_ms = round(g.Tg / FW * 1000.0, 2)
+            fw = float(getattr(rx, "fw", FW))
+            x_min = round(-pre / fw * 1000.0, 2)
+            x_max = round((post - 1) / fw * 1000.0, 2)
+            tg_ms = round(g.Tg / fw * 1000.0, 2)
             markers = [
                 {"x": 0.0, "label": "0", "color": "rgba(148, 163, 184, 0.45)"},
                 {"x": tg_ms, "label": "Tg", "color": "rgba(250, 204, 21, 0.55)"},

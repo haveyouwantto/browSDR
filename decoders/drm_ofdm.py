@@ -122,7 +122,7 @@ def valid_spectrum_occupancies(mode: str) -> List[int]:
 class ModeGrid:
     """Time-frequency structure of one transmission frame (robustness mode + SO)."""
 
-    def __init__(self, mode: str, so: int):
+    def __init__(self, mode: str, so: int, os_factor: Optional[int] = None):
         if mode not in T.MODES:
             raise ValueError(f"unknown robustness mode {mode!r}")
         tu12, tg12, nsym = T.MODE_TIMING[mode]
@@ -130,16 +130,20 @@ class ModeGrid:
         kmin, kmax = T.CARRIER_KMIN[so][col], T.CARRIER_KMAX[so][col]
         if kmin == 0 and kmax == 0:
             raise ValueError(f"mode {mode} has no spectrum occupancy {so}")
+        if os_factor is None:
+            os_factor = 4 if int(so) >= 4 else OS
         self.mode = mode
         self.so = int(so)
-        self.N = tu12 * OS
-        self.Tg = tg12 * OS
+        self.os_factor = int(os_factor)
+        self.fw = 12000.0 * self.os_factor
+        self.N = tu12 * self.os_factor
+        self.Tg = tg12 * self.os_factor
         self.Ts = self.N + self.Tg
         self.nsym = nsym
         self.kmin, self.kmax = int(kmin), int(kmax)
         self.k = np.arange(self.kmin, self.kmax + 1)
         self.nk = self.k.size
-        self.spacing = FW / self.N
+        self.spacing = self.fw / self.N
         spec = T.MODES[mode]
         self._spec = spec
         self.x, self.y, self.k0 = spec["const"]
@@ -304,8 +308,11 @@ def detect_spectrum_occupancy(
     best, best_score = None, -1e9
     col = "ABCD".index(mode)
     eps = 1e-18
+    half_n = n // 2
     for so in valid_spectrum_occupancies(mode):
         kmin, kmax = T.CARRIER_KMIN[so][col], T.CARRIER_KMAX[so][col]
+        if max(abs(kmin), abs(kmax)) + 9 > half_n:
+            continue
         lo_in = power[np.arange(kmin + 1, kmin + 5) % n].mean()
         lo_out = power[np.arange(kmin - 8, kmin - 2) % n].mean()
         hi_in = power[np.arange(kmax - 4, kmax) % n].mean()
@@ -323,16 +330,20 @@ def acquire(
     modes: Tuple[str, ...] = ("A", "B", "C", "D"),
     max_offset_hz: float = 3000.0,
     so_force: Optional[int] = None,
+    os_factor: Optional[int] = None,
 ) -> Optional[Acquisition]:
-    """Find robustness mode, carrier offset, symbol timing and frame start in ``x`` (FW rate)."""
+    """Find robustness mode, carrier offset, symbol timing and frame start in ``x``."""
     x = np.asarray(x, dtype=np.complex128)
     if x.size < 2000:
         return None
+    if os_factor is None:
+        os_factor = 4 if (so_force is not None and so_force >= 4) or (so_hint is not None and so_hint >= 4) else OS
+    fw = 12000.0 * os_factor
     scores: Dict[str, float] = {}
     best = None
     for mode in modes:
         tu12, tg12, _ = T.MODE_TIMING[mode]
-        res = _cp_scan(x, tu12 * OS, tg12 * OS)
+        res = _cp_scan(x, tu12 * os_factor, tg12 * os_factor)
         if res is None:
             continue
         rho_max, tau, g, rho = res
@@ -347,17 +358,17 @@ def acquire(
         return None
 
     tu12, tg12, nsym = T.MODE_TIMING[mode]
-    n, tg = tu12 * OS, tg12 * OS
+    n, tg = tu12 * os_factor, tg12 * os_factor
     ts = n + tg
-    spacing = FW / n
-    f_frac = float(np.angle(g)) * FW / (2.0 * np.pi * n)
+    spacing = fw / n
+    f_frac = float(np.angle(g)) * fw / (2.0 * np.pi * n)
     delta = max(2, tg // 8)
 
     nsyms = min(60, (x.size - tau - tg - n) // ts - 1)
     if nsyms < 12:
         return None
     t = np.arange(x.size)
-    xr = x * np.exp(-2j * np.pi * f_frac * t / FW)
+    xr = x * np.exp(-2j * np.pi * f_frac * t / fw)
     w_first = tau + tg - delta
     X = _symbol_ffts(xr, w_first, ts, n, nsyms)
 
@@ -386,7 +397,7 @@ def acquire(
     f_total = f_frac + delta_bins * spacing
 
     # --- re-derotate with the full offset, spectrum occupancy, frame start ----
-    xr = x * np.exp(-2j * np.pi * f_total * t / FW)
+    xr = x * np.exp(-2j * np.pi * f_total * t / fw)
     X = _symbol_ffts(xr, w_first, ts, n, nsyms)
     power = (np.abs(X) ** 2).mean(axis=0)
     so, so_db = detect_spectrum_occupancy(mode, power, n)
@@ -396,7 +407,7 @@ def acquire(
         so = so_hint if so_hint is not None and so_hint in valid_spectrum_occupancies(mode) else None
     if so is None:
         return None
-    grid = ModeGrid(mode, so)
+    grid = ModeGrid(mode, so, os_factor=os_factor)
 
     tp_k = grid.time_idx + grid.kmin
     u = X[:, tp_k % n] / grid.time_val[None, :]
@@ -532,10 +543,14 @@ class DrmReceiver:
     MSC_ID_RECHECK = 100          # frames between blind MSC re-classifications once stable
     WIENER_MIN_PILOTS = 6         # fewer pilot estimates than this: keep the linear interpolation
 
-    def __init__(self, in_rate: float = FW, so_hint: Optional[int] = None):
+    def __init__(self, in_rate: float = FW, so_hint: Optional[int] = None, os_factor: Optional[int] = None):
         self.in_rate = float(in_rate)
         self.so_hint = so_hint
-        self.rs = FracResampler(in_rate, FW)
+        if os_factor is None:
+            os_factor = 4 if (so_hint is not None and so_hint >= 4) else OS
+        self.os_factor = int(os_factor)
+        self.fw = 12000.0 * self.os_factor
+        self.rs = FracResampler(in_rate, self.fw)
         self.reset()
 
     # ------------------------------------------------------------- state
@@ -597,13 +612,13 @@ class DrmReceiver:
         return T.SPECTRUM_OCCUPANCY_HZ[self.grid.so] if self.grid else 0.0
 
     def _lock(self, acq: Acquisition) -> None:
-        g = ModeGrid(acq.mode, acq.so)
+        g = ModeGrid(acq.mode, acq.so, os_factor=self.os_factor)
         self.grid, self.acq = g, acq
         self.locked = True
         self._w = int(acq.w0)           # absolute index of next FFT window start
         self._s = 0                     # frame symbol index of that window
         self._f = acq.f_total
-        self._phi = 2.0 * np.pi * self._f * self._w / FW
+        self._phi = 2.0 * np.pi * self._f * self._w / self.fw
         self._tau = float(acq.tau)
         self._tau_rate = 0.0
         self._delta = float(acq.delta)
@@ -649,13 +664,20 @@ class DrmReceiver:
 
     # ------------------------------------------------------- acquisition
     def _search(self) -> None:
-        need = int(self.ACQ_SECONDS * FW)
+        need = int(self.ACQ_SECONDS * self.fw)
         if self._buf.size < need:
             return
-        if self._since_try < int(self.RETRY_SECONDS * FW):
+        if self._since_try < int(self.RETRY_SECONDS * self.fw):
             return
         self._since_try = 0
-        acq = acquire(self._buf[-need:], so_hint=self.so_hint, so_force=self._forced_so)
+        max_off = 5000.0 if self.os_factor >= 4 else 3000.0
+        acq = acquire(
+            self._buf[-need:],
+            so_hint=self.so_hint,
+            max_offset_hz=max_off,
+            so_force=self._forced_so,
+            os_factor=self.os_factor,
+        )
         if acq is None:
             keep = need // 2
             drop = self._buf.size - keep
@@ -688,7 +710,7 @@ class DrmReceiver:
         s = self._s
         i0 = self._w - self._buf0
         seg = self._buf[i0:i0 + g.N].astype(np.complex128)
-        rot = np.exp(-1j * (self._phi + 2.0 * np.pi * self._f / FW * self._n_ar))
+        rot = np.exp(-1j * (self._phi + 2.0 * np.pi * self._f / self.fw * self._n_ar))
         spec = np.fft.fft(seg * rot)
         xk = spec[g.k % g.N] * np.exp(2j * np.pi * self._k_ramp * self._tau / g.N)
 
@@ -710,7 +732,7 @@ class DrmReceiver:
         fp = xk[g.freq_idx] / g.freq_val[s]
         d_f = 0.0
         if self._prev_fp is not None:
-            d_f = float(np.angle(np.sum(fp * np.conj(self._prev_fp)))) * FW / (2.0 * np.pi * g.Ts)
+            d_f = float(np.angle(np.sum(fp * np.conj(self._prev_fp)))) * self.fw / (2.0 * np.pi * g.Ts)
         self._prev_fp = fp
 
         # lock quality: time references coherence in the first symbol of a frame
@@ -744,7 +766,7 @@ class DrmReceiver:
         self._tau -= slip
         adv = g.Ts + slip
         self._w += adv
-        self._phi += 2.0 * np.pi * self._f * adv / FW
+        self._phi += 2.0 * np.pi * self._f * adv / self.fw
         self._phi = math.fmod(self._phi, 2.0 * np.pi)
         self.cfo_hz = self._f
         self.timing = self._tau
@@ -941,6 +963,12 @@ class DrmReceiver:
             self._so_mismatch += 1
             if self._so_mismatch >= 2 and res.info.spectrum_occupancy in valid_spectrum_occupancies(g.mode):
                 self._forced_so = res.info.spectrum_occupancy      # re-acquire with the signalled SO
+                if self._forced_so >= 4 and self.os_factor < 4 and self.in_rate >= 36000.0:
+                    self.os_factor = 4
+                    self.fw = 48000.0
+                    self.rs = FracResampler(self.in_rate, self.fw)
+                    self._buf = np.zeros(0, dtype=np.complex64)
+                    self._buf0 = self._total
                 self._drop_lock()
         else:
             self._so_mismatch = 0
@@ -1088,7 +1116,7 @@ class DrmReceiver:
 
     def _drop_lock(self) -> None:
         self.locked = False
-        self._buf = self._buf[-int(0.3 * FW):]
+        self._buf = self._buf[-int(0.3 * self.fw):]
         self._buf0 = self._total - self._buf.size
         self._since_try = 10 ** 9
         self.fac_mer_db = None
