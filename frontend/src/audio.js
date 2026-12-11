@@ -1,8 +1,23 @@
-import { S, CANVAS_FONT_MONO } from './state.js';
-import { $, getUi, fmtBytes, fmtDuration, iconSvg } from './utils.js';
+import { S } from './state.js';
+import { $ } from './utils.js';
 import { updateControl, scheduleSavePrefs } from './api.js';
 import { updateBwOptions } from './gestures.js';
-import { updateDisplay, getHotColor } from './waterfall.js';
+import { updateDisplay } from './waterfall.js';
+import {
+    AUDIO_FFT_SIZE, setPcmAnalyser, ensureMseAnalyser,
+    drawAudioFftCanvas, stopAudioFftLoop, syncAudioFftLoop,
+} from './audio_fft.js';
+import {
+    WEBM_OPUS_MIME, registerRecorderHooks, shouldUseOpusMse,
+    setActiveMseCodec, isRecording, isRecordingRaw, setRecSampleRate,
+    resetWebmInit, captureWebmInit, findMp3Sync, buildWavHeader,
+    recFeedChunk, updateRecordingUi, startRecording, stopRecording, toggleRecording,
+} from './recorder.js';
+
+export {
+    findMp3Sync, buildWavHeader, recFeedChunk,
+    updateRecordingUi, startRecording, stopRecording, toggleRecording,
+};
 
 const audioPlayer = new Audio();
 let sourceBuffer = null;
@@ -18,58 +33,14 @@ let audioBufferTimer = null;
 
 let pcmCtx = null;
 let pcmGain = null;
-let pcmAnalyser = null;
 let pcmNextTime = 0;
 let pcmSources = [];
-let mseCtx = null;
-let mseSource = null;
-let mseAnalyser = null;
 let outputVolume = 1.0;
 let outputMuted = false;
 let browserAudioRate = null;
 
-const AUDIO_FFT_SIZE = 4096;
-const AUDIO_FFT_MIN_FREQ = 50;
-const AUDIO_FFT_MAX_FREQ_CAP = 16000;
-const AUDIO_MEL_KNEE_HZ = 700;
-const AUDIO_FFT_MIN_DB = -95;
-const AUDIO_FFT_MAX_DB = -15;
-const AUDIO_KEY_FREQS = [
-    { f: 100, label: '100' },
-    { f: 300, label: '300' },
-    { f: 500, label: '500' },
-    { f: 1000, label: '1k' },
-    { f: 2000, label: '2k' },
-    { f: 3000, label: '3k' },
-    { f: 5000, label: '5k' },
-    { f: 10000, label: '10k' },
-    { f: 15000, label: '15k' },
-];
-
-let audioWfBuf = null;
-let audioWfCtx = null;
-let audioColImg = null;
-let audioFreqData = null;
-let audioFftRaf = 0;
-
 let wakeLock = null;
 let wakeLockPending = false;
-
-let activeMseCodec = 'mp3';
-let webmInitHeader = null;
-let webmInitSearch = new Uint8Array(0);
-
-let recording = false;
-let recIsRaw = false;
-let recCodec = 'mp3';
-let recSampleRate = 48000;
-let recChunks = [];
-let recBytes = 0;
-let recStartTs = 0;
-let recStartFreq = 0;
-let recStartMode = 'AM';
-let recTimer = null;
-let recordings = [];
 
 export function getBrowserAudioRate() {
     if (browserAudioRate) return browserAudioRate;
@@ -191,7 +162,6 @@ export function setAudioUi() {
     syncWakeLock();
 }
 
-const WEBM_OPUS_MIME = 'audio/webm; codecs="opus"';
 const BUFFER_FLOOR_OPUS = 0.08;
 const BUFFER_FLOOR_MP3 = 0.14;
 const BUFFER_FLOOR_PCM = 0.08;
@@ -357,7 +327,7 @@ async function startAudioPCM(gen) {
         const isS16 = fmt !== 'f32le';
         const FRAME_BYTES = isS16 ? 4 : 8;
         S.pcmStreamRate = streamRate;
-        if (recording && recIsRaw) recSampleRate = streamRate;
+        setRecSampleRate(streamRate);
 
         pcmCtx = new AudioCtx();
         if (pcmCtx.sampleRate > 0) browserAudioRate = pcmCtx.sampleRate;
@@ -375,11 +345,12 @@ async function startAudioPCM(gen) {
         }
         pcmGain = pcmCtx.createGain();
         pcmGain.gain.setValueAtTime(outputMuted ? 0 : outputVolume, pcmCtx.currentTime);
-        pcmAnalyser = pcmCtx.createAnalyser();
-        pcmAnalyser.fftSize = AUDIO_FFT_SIZE;
-        pcmAnalyser.smoothingTimeConstant = 0.35;
-        pcmGain.connect(pcmAnalyser);
-        pcmAnalyser.connect(pcmCtx.destination);
+        const analyser = pcmCtx.createAnalyser();
+        analyser.fftSize = AUDIO_FFT_SIZE;
+        analyser.smoothingTimeConstant = 0.35;
+        pcmGain.connect(analyser);
+        analyser.connect(pcmCtx.destination);
+        setPcmAnalyser(analyser);
         pcmNextTime = pcmCtx.currentTime + 0.35;
         audioBuffering = true;
 
@@ -430,7 +401,7 @@ async function startAudioPCM(gen) {
 
             const nFrames = usable / FRAME_BYTES;
             const aligned = merged.slice(0, usable);
-            if (recording && recIsRaw) {
+            if (isRecording() && isRecordingRaw()) {
                 if (isS16) {
                     recFeedChunk(aligned);
                 } else {
@@ -509,38 +480,6 @@ function pumpSourceBuffer() {
     }
 }
 
-function shouldUseOpusMse() {
-    const serverOpus = !!(S.status && Array.isArray(S.status.audio_codecs) && S.status.audio_codecs.includes('opus'));
-    return serverOpus && typeof MediaSource !== 'undefined' && MediaSource.isTypeSupported(WEBM_OPUS_MIME);
-}
-
-function findBytes(haystack, needle) {
-    outer: for (let i = 0; i + needle.length <= haystack.length; i++) {
-        for (let j = 0; j < needle.length; j++) {
-            if (haystack[i + j] !== needle[j]) continue outer;
-        }
-        return i;
-    }
-    return -1;
-}
-
-const WEBM_CLUSTER_TAG = new Uint8Array([0x1f, 0x43, 0xb6, 0x75]);
-
-function captureWebmInit(chunk) {
-    if (webmInitHeader) return;
-    const prev = webmInitSearch;
-    const merged = new Uint8Array(prev.length + chunk.length);
-    merged.set(prev, 0);
-    merged.set(chunk, prev.length);
-    const idx = findBytes(merged, WEBM_CLUSTER_TAG);
-    if (idx > 0) {
-        webmInitHeader = merged.slice(0, idx);
-        webmInitSearch = new Uint8Array(0);
-    } else if (merged.length < 4096) {
-        webmInitSearch = merged;
-    }
-}
-
 export async function startAudioMSE() {
     if (S.audioStreaming) return;
     const gen = ++audioStreamGen;
@@ -549,10 +488,9 @@ export async function startAudioMSE() {
     S.audioStreaming = true;
     const demodModeSelect = $('demod-mode');
     S.activeAudioRaw = demodModeSelect && demodModeSelect.value === 'RAW';
-    webmInitHeader = null;
-    webmInitSearch = new Uint8Array(0);
+    resetWebmInit();
     const useOpus = !S.activeAudioRaw && shouldUseOpusMse();
-    activeMseCodec = useOpus ? 'opus' : 'mp3';
+    setActiveMseCodec(useOpus ? 'opus' : 'mp3');
     audioJitter = createJitterTracker(
         S.activeAudioRaw ? BUFFER_FLOOR_PCM : (useOpus ? BUFFER_FLOOR_OPUS : BUFFER_FLOOR_MP3),
     );
@@ -568,7 +506,7 @@ export async function startAudioMSE() {
     }
 
     audioPlayer.playbackRate = 1.0;
-    ensureMseAnalyser();
+    ensureMseAnalyser(audioPlayer);
     syncAudioFftLoop();
 
     mediaSource = new MediaSource();
@@ -610,7 +548,7 @@ export async function startAudioMSE() {
                     jitterRecord(audioJitter, performance.now());
                     if (useOpus) captureWebmInit(value);
                 }
-                if (recording && !recIsRaw && value && value.length) {
+                if (isRecording() && !isRecordingRaw() && value && value.length) {
                     recFeedChunk(value);
                 }
                 if (value && value.length) {
@@ -632,7 +570,7 @@ export async function startAudioMSE() {
 
 export function stopAudioMSE() {
     audioStreamGen++;
-    if (recording) stopRecording();
+    if (isRecording()) stopRecording();
     if (audioBufferTimer) {
         clearInterval(audioBufferTimer);
         audioBufferTimer = null;
@@ -655,7 +593,7 @@ export function stopAudioMSE() {
         try { pcmCtx.close(); } catch (e) { /* ignore */ }
         pcmCtx = null;
         pcmGain = null;
-        pcmAnalyser = null;
+        setPcmAnalyser(null);
         pcmNextTime = 0;
     }
     audioPlayer.pause();
@@ -671,9 +609,8 @@ export function stopAudioMSE() {
     sourceBuffer = null;
     mediaSource = null;
     bufferQueue = [];
-    activeMseCodec = 'mp3';
-    webmInitHeader = null;
-    webmInitSearch = new Uint8Array(0);
+    setActiveMseCodec('mp3');
+    resetWebmInit();
     audioPlayer.playbackRate = 1.0;
     updateBufferStatus(null);
     stopAudioFftLoop();
@@ -689,247 +626,8 @@ export function getAudioPlayer() {
     return audioPlayer;
 }
 
-function recFilename(freqHz, mode, isRaw, sampleRate, codec = 'mp3') {
-    const d = new Date(recStartTs || Date.now());
-    const p = (v) => String(v).padStart(2, '0');
-    const ts = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
-    let fTag;
-    if (freqHz >= 1e9) fTag = (freqHz / 1e9).toFixed(4).replace(/\.?0+$/, '') + 'GHz';
-    else if (freqHz >= 1e6) fTag = (freqHz / 1e6).toFixed(4).replace(/\.?0+$/, '') + 'MHz';
-    else if (freqHz >= 1e3) fTag = (freqHz / 1e3).toFixed(2).replace(/\.?0+$/, '') + 'kHz';
-    else fTag = Math.round(freqHz) + 'Hz';
-    const safeMode = String(mode || 'AM').replace(/[^A-Za-z0-9_-]/g, '');
-    if (isRaw) {
-        const rateK = Math.round((sampleRate || 48000) / 1000) + 'k';
-        return `browSDR_${ts}_${fTag}_RAW_${rateK}.wav`;
-    }
-    const ext = codec === 'webm' ? 'webm' : 'mp3';
-    return `browSDR_${ts}_${fTag}_${safeMode}.${ext}`;
-}
-
-export function findMp3Sync(buf) {
-    for (let i = 0; i + 2 < buf.length; i++) {
-        if (buf[i] === 0xff &&
-            (buf[i + 1] & 0xe6) === 0xe2 &&
-            (buf[i + 1] & 0x18) !== 0x08 &&
-            (buf[i + 2] & 0xf0) !== 0xf0 &&
-            (buf[i + 2] & 0x0c) !== 0x0c) {
-            return i;
-        }
-    }
-    return 0;
-}
-
-export function buildWavHeader(dataBytes, sampleRate, channels = 2) {
-    const buf = new ArrayBuffer(44);
-    const v = new DataView(buf);
-    const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
-    const bits = 16;
-    const blockAlign = channels * (bits / 8);
-    const byteRate = sampleRate * blockAlign;
-    const riffSize = Math.min(0xffffffff, 36 + dataBytes);
-    const subData = Math.min(0xffffffff, dataBytes);
-    writeStr(0, 'RIFF');
-    v.setUint32(4, riffSize, true);
-    writeStr(8, 'WAVE');
-    writeStr(12, 'fmt ');
-    v.setUint32(16, 16, true);
-    v.setUint16(20, 1, true);
-    v.setUint16(22, channels, true);
-    v.setUint32(24, sampleRate, true);
-    v.setUint32(28, byteRate, true);
-    v.setUint16(32, blockAlign, true);
-    v.setUint16(34, bits, true);
-    writeStr(36, 'data');
-    v.setUint32(40, subData, true);
-    return new Uint8Array(buf);
-}
-
-export function recFeedChunk(chunk) {
-    if (!recording || !chunk || !chunk.length) return;
-    let slice = chunk;
-    if (!recIsRaw && recBytes === 0) {
-        if (recCodec === 'webm') {
-            const isEbml = slice.length >= 4
-                && slice[0] === 0x1a && slice[1] === 0x45 && slice[2] === 0xdf && slice[3] === 0xa3;
-            if (!isEbml) {
-                const idx = findBytes(slice, WEBM_CLUSTER_TAG);
-                if (idx < 0 || !webmInitHeader) return;
-                recChunks.push(new Uint8Array(webmInitHeader));
-                recBytes += webmInitHeader.length;
-                slice = slice.subarray(idx);
-            }
-        } else {
-            const off = findMp3Sync(slice);
-            if (off > 0) slice = slice.subarray(off);
-            if (!slice.length) return;
-        }
-    }
-    recChunks.push(new Uint8Array(slice));
-    recBytes += slice.length;
-}
-
-function triggerDownload(url, filename) {
-    if (!document.body) return;
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-}
-
-export function updateRecordingUi() {
-    const recToggleBtn = $('rec-toggle-btn');
-    const recStatusEl = $('rec-status');
-    const recCountEl = $('rec-count');
-    const demodModeSelect = $('demod-mode');
-    if (recToggleBtn) {
-        recToggleBtn.innerText = recording ? 'STOP RECORDING' : 'START RECORDING';
-        recToggleBtn.classList.toggle('recording', recording);
-    }
-    if (recStatusEl) {
-        if (recording) {
-            const elapsed = (Date.now() - recStartTs) / 1000;
-            const fmtLabel = recIsRaw
-                ? `WAV ${Math.round(recSampleRate / 1000)}k`
-                : (recCodec === 'webm' ? 'Opus' : 'MP3');
-            recStatusEl.innerHTML = `<span class="rec-live">${iconSvg('record', 10)} REC ${fmtDuration(elapsed)}</span> · ${fmtLabel} · ${fmtBytes(recBytes)}`;
-        } else {
-            const isRawNow = demodModeSelect && demodModeSelect.value === 'RAW';
-            const idleCodec = S.audioStreaming
-                ? (activeMseCodec === 'opus' ? 'Opus' : 'MP3')
-                : (shouldUseOpusMse() ? 'Opus' : 'MP3');
-            recStatusEl.innerHTML = `<span class="muted-text">Idle (${isRawNow ? 'WAV IQ' : idleCodec})</span>`;
-        }
-    }
-    if (recCountEl) {
-        recCountEl.textContent = recordings.length ? String(recordings.length) : '';
-    }
-}
-
-function renderRecordingsList() {
-    const recListEl = $('rec-list');
-    if (!recListEl) return;
-    recListEl.innerHTML = '';
-    for (const item of recordings) {
-        const li = document.createElement('li');
-        li.className = 'mem-item rec-item';
-        const main = document.createElement('div');
-        main.className = 'mem-main';
-        const name = document.createElement('span');
-        name.className = 'mem-name';
-        name.textContent = item.filename;
-        name.title = item.filename;
-        const sub = document.createElement('span');
-        sub.className = 'mem-sub';
-        sub.textContent = `${fmtDuration(item.duration)} · ${fmtBytes(item.size)} · ${item.format}`;
-        main.appendChild(name);
-        main.appendChild(sub);
-
-        const dl = document.createElement('button');
-        dl.type = 'button';
-        dl.className = 'rec-dl';
-        dl.textContent = 'Save';
-        dl.title = 'Download recording';
-        dl.onclick = () => triggerDownload(item.url, item.filename);
-
-        const del = document.createElement('button');
-        del.type = 'button';
-        del.className = 'mem-del';
-        del.innerHTML = iconSvg('close', 18);
-        del.setAttribute('aria-label', 'Remove recording');
-        del.title = 'Remove recording';
-        del.onclick = () => {
-            try { URL.revokeObjectURL(item.url); } catch (e) { /* ignore */ }
-            recordings = recordings.filter((x) => x.id !== item.id);
-            renderRecordingsList();
-            updateRecordingUi();
-        };
-
-        li.appendChild(main);
-        li.appendChild(dl);
-        li.appendChild(del);
-        recListEl.appendChild(li);
-    }
-    updateRecordingUi();
-}
-
-export function startRecording() {
-    if (recording) return;
-    const demodModeSelect = $('demod-mode');
-    const modeNow = demodModeSelect ? demodModeSelect.value : 'AM';
-    recIsRaw = S.audioStreaming ? S.activeAudioRaw : (modeNow === 'RAW');
-    recCodec = recIsRaw ? 'wav' : ((S.audioStreaming ? activeMseCodec === 'opus' : shouldUseOpusMse()) ? 'webm' : 'mp3');
-    recSampleRate = recIsRaw ? (S.audioStreaming ? S.pcmStreamRate : (S.demodBw || 48000)) : 48000;
-    recChunks = [];
-    recBytes = 0;
-    recStartTs = Date.now();
-    recStartFreq = S.demodFreq;
-    recStartMode = modeNow;
-    recording = true;
-    if (recTimer) clearInterval(recTimer);
-    recTimer = setInterval(updateRecordingUi, 500);
-    updateRecordingUi();
-    if (!S.audioStreaming) startAudioMSE();
-    const ui = getUi();
-    const label = recIsRaw ? 'WAV IQ' : (recCodec === 'webm' ? 'Opus' : 'MP3');
-    if (ui && ui.toast) ui.toast(`Recording started (${label})`, 'ok');
-}
-
-export function stopRecording() {
-    if (!recording) return null;
-    recording = false;
-    if (recTimer) {
-        clearInterval(recTimer);
-        recTimer = null;
-    }
-    const totalBytes = recBytes;
-    const chunks = recChunks;
-    recChunks = [];
-    recBytes = 0;
-
-    if (!totalBytes || !chunks.length) {
-        updateRecordingUi();
-        return null;
-    }
-
-    const duration = recIsRaw
-        ? totalBytes / (Math.max(8000, recSampleRate) * 4)
-        : Math.max(0, (Date.now() - recStartTs) / 1000);
-    const filename = recFilename(recStartFreq, recStartMode, recIsRaw, recSampleRate, recCodec);
-    let blob;
-    if (recIsRaw) {
-        const hdr = buildWavHeader(totalBytes, recSampleRate, 2);
-        blob = new Blob([hdr, ...chunks], { type: 'audio/wav' });
-    } else if (recCodec === 'webm') {
-        blob = new Blob(chunks, { type: 'audio/webm' });
-    } else {
-        blob = new Blob(chunks, { type: 'audio/mpeg' });
-    }
-    const url = URL.createObjectURL(blob);
-    const entry = {
-        id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-        filename,
-        url,
-        size: blob.size,
-        duration,
-        format: recIsRaw ? `WAV ${Math.round(recSampleRate / 1000)}k` : (recCodec === 'webm' ? 'Opus' : 'MP3'),
-    };
-    recordings.unshift(entry);
-    renderRecordingsList();
-    try { triggerDownload(url, filename); } catch (e) { /* ignore in headless tests */ }
-    const ui = getUi();
-    if (ui && ui.toast) ui.toast(`Saved ${filename}`, 'ok');
-    return entry;
-}
-
-export function toggleRecording() {
-    if (recording) stopRecording();
-    else startRecording();
-}
-
 export function initAudioBindings() {
+    registerRecorderHooks({ startAudioMSE });
     bindDenoisePair($('denoise-enable'), $('denoise-strength'));
     bindDenoisePair($('fab-denoise-enable'), $('fab-denoise-strength'));
     updateDenoiseUi();
@@ -959,200 +657,4 @@ export function initAudioBindings() {
         window.addEventListener('resize', () => drawAudioFftCanvas(false));
     }
     drawAudioFftCanvas(false);
-}
-
-function ensureMseAnalyser() {
-    if (mseAnalyser) {
-        if (mseCtx && mseCtx.state === 'suspended') mseCtx.resume().catch(() => {});
-        return mseAnalyser;
-    }
-    const AudioCtx = (typeof window !== 'undefined') && (window.AudioContext || window.webkitAudioContext);
-    if (!AudioCtx) return null;
-    try {
-        mseCtx = new AudioCtx();
-        mseSource = mseCtx.createMediaElementSource(audioPlayer);
-        mseAnalyser = mseCtx.createAnalyser();
-        mseAnalyser.fftSize = AUDIO_FFT_SIZE;
-        mseAnalyser.smoothingTimeConstant = 0.35;
-        mseSource.connect(mseAnalyser);
-        mseAnalyser.connect(mseCtx.destination);
-        if (mseCtx.state === 'suspended') mseCtx.resume().catch(() => {});
-        return mseAnalyser;
-    } catch (e) {
-        mseCtx = null;
-        mseSource = null;
-        mseAnalyser = null;
-        return null;
-    }
-}
-
-function getActiveAudioAnalyser() {
-    return S.activeAudioRaw ? pcmAnalyser : mseAnalyser;
-}
-
-function audioFftRange(analyser) {
-    const sr = (analyser && analyser.context && analyser.context.sampleRate) || 48000;
-    const nyquist = Math.max(1000, sr / 2);
-    const fMin = AUDIO_FFT_MIN_FREQ;
-    const fMax = Math.max(fMin * 2, Math.min(AUDIO_FFT_MAX_FREQ_CAP, nyquist));
-    const mMin = Math.log(1 + fMin / AUDIO_MEL_KNEE_HZ);
-    const mMax = Math.log(1 + fMax / AUDIO_MEL_KNEE_HZ);
-    return { fMin, fMax, mMin, mMax, mSpan: mMax - mMin, nyquist };
-}
-
-function drawAudioFftCanvas(stepWaterfall) {
-    const canvas = $('audio-fft-canvas');
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d', { alpha: false });
-    if (!ctx) return;
-
-    const wLogical = Math.max(1, canvas.clientWidth || 260);
-    const hLogical = Math.max(1, canvas.clientHeight || 140);
-    const dpi = (typeof window !== 'undefined' && window.devicePixelRatio) ? window.devicePixelRatio : 1;
-    const cw = Math.max(1, Math.round(wLogical * dpi));
-    const ch = Math.max(1, Math.round(hLogical * dpi));
-    if (canvas.width !== cw || canvas.height !== ch) {
-        canvas.width = cw;
-        canvas.height = ch;
-    }
-
-    if (!audioWfBuf) {
-        audioWfBuf = document.createElement('canvas');
-        audioWfCtx = audioWfBuf.getContext('2d', { alpha: false });
-    }
-    if (!audioWfCtx) return;
-
-    if (audioWfBuf.width !== wLogical || audioWfBuf.height !== hLogical) {
-        audioWfBuf.width = wLogical;
-        audioWfBuf.height = hLogical;
-        audioWfCtx.fillStyle = '#0f1115';
-        audioWfCtx.fillRect(0, 0, wLogical, hLogical);
-        audioColImg = null;
-    }
-
-    const analyser = getActiveAudioAnalyser();
-    const { fMin, fMax, mMin, mSpan, nyquist } = audioFftRange(analyser);
-
-    if (stepWaterfall && analyser && S.audioStreaming) {
-        const nBins = analyser.frequencyBinCount;
-        if (!audioFreqData || audioFreqData.length !== nBins) {
-            audioFreqData = new Float32Array(nBins);
-        }
-        analyser.getFloatFrequencyData(audioFreqData);
-
-        if (!audioColImg && typeof audioWfCtx.createImageData === 'function') {
-            audioColImg = audioWfCtx.createImageData(1, hLogical);
-        }
-        if (audioColImg) {
-            audioWfCtx.globalCompositeOperation = 'copy';
-            audioWfCtx.drawImage(audioWfBuf, -1, 0);
-            audioWfCtx.globalCompositeOperation = 'source-over';
-
-            const hzPerBin = nyquist / nBins;
-            const dbRange = Math.max(1, AUDIO_FFT_MAX_DB - AUDIO_FFT_MIN_DB);
-            const data = audioColImg.data;
-
-            for (let y = 0; y < hLogical; y++) {
-                const uTop = 1 - y / hLogical;
-                const uBot = 1 - (y + 1) / hLogical;
-                const fLow = AUDIO_MEL_KNEE_HZ * (Math.exp(mMin + mSpan * uBot) - 1);
-                const fHigh = AUDIO_MEL_KNEE_HZ * (Math.exp(mMin + mSpan * uTop) - 1);
-                const b0 = fLow / hzPerBin;
-                const b1 = fHigh / hzPerBin;
-
-                let db;
-                if (b1 - b0 <= 1) {
-                    const bm = Math.max(0, Math.min(nBins - 1, (b0 + b1) * 0.5));
-                    const i0 = Math.floor(bm);
-                    const i1 = Math.min(nBins - 1, i0 + 1);
-                    const t = bm - i0;
-                    db = audioFreqData[i0] * (1 - t) + audioFreqData[i1] * t;
-                } else {
-                    const i0 = Math.max(0, Math.floor(b0));
-                    const i1 = Math.min(nBins - 1, Math.ceil(b1));
-                    db = -Infinity;
-                    for (let i = i0; i <= i1; i++) {
-                        if (audioFreqData[i] > db) db = audioFreqData[i];
-                    }
-                }
-
-                const norm = (db - AUDIO_FFT_MIN_DB) / dbRange;
-                const v = Math.max(0, Math.min(255, Math.round(norm * 255)));
-                const [r, g, b] = getHotColor(v);
-                const p = y * 4;
-                data[p] = r;
-                data[p + 1] = g;
-                data[p + 2] = b;
-                data[p + 3] = 255;
-            }
-            audioWfCtx.putImageData(audioColImg, wLogical - 1, 0);
-        }
-    }
-
-    ctx.save();
-    if (ctx.setTransform) ctx.setTransform(dpi, 0, 0, dpi, 0, 0);
-    ctx.fillStyle = '#0f1115';
-    ctx.fillRect(0, 0, wLogical, hLogical);
-    ctx.drawImage(audioWfBuf, 0, 0, wLogical, hLogical);
-
-    const gutterW = 32;
-    ctx.fillStyle = 'rgba(15, 17, 21, 0.72)';
-    ctx.fillRect(0, 0, gutterW, hLogical);
-
-    ctx.font = `500 10px ${CANVAS_FONT_MONO}`;
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    let lastLabelY = Infinity;
-
-    for (const kf of AUDIO_KEY_FREQS) {
-        if (kf.f < fMin || kf.f > fMax) continue;
-        const u = (Math.log(1 + kf.f / AUDIO_MEL_KNEE_HZ) - mMin) / mSpan;
-        const y = (1 - u) * hLogical;
-        if (y < 7 || y > hLogical - 7) continue;
-
-        ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(gutterW, Math.round(y) + 0.5);
-        ctx.lineTo(wLogical, Math.round(y) + 0.5);
-        ctx.stroke();
-
-        if (Math.abs(lastLabelY - y) >= 14) {
-            ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
-            ctx.beginPath();
-            ctx.moveTo(gutterW - 4, Math.round(y) + 0.5);
-            ctx.lineTo(gutterW, Math.round(y) + 0.5);
-            ctx.stroke();
-
-            ctx.fillStyle = '#cbd5e1';
-            ctx.fillText(kf.label, gutterW - 6, y);
-            lastLabelY = y;
-        }
-    }
-    ctx.restore();
-}
-
-function stopAudioFftLoop() {
-    if (audioFftRaf && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(audioFftRaf);
-    }
-    audioFftRaf = 0;
-}
-
-function syncAudioFftLoop() {
-    const audioPanel = $('audio-panel');
-    const visible = !audioPanel || audioPanel.open !== false;
-    if (!S.audioStreaming || !visible || typeof requestAnimationFrame !== 'function') {
-        stopAudioFftLoop();
-        return;
-    }
-    if (audioFftRaf) return;
-    const tick = () => {
-        audioFftRaf = 0;
-        const panel = $('audio-panel');
-        if (!S.audioStreaming || (panel && panel.open === false)) return;
-        drawAudioFftCanvas(true);
-        audioFftRaf = requestAnimationFrame(tick);
-    };
-    audioFftRaf = requestAnimationFrame(tick);
 }

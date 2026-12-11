@@ -1,32 +1,27 @@
-import { blocked } from './lock.js';
+﻿import { blocked } from './lock.js';
 import { S, MODES, bwPresets } from './state.js';
-import { $, store, formatSpan, iconSvg } from './utils.js';
-import { BAND_PLAN, bandsAt } from './bandplan.js';
+import { $, store, formatSpan, parseFreq, fmtMHz } from './utils.js';
 import { getAudioPlayer, setOutputVolume, toggleAudioMse } from './audio.js';
 import { syncDecoderStream } from './decoder.js';
 import { setBandAutoMode, bandHintAt } from './waterfall.js';
 import { setTuneStep, autoScaleFft } from './gestures.js';
 import { setFabOpen, stepBw, setDemodFreq } from './fab.js';
+import {
+    registerMemoryHooks, initMemory, renderMemory,
+    addBookmark, closeBmModal, getBookmarks,
+} from './memory.js';
+
+export { parseFreq };
 
 const KEY = {
     sections: 'browSDR.sections',
     sidebar: 'browSDR.sidebarHidden',
-    bookmarks: 'browSDR.bookmarks',
-    recent: 'browSDR.recent',
-    usage: 'browSDR.freqUse',
     volume: 'browSDR.volume',
     muted: 'browSDR.muted',
 };
 
-const RECENT_MAX = 10;
-const TOP_MAX = 5;
-const DWELL_MS = 3000;
-
 let lastState = null;
 let lastReconnects = 0;
-let bookmarks = store.get(KEY.bookmarks, []);
-let recent = store.get(KEY.recent, []);
-let usage = store.get(KEY.usage, {});
 let presetRangeKey = '';
 
 export function toast(text, kind) {
@@ -45,37 +40,6 @@ export function toast(text, kind) {
         if (el.classList) el.classList.add('closing');
         setTimeout(() => { if (el.parentNode) el.parentNode.removeChild(el); }, 180);
     }, 3600);
-}
-
-export function parseFreq(text) {
-    const m = /^\s*([0-9]*\.?[0-9]+)\s*([kmg]?)(?:hz)?\s*$/i.exec(String(text || ''));
-    if (!m) return null;
-    let v = parseFloat(m[1]);
-    const unit = m[2].toLowerCase();
-    if (unit === 'k') v *= 1e3;
-    else if (unit === 'm') v *= 1e6;
-    else if (unit === 'g') v *= 1e9;
-    else if (v < 1e5) v *= 1e6;
-    return Math.round(v);
-}
-
-function fmtMHz(hz) {
-    const trim = (v, max, min) => {
-        let t = v.toFixed(max).replace(/0+$/, '');
-        const dot = t.indexOf('.');
-        const dec = dot < 0 ? 0 : t.length - dot - 1;
-        if (dec < min) t = v.toFixed(min);
-        return t.replace(/\.$/, '');
-    };
-    if (hz >= 1e9) return trim(hz / 1e9, 6, 3) + ' GHz';
-    if (hz >= 1e6) return trim(hz / 1e6, 6, 3) + ' MHz';
-    if (hz >= 1e3) return trim(hz / 1e3, 3, 0) + ' kHz';
-    return Math.round(hz) + ' Hz';
-}
-
-function bandShort(freq) {
-    const b = bandsAt(freq, BAND_PLAN)[0];
-    return b ? (b.short || b.name) : '';
 }
 
 function currentState() {
@@ -382,236 +346,6 @@ function toggleMute() {
     if (toggleMuteFn) toggleMuteFn();
 }
 
-const chanKey = (f) => String(Math.round(f / 1000));
-
-function saveMemory() {
-    store.set(KEY.bookmarks, bookmarks);
-    store.set(KEY.recent, recent);
-    store.set(KEY.usage, usage);
-}
-
-function addBookmark() {
-    const cur = currentState();
-    if (!(cur.freq > 0)) return;
-    const band = bandShort(cur.freq);
-    const existing = bookmarks.find(b => Math.abs(b.freq - cur.freq) < 1 && b.mode === cur.mode);
-    const suggestion = existing ? existing.name : `${band ? band + ' ' : ''}${fmtMHz(cur.freq)}`.trim();
-    const name = (typeof prompt === 'function') ? prompt('Name for this frequency:', suggestion) : suggestion;
-    if (name === null) return;
-    const label = name.trim() || suggestion;
-    if (existing) {
-        existing.name = label;
-        existing.bw = cur.bw;
-    } else {
-        bookmarks.push({ id: Date.now().toString(36), name: label, ...cur });
-    }
-    saveMemory();
-    renderMemory();
-    toast(`Saved "${label}"`, 'ok');
-}
-
-function removeBookmark(id) {
-    bookmarks = bookmarks.filter(b => b.id !== id);
-    saveMemory();
-    renderMemory();
-}
-
-function renameBookmark(id) {
-    const b = bookmarks.find(x => x.id === id);
-    if (!b || typeof prompt !== 'function') return;
-    const name = prompt('Rename bookmark:', b.name);
-    if (name === null || !name.trim()) return;
-    b.name = name.trim();
-    saveMemory();
-    renderMemory();
-}
-
-function commitUse(cur) {
-    const k = chanKey(cur.freq);
-    recent = recent.filter(r => chanKey(r.freq) !== k);
-    recent.unshift({ ...cur, ts: Date.now() });
-    recent.length = Math.min(recent.length, RECENT_MAX);
-    const u = usage[k] || { count: 0 };
-    usage[k] = { freq: cur.freq, mode: cur.mode, bw: cur.bw, count: u.count + 1, last: Date.now() };
-    const keys = Object.keys(usage);
-    if (keys.length > 200) {
-        keys.sort((a, b) => (usage[a].count - usage[b].count) || (usage[a].last - usage[b].last));
-        for (const old of keys.slice(0, keys.length - 150)) delete usage[old];
-    }
-    saveMemory();
-    renderMemory();
-}
-
-function memItem(entry, opts) {
-    const li = document.createElement('li');
-    li.className = 'mem-item';
-    if (Math.abs(entry.freq - S.demodFreq) < 1) li.classList.add('current');
-    li.title = 'click to tune';
-    li.addEventListener('click', (e) => {
-        if (e.target.closest && e.target.closest('.mem-del')) return;
-        tuneTo(entry);
-    });
-
-    const main = document.createElement('div');
-    main.className = 'mem-main';
-    const name = document.createElement('span');
-    name.className = 'mem-name';
-    name.textContent = opts.name || bandShort(entry.freq) || fmtMHz(entry.freq);
-    const sub = document.createElement('span');
-    sub.className = 'mem-sub';
-    sub.textContent = fmtMHz(entry.freq) + (opts.extra ? '  ' + opts.extra : '');
-    main.appendChild(name);
-    main.appendChild(sub);
-    if (opts.onRename) name.addEventListener('dblclick', (e) => { e.stopPropagation(); opts.onRename(); });
-
-    const mode = document.createElement('span');
-    mode.className = 'mem-mode';
-    mode.textContent = entry.mode || '';
-
-    li.appendChild(main);
-    if (entry.mode) li.appendChild(mode);
-    if (opts.onDelete) {
-        const del = document.createElement('button');
-        del.className = 'mem-del';
-        del.type = 'button';
-        del.title = 'remove';
-        del.innerHTML = iconSvg('close', 18);
-        del.setAttribute('aria-label', 'Remove');
-        del.addEventListener('click', (e) => { e.stopPropagation(); opts.onDelete(); });
-        li.appendChild(del);
-    }
-    return li;
-}
-
-function fill(listId, items) {
-    const ul = $(listId);
-    if (!ul) return;
-    ul.innerHTML = '';
-    items.forEach((li) => ul.appendChild(li));
-}
-
-function renderMemory() {
-    fill('bm-list', bookmarks
-        .slice()
-        .sort((a, b) => a.freq - b.freq)
-        .map(b => memItem(b, {
-            name: b.name,
-            onDelete: () => removeBookmark(b.id),
-            onRename: () => renameBookmark(b.id),
-        })));
-
-    const top = Object.keys(usage)
-        .map(k => usage[k])
-        .filter(u => u.count >= 2)
-        .sort((a, b) => (b.count - a.count) || (b.last - a.last))
-        .slice(0, TOP_MAX);
-    fill('top-list', top.map(u => memItem(u, {
-        extra: `\u00d7${u.count}`,
-        onDelete: () => { delete usage[chanKey(u.freq)]; saveMemory(); renderMemory(); },
-    })));
-
-    fill('recent-list', recent.map(r => memItem(r, {
-        onDelete: () => {
-            recent = recent.filter(x => x !== r);
-            saveMemory();
-            renderMemory();
-        },
-    })));
-
-    const n = $('bm-count');
-    if (n) n.textContent = bookmarks.length ? String(bookmarks.length) : '';
-}
-
-function exportMemory() {
-    const blob = new Blob([JSON.stringify({ version: 1, bookmarks }, null, 2)],
-        { type: 'application/json' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = 'browsdr-bookmarks.json';
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-}
-
-function importMemory(file) {
-    const reader = new FileReader();
-    reader.onload = () => {
-        try {
-            const data = JSON.parse(String(reader.result));
-            const list = Array.isArray(data) ? data : data.bookmarks;
-            let added = 0;
-            for (const b of list || []) {
-                const freq = Number(b.freq);
-                if (!isFinite(freq) || freq <= 0) continue;
-                const mode = MODES.includes(b.mode) ? b.mode : 'AM';
-                if (bookmarks.some(x => Math.abs(x.freq - freq) < 1 && x.mode === mode)) continue;
-                bookmarks.push({
-                    id: Date.now().toString(36) + added,
-                    name: String(b.name || fmtMHz(freq)).slice(0, 60),
-                    freq: Math.round(freq), mode, bw: Number(b.bw) || undefined,
-                });
-                added++;
-            }
-            saveMemory();
-            renderMemory();
-            toast(`Imported ${added} bookmark${added === 1 ? '' : 's'}`, 'ok');
-        } catch (e) {
-            toast('Not a valid bookmark file', 'bad');
-        }
-    };
-    reader.readAsText(file);
-}
-
-function initMemory() {
-    const bind = (id, fn) => { const el = $(id); if (el) el.addEventListener('click', fn); };
-    bind('bm-add', addBookmark);
-    bind('bm-add-side', addBookmark);
-    bind('recent-clear', () => { recent = []; saveMemory(); renderMemory(); });
-    bind('bm-export', exportMemory);
-    bind('bm-import', () => { const f = $('bm-file'); if (f) f.click(); });
-    const file = $('bm-file');
-    if (file) file.addEventListener('change', () => {
-        if (file.files && file.files[0]) importMemory(file.files[0]);
-        file.value = '';
-    });
-    renderMemory();
-
-    let pendingSig = '';
-    let committed = '';
-    let dwellTimer = null;
-    let lastShown = 0;
-
-    function handleTune() {
-        const cur = currentState();
-        const rounded = Math.round(cur.freq);
-        if (rounded !== lastShown) {
-            lastShown = rounded;
-            renderMemory();
-        }
-        const sig = cur.freq + '|' + cur.mode;
-        if (sig === pendingSig) return;
-        pendingSig = sig;
-        if (dwellTimer) {
-            clearTimeout(dwellTimer);
-            dwellTimer = null;
-        }
-        if (cur.freq > 0 && sig !== committed) {
-            dwellTimer = setTimeout(() => {
-                dwellTimer = null;
-                const latest = currentState();
-                const latestSig = latest.freq + '|' + latest.mode;
-                if (latestSig === pendingSig && latestSig !== committed && latest.freq > 0) {
-                    committed = latestSig;
-                    commitUse(latest);
-                }
-            }, DWELL_MS);
-        }
-    }
-    if (typeof window !== 'undefined' && window.browsdrUi) {
-        window.browsdrUi.onTune = handleTune;
-    }
-    handleTune();
-}
-
 const QUICK_BANDS = [
     { label: 'MW 1 MHz', freq: 1000000, mode: 'AM', bw: 9000 },
     { label: '49 m', freq: 6000000, mode: 'AM', bw: 9000 },
@@ -698,12 +432,16 @@ function initKeys() {
     if (typeof document === 'undefined' || !document.addEventListener) return;
     document.addEventListener('keydown', (e) => {
         if (e.ctrlKey || e.metaKey) return;
+        const bmOpen = $('bm-modal') && !$('bm-modal').hidden;
         const helpOpen = $('help-modal') && !$('help-modal').hidden;
+        const advOpen = $('adv-modal') && !$('adv-modal').hidden;
         if (e.key === 'Escape') {
-            if (helpOpen) toggleHelp(false);
+            if (bmOpen) closeBmModal();
+            else if (helpOpen) toggleHelp(false);
             else if (S.fabOpen) setFabOpen(false);
             return;
         }
+        if (bmOpen || helpOpen || advOpen) return;
         if (typing(e.target)) return;
         const onButton = e.target && e.target.tagName === 'BUTTON';
         const k = e.key;
@@ -878,7 +616,7 @@ export function initUi() {
         relayout,
         showSidebar,
         updateCanvasClock,
-        getBookmarks: () => bookmarks.slice(),
+        getBookmarks,
     };
     if (typeof window !== 'undefined') window.browsdrUi = uiApi;
     if (typeof globalThis !== 'undefined') globalThis.browsdrUi = uiApi;
@@ -887,6 +625,12 @@ export function initUi() {
     initSidebar();
     initPanel();
     initVolume();
+    registerMemoryHooks({
+        toast,
+        tuneTo,
+        setFabOpen,
+        currentState,
+    });
     initMemory();
     initKeys();
     initRipples();

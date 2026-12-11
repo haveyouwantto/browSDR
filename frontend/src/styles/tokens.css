@@ -1,0 +1,86 @@
+﻿/* browSDR - flat, Material-style dark theme.
+ * Tonal surfaces instead of gradients, no glows; shadows only on things that
+ * float (tooltip, snackbar, dialog, FAB). */
+
+:root {
+    /* surfaces (low -> high) */
+    --bg: #111318;
+    --surface-1: #16181e;
+    --surface-2: #1c1f26;
+    --surface-3: #252931;
+    --surface-4: #2e323c;
+    /* lines and text */
+    --outline: #444a57;
+    --outline-variant: #2b2f38;
+    --on-surface: #e3e5ec;
+    --on-surface-variant: #a8aebc;
+    --dim: #747b8c;
+    /* colour roles */
+    --primary: #8ab4f8;
+    --on-primary: #08284f;
+    --primary-container: #1f3c64;
+    --on-primary-container: #d3e3ff;
+    --ok: #7fd49a;
+    --warn: #f0c36d;
+    --error: #f2928e;
+    /* state layers */
+    --hover: rgba(138, 180, 248, 0.08);
+    --pressed: rgba(138, 180, 248, 0.14);
+
+    /* MD3 motion tokens */
+    --md-ease-emphasized: cubic-bezier(0.2, 0, 0, 1);
+    --md-ease-emphasized-decelerate: cubic-bezier(0.05, 0.7, 0.1, 1);
+    --md-ease-emphasized-accelerate: cubic-bezier(0.3, 0, 0.8, 0.15);
+    --md-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+    --md-ease-standard-decelerate: cubic-bezier(0, 0, 0, 1);
+    --md-ease-standard-accelerate: cubic-bezier(0.3, 0, 1, 1);
+    --md-dur-short-2: 100ms;
+    --md-dur-short-4: 200ms;
+    --md-dur-medium-1: 250ms;
+    --md-dur-medium-2: 300ms;
+    --md-dur-medium-4: 400ms;
+
+    --sidebar-width: 300px;
+    --font-mono: 'JetBrains Mono', 'Roboto Mono', ui-monospace, monospace;
+    --font-sans: 'Roboto', 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --shadow-2: 0 1px 3px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.35);
+    --shadow-3: 0 4px 12px rgba(0, 0, 0, 0.5), 0 8px 24px rgba(0, 0, 0, 0.3);
+
+    /* names older rules / inline svg may still use */
+    --bg-color: var(--bg);
+    --accent-color: var(--primary);
+    --text-color: var(--on-surface);
+    --text-muted: var(--on-surface-variant);
+    --accent: var(--primary);
+    --line: var(--outline-variant);
+    --line-2: var(--outline);
+    --text: var(--on-surface);
+    --muted: var(--on-surface-variant);
+    --bad: var(--error);
+    --panel: var(--surface-1);
+    --panel-2: var(--surface-2);
+}
+
+* { box-sizing: border-box; }
+html, body {
+    height: 100%;
+    touch-action: manipulation;
+    -webkit-text-size-adjust: 100%;
+    overscroll-behavior: none;
+}
+
+body {
+    margin: 0;
+    font-family: var(--font-sans);
+    font-size: 14px;
+    color: var(--on-surface);
+    background: var(--bg);
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+}
+
+#app { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+.workspace { flex: 1; min-height: 0; display: flex; }
+
+:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+

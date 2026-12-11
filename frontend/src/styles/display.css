@@ -1,0 +1,140 @@
+﻿/* ================================================================ display */
+
+main { flex: 1; min-width: 0; background: #0f1115; position: relative; overflow: hidden; display: flex; flex-direction: column; }
+.display-container { flex: 1; display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; }
+.canvas-wrapper { position: relative; width: 100%; }
+.spectrum-wrapper { height: 30%; min-height: 150px; border-bottom: 1px solid var(--outline-variant); }
+.waterfall-wrapper { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+
+.display-container canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+#scale-canvas { height: 24px; background: #0f1115; flex-shrink: 0; cursor: grab; }
+#scale-canvas.hw-drag { cursor: grabbing; }
+#overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+.canvas-clock {
+    position: absolute;
+    left: 10px;
+    bottom: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: rgba(15, 17, 21, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    backdrop-filter: blur(4px);
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    line-height: 1.2;
+    pointer-events: none;
+    user-select: none;
+}
+.canvas-clock-local {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--on-surface);
+}
+.canvas-clock-utc {
+    font-size: 0.65rem;
+    font-weight: 500;
+    color: var(--on-surface-variant);
+}
+
+/* rich tooltip */
+.band-tip {
+    position: fixed;
+    z-index: 300;
+    max-width: 260px;
+    padding: 6px 10px;
+    background: var(--surface-4);
+    border-radius: 6px;
+    box-shadow: var(--shadow-3);
+    font-size: 0.75rem;
+    pointer-events: none;
+    transform-origin: top left;
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    visibility: visible;
+    transition: opacity 150ms var(--md-ease-emphasized-decelerate),
+        transform 150ms var(--md-ease-emphasized-decelerate),
+        visibility 0s linear 0s;
+}
+
+.band-tip[hidden] {
+    display: block;
+    visibility: hidden;
+    opacity: 0;
+    transform: translateY(-4px) scale(0.96);
+    transition: opacity 80ms var(--md-ease-emphasized-accelerate),
+        transform 80ms var(--md-ease-emphasized-accelerate),
+        visibility 0s linear 80ms;
+}
+.tip-row { display: flex; gap: 6px; align-items: center; line-height: 1.35; }
+.tip-dot { flex: 0 0 auto; width: 8px; height: 8px; border-radius: 2px; }
+.tip-name { font-weight: 500; color: var(--on-surface); }
+.tip-mode {
+    font-family: var(--font-mono);
+    font-size: 0.6875rem;
+    color: var(--primary);
+    background: var(--primary-container);
+    padding: 0 5px;
+    border-radius: 3px;
+}
+.tip-range {
+    font-family: var(--font-mono);
+    font-size: 0.6875rem;
+    color: var(--on-surface-variant);
+    margin-left: 14px;
+    margin-top: 2px;
+}
+
+/* Material Design 3 snackbar */
+.toast-host {
+    position: fixed;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+    z-index: 400;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    align-items: center;
+    pointer-events: none;
+    max-width: calc(100vw - 24px);
+}
+
+.toast {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    min-width: min(288px, calc(100vw - 32px));
+    max-width: min(460px, calc(100vw - 24px));
+    min-height: 44px;
+    padding: 10px 16px;
+    border-radius: 8px;
+    background: #e3e5ec;
+    color: #1b1d22;
+    font-family: var(--font-sans);
+    font-size: 0.875rem;
+    font-weight: 500;
+    line-height: 1.4;
+    letter-spacing: 0.015em;
+    box-shadow: 0 3px 5px -1px rgba(0, 0, 0, 0.42), 0 6px 10px 0 rgba(0, 0, 0, 0.30), 0 1px 18px 0 rgba(0, 0, 0, 0.22);
+    animation: snack-in 0.2s cubic-bezier(0.2, 0, 0, 1);
+    transition: opacity 0.18s cubic-bezier(0.4, 0, 1, 1), transform 0.18s cubic-bezier(0.4, 0, 1, 1);
+}
+
+.toast.ok::before,
+.toast.warn::before,
+.toast.bad::before {
+    content: "";
+    flex: 0 0 8px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+}
+.toast.ok::before { background: #1e8e3e; }
+.toast.warn::before { background: #b06000; }
+.toast.bad::before { background: #d93025; }
+.toast.closing { opacity: 0; transform: translateY(6px) scale(0.98); }
+@keyframes snack-in { from { opacity: 0; transform: translateY(12px) scale(0.96); } }
+

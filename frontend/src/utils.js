@@ -49,6 +49,32 @@ export function formatFreq(hz) {
     return Math.round(hz) + ' Hz';
 }
 
+export function parseFreq(text) {
+    const m = /^\s*([0-9]*\.?[0-9]+)\s*([kmg]?)(?:hz)?\s*$/i.exec(String(text || ''));
+    if (!m) return null;
+    let v = parseFloat(m[1]);
+    const unit = m[2].toLowerCase();
+    if (unit === 'k') v *= 1e3;
+    else if (unit === 'm') v *= 1e6;
+    else if (unit === 'g') v *= 1e9;
+    else if (v < 1e5) v *= 1e6;
+    return Math.round(v);
+}
+
+export function fmtMHz(hz) {
+    const trim = (v, max, min) => {
+        let t = v.toFixed(max).replace(/0+$/, '');
+        const dot = t.indexOf('.');
+        const dec = dot < 0 ? 0 : t.length - dot - 1;
+        if (dec < min) t = v.toFixed(min);
+        return t.replace(/\.$/, '');
+    };
+    if (hz >= 1e9) return trim(hz / 1e9, 6, 3) + ' GHz';
+    if (hz >= 1e6) return trim(hz / 1e6, 6, 3) + ' MHz';
+    if (hz >= 1e3) return trim(hz / 1e3, 3, 0) + ' kHz';
+    return Math.round(hz) + ' Hz';
+}
+
 export function formatScaleFreq(hz) {
     hz = Number(hz) || 0;
     if (Math.abs(hz) >= 1e9) return (hz / 1e9).toFixed(6).replace(/\.?0+$/, '') + ' G';
@@ -127,6 +153,7 @@ export function decodeUtf8(bytes) {
 // Material Icons (filled, 24px grid), Apache-2.0
 export const ICON_PATHS = {
     close: 'M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z',
+    edit: 'M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a.996.996 0 0 0 0-1.41l-2.34-2.34a.996.996 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z',
     star: 'M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z',
     record: 'M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16z',
 };

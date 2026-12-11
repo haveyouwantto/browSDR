@@ -428,6 +428,43 @@
         </div>
     </div>
 
+    <div id="bm-modal" class="modal" hidden>
+        <div class="modal-card bm-modal-card" role="dialog" aria-modal="true" aria-labelledby="bm-modal-title">
+            <div class="modal-head">
+                <strong id="bm-modal-title">Save bookmark</strong>
+                <button id="bm-modal-close" class="icon-btn" type="button" aria-label="Close"><svg class="md-icon" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg></button>
+            </div>
+            <form id="bm-form" class="bm-form" novalidate>
+                <div class="control-group">
+                    <label for="bm-edit-name">Name</label>
+                    <input id="bm-edit-name" class="md-field" type="text" maxlength="60" placeholder="Station or label" autocomplete="off">
+                </div>
+                <div class="control-group">
+                    <label for="bm-edit-freq">Frequency</label>
+                    <input id="bm-edit-freq" class="md-field mono" type="text" inputmode="decimal" placeholder="e.g. 100.000 MHz or 7050k" autocomplete="off" required>
+                    <small id="bm-edit-freq-hint" class="hint">Hz, or k / M / G suffix (numbers &lt; 100k treated as MHz)</small>
+                </div>
+                <div class="bm-field-row">
+                    <div class="control-group">
+                        <label for="bm-edit-mode">Mode</label>
+                        <select id="bm-edit-mode" class="sidebar-select"></select>
+                    </div>
+                    <div class="control-group">
+                        <label for="bm-edit-bw">Bandwidth</label>
+                        <select id="bm-edit-bw" class="sidebar-select"></select>
+                    </div>
+                </div>
+                <div class="modal-actions">
+                    <button id="bm-modal-promote" class="text-btn" type="button" hidden>Add to bookmarks</button>
+                    <div class="modal-actions-end">
+                        <button id="bm-modal-cancel" class="text-btn" type="button">Cancel</button>
+                        <button id="bm-modal-save" class="filled-btn" type="submit">Save</button>
+                    </div>
+                </div>
+            </form>
+        </div>
+    </div>
+
     <script src="static/app.js?v=1"></script>
 </body>
 
