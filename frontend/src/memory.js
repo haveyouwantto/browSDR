@@ -149,7 +149,6 @@ function openBmModal(opts) {
     const nameIn = $('bm-edit-name');
     const freqIn = $('bm-edit-freq');
     const modeSel = $('bm-edit-mode');
-    const promoteBtn = $('bm-modal-promote');
     const saveBtn = $('bm-modal-save');
 
     const mode = MODES.includes(opts.mode) ? opts.mode : 'AM';
@@ -166,8 +165,6 @@ function openBmModal(opts) {
     }
     if (modeSel) modeSel.value = mode;
     populateBmBwOptions(mode, bw);
-
-    if (promoteBtn) promoteBtn.hidden = !opts.onPromote;
 
     bmModalCtx = opts;
     updateBmFreqHint(false);
@@ -200,7 +197,6 @@ function initBookmarkModal() {
     const form = $('bm-form');
     const closeBtn = $('bm-modal-close');
     const cancelBtn = $('bm-modal-cancel');
-    const promoteBtn = $('bm-modal-promote');
     const freqIn = $('bm-edit-freq');
     const modeSel = $('bm-edit-mode');
 
@@ -230,16 +226,6 @@ function initBookmarkModal() {
             if (onSave) onSave(vals);
         });
     }
-    if (promoteBtn) {
-        promoteBtn.addEventListener('click', () => {
-            if (!bmModalCtx || !bmModalCtx.onPromote) return;
-            const vals = readBmModalValues();
-            if (!vals) return;
-            const onPromote = bmModalCtx.onPromote;
-            closeBmModal();
-            onPromote(vals);
-        });
-    }
 }
 
 function upsertBookmark(vals, target = null) {
@@ -262,10 +248,9 @@ function upsertBookmark(vals, target = null) {
     return item;
 }
 
-export function addBookmark() {
-    if (!hooks.currentState) return;
-    const cur = hooks.currentState();
-    if (!(cur.freq > 0)) return;
+export function addBookmark(preset = null) {
+    const cur = (preset && isFinite(preset.freq)) ? preset : (hooks.currentState ? hooks.currentState() : null);
+    if (!cur || !(cur.freq > 0)) return;
     const existing = bookmarks.find(b => Math.abs(b.freq - cur.freq) < 1 && b.mode === cur.mode);
     const suggestion = existing ? existing.name : defaultLabelFor(cur.freq);
     openBmModal({
@@ -305,86 +290,6 @@ function editBookmark(id) {
             saveMemory();
             renderMemory();
             notify(`Updated "${saved.name}"`, 'ok');
-        },
-    });
-}
-
-function applyRecentEdit(entry, vals) {
-    entry.freq = vals.freq;
-    entry.mode = vals.mode;
-    if (vals.bw) entry.bw = vals.bw;
-    else delete entry.bw;
-    if (vals.name) entry.name = vals.name;
-    else delete entry.name;
-    const k = chanKey(entry.freq);
-    recent = recent.filter(r => r === entry || chanKey(r.freq) !== k);
-}
-
-function editRecent(entry) {
-    if (!entry) return;
-    openBmModal({
-        title: 'Edit recent',
-        name: entry.name || '',
-        namePlaceholder: bandShort(entry.freq) || fmtMHz(entry.freq),
-        freq: entry.freq,
-        mode: entry.mode,
-        bw: entry.bw,
-        onSave: (vals) => {
-            applyRecentEdit(entry, vals);
-            saveMemory();
-            renderMemory();
-            notify('Updated recent entry', 'ok');
-        },
-        onPromote: (vals) => {
-            applyRecentEdit(entry, vals);
-            const existing = bookmarks.find(b => Math.abs(b.freq - vals.freq) < 1 && b.mode === vals.mode);
-            const saved = upsertBookmark(vals, existing || null);
-            saveMemory();
-            renderMemory();
-            notify(`Saved "${saved.name}" to bookmarks`, 'ok');
-        },
-    });
-}
-
-function applyTopEdit(entry, oldKey, vals) {
-    const newKey = chanKey(vals.freq);
-    const existingTarget = newKey !== oldKey ? usage[newKey] : null;
-    const updated = {
-        freq: vals.freq,
-        mode: vals.mode,
-        bw: vals.bw,
-        count: (entry.count || 0) + (existingTarget ? (existingTarget.count || 0) : 0),
-        last: Math.max(entry.last || 0, existingTarget ? (existingTarget.last || 0) : 0),
-    };
-    if (!updated.bw) delete updated.bw;
-    if (vals.name) updated.name = vals.name;
-    if (newKey !== oldKey) delete usage[oldKey];
-    usage[newKey] = updated;
-}
-
-function editTop(entry) {
-    if (!entry) return;
-    const oldKey = chanKey(entry.freq);
-    openBmModal({
-        title: 'Edit most used',
-        name: entry.name || '',
-        namePlaceholder: bandShort(entry.freq) || fmtMHz(entry.freq),
-        freq: entry.freq,
-        mode: entry.mode,
-        bw: entry.bw,
-        onSave: (vals) => {
-            applyTopEdit(entry, oldKey, vals);
-            saveMemory();
-            renderMemory();
-            notify('Updated most used entry', 'ok');
-        },
-        onPromote: (vals) => {
-            applyTopEdit(entry, oldKey, vals);
-            const existing = bookmarks.find(b => Math.abs(b.freq - vals.freq) < 1 && b.mode === vals.mode);
-            const saved = upsertBookmark(vals, existing || null);
-            saveMemory();
-            renderMemory();
-            notify(`Saved "${saved.name}" to bookmarks`, 'ok');
         },
     });
 }
@@ -449,9 +354,19 @@ function memItem(entry, opts) {
 
     li.appendChild(main);
     if (entry.mode) li.appendChild(mode);
-    if (opts.onEdit || opts.onDelete) {
+    if (opts.onAdd || opts.onEdit || opts.onDelete) {
         const actions = document.createElement('div');
         actions.className = 'mem-actions';
+        if (opts.onAdd) {
+            const add = document.createElement('button');
+            add.className = 'mem-act mem-add';
+            add.type = 'button';
+            add.title = 'Save to bookmarks';
+            add.innerHTML = iconSvg('add', 18);
+            add.setAttribute('aria-label', 'Save to bookmarks');
+            add.addEventListener('click', (e) => { e.stopPropagation(); opts.onAdd(); });
+            actions.appendChild(add);
+        }
         if (opts.onEdit) {
             const edit = document.createElement('button');
             edit.className = 'mem-act mem-edit';
@@ -502,7 +417,7 @@ export function renderMemory() {
     fill('top-list', top.map(u => memItem(u, {
         name: u.name,
         extra: `\u00d7${u.count}`,
-        onEdit: () => editTop(u),
+        onAdd: () => addBookmark(u),
         onDelete: () => { delete usage[chanKey(u.freq)]; saveMemory(); renderMemory(); },
     })));
 
@@ -510,7 +425,7 @@ export function renderMemory() {
         .filter(r => !isBookmarked(r))
         .map(r => memItem(r, {
             name: r.name,
-            onEdit: () => editRecent(r),
+            onAdd: () => addBookmark(r),
             onDelete: () => {
                 recent = recent.filter(x => x !== r);
                 saveMemory();
@@ -564,8 +479,8 @@ function importMemory(file) {
 export function initMemory() {
     initBookmarkModal();
     const bind = (id, fn) => { const el = $(id); if (el) el.addEventListener('click', fn); };
-    bind('bm-add', addBookmark);
-    bind('bm-add-side', addBookmark);
+    bind('bm-add', () => addBookmark());
+    bind('bm-add-side', () => addBookmark());
     bind('recent-clear', () => { recent = []; saveMemory(); renderMemory(); });
     bind('bm-export', exportMemory);
     bind('bm-import', () => { const f = $('bm-file'); if (f) f.click(); });

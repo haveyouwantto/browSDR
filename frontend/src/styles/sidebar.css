@@ -1,4 +1,4 @@
-﻿/* ============================================================== sidebar */
+/* ============================================================== sidebar */
 
 #sidebar {
     width: var(--sidebar-width);
@@ -297,6 +297,7 @@ input[type="checkbox"]:active { transform: scale(0.9); }
 }
 /* standalone delete button (recording list) keeps its own geometry */
 .mem-del { width: 28px; height: 28px; padding: 0; background: transparent; color: var(--dim); font-size: 1.1rem; line-height: 1; }
+.mem-add:hover,
 .mem-edit:hover { color: var(--primary); background: var(--hover); }
 .mem-del:hover { color: var(--error); background: var(--hover); }
 .mem-item.current .mem-act { color: var(--on-primary-container); opacity: 0.78; }
