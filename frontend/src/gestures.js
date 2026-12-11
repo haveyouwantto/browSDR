@@ -598,7 +598,17 @@ export function initControlBindings() {
             updateControl({ fft_enabled: S.fftEnabled });
             scheduleSavePrefs();
             updateDisplay();
+            if (fabFft) fabFft.checked = S.fftEnabled;
         };
+        // quick-controls mirror of the Display panel checkbox
+        const fabFft = $('fab-fft-enable');
+        if (fabFft) {
+            fabFft.checked = S.fftEnabled;
+            fabFft.onchange = () => {
+                fftEnableCb.checked = fabFft.checked;
+                fftEnableCb.onchange({ target: fftEnableCb });
+            };
+        }
     }
     if (fftFpsSelect) {
         fftFpsSelect.onchange = () => {
