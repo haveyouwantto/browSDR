@@ -26,3 +26,4 @@ drm_dump/
 
 
 config.json
+static/
