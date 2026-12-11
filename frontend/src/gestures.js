@@ -598,14 +598,17 @@ export function initControlBindings() {
             updateControl({ fft_enabled: S.fftEnabled });
             scheduleSavePrefs();
             updateDisplay();
-            if (fabFft) fabFft.checked = S.fftEnabled;
+            syncFftBtn();
         };
-        // quick-controls mirror of the Display panel checkbox
-        const fabFft = $('fab-fft-enable');
-        if (fabFft) {
-            fabFft.checked = S.fftEnabled;
-            fabFft.onchange = () => {
-                fftEnableCb.checked = fabFft.checked;
+        // top-bar toggle mirrors the Display panel checkbox
+        const fftBtn = $('top-fft-btn');
+        const syncFftBtn = () => {
+            if (fftBtn) fftBtn.setAttribute('aria-pressed', String(S.fftEnabled));
+        };
+        syncFftBtn();
+        if (fftBtn) {
+            fftBtn.onclick = () => {
+                fftEnableCb.checked = !S.fftEnabled;
                 fftEnableCb.onchange({ target: fftEnableCb });
             };
         }

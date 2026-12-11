@@ -27,6 +27,9 @@
             <div id="slot-modes" class="bar-slot" hidden></div>
 
             <div class="tools-block">
+                <button id="top-fft-btn" class="icon-btn fft-btn" type="button" aria-label="FFT display" aria-pressed="true" title="FFT: spectrum and waterfall updates">
+                    <svg class="md-icon" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 18h2V6H7v12zm4 4h2V2h-2v20zm-8-8h2v-4H3v4zm12 4h2V6h-2v12zm4-8v4h2v-4h-2z"/><path class="off-slash" d="M3 3l18 18" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+                </button>
                 <button id="fab-audio" class="filled-btn audio-btn" type="button" title="Start audio (Space)" aria-label="Start audio">
                     <svg class="md-icon icon-start" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
                     <svg class="md-icon icon-stop" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 6h12v12H6z"/></svg>
@@ -95,12 +98,6 @@
                     </label>
                     <input type="range" id="fab-denoise-strength" min="0" max="1" step="0.05" value="1" aria-label="Noise reduction strength">
                     <span id="fab-denoise-value" class="denoise-val">100%</span>
-                </div>
-                <div class="menu-row fft-tool" title="Spectrum and waterfall updates">
-                    <span class="menu-label">FFT</span>
-                    <label class="mini-check">
-                        <input type="checkbox" id="fab-fft-enable" aria-label="Enable FFT" checked><span>On</span>
-                    </label>
                 </div>
                 <div class="menu-row level-tool" title="peak level inside the filter (relative dB)">
                     <span class="menu-label">Level</span>
