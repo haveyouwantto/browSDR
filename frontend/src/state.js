@@ -58,6 +58,28 @@ export const bwPresets = {
     'DRM': [4500, 5000, 9000, 10000, 18000, 20000],
 };
 
+//: bandwidth a mode starts with, the first time it is selected (its own remembered
+//: width wins afterwards).  Every mode of ``bwPresets`` needs an entry here.
+export const bwDefaults = {
+    'AM': 9000,
+    'SAM': 9000,
+    'SAM-U': 4500,
+    'SAM-L': 4500,
+    'SAM-B': 9000,
+    'DSB': 6000,
+    'USB': 2700,
+    'LSB': 2700,
+    'CW': 500,
+    'NFM': 15000,
+    'WFM': 200000,
+    'RAW': 48000,
+    'PSK31': 500,
+    'RTTY': 1000,
+    'NAVTEX': 1000,
+    'WWV': 6000,
+    'DRM': 10000,
+};
+
 export const PREFS_KEY = 'browSDR.prefs';
 export const DEV_PREFS_KEY = 'browSDR.devPrefs';
 export const STICKY_KEY = 'browSDR.stickyTuning';

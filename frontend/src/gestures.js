@@ -1,5 +1,5 @@
 import { blocked } from './lock.js';
-import { S, bwPresets, STICKY_KEY, TUNE_STEP_KEY, MAX_FFT_INPUT, TARGET_HZ_PER_BIN } from './state.js';
+import { S, bwPresets, bwDefaults, STICKY_KEY, TUNE_STEP_KEY, MAX_FFT_INPUT, TARGET_HZ_PER_BIN } from './state.js';
 import { $, getUi, clamp01, store } from './utils.js';
 import { updateControl, scheduleControl, applySettings, scheduleSavePrefs } from './api.js';
 import {
@@ -81,6 +81,13 @@ const rememberBw = (mode, bw) => {
     store.set(BW_MEMORY_KEY, { ...store.get(BW_MEMORY_KEY, {}), [mode]: bw });
 };
 
+/** Starting width of a mode: its own default, else the middle of what is selectable. */
+export function defaultBw(mode, allowed) {
+    const want = bwDefaults[mode];
+    if (want !== undefined && allowed.includes(want)) return want;
+    return allowed[Math.floor(allowed.length / 2)];
+}
+
 export function updateBwOptions(mode, keep = lastBw(mode)) {
     const demodBwSelect = $('demod-bw');
     const list = bwPresets[mode] || [9000];
@@ -97,7 +104,7 @@ export function updateBwOptions(mode, keep = lastBw(mode)) {
             demodBwSelect.appendChild(opt);
         });
     }
-    const def = (keep && allowed.includes(keep)) ? keep : allowed[Math.floor(allowed.length / 2)];
+    const def = (keep && allowed.includes(keep)) ? keep : defaultBw(mode, allowed);
     if (demodBwSelect) demodBwSelect.value = def;
     S.demodBw = def;
     rememberBw(mode, def);
@@ -477,8 +484,8 @@ export function initControlBindings() {
     if (demodModeSelect) {
         demodModeSelect.onchange = () => {
             const mode = demodModeSelect.value;
-            // remembered width first; DRM starts at 10 kHz; otherwise carry the current one
-            updateBwOptions(mode, lastBw(mode) || (mode === 'DRM' ? 10000 : S.demodBw));
+            // remembered width first, then the mode's own default
+            updateBwOptions(mode);
             applyStickyStep(true);
             const ctrlPromise = updateControl({ demod_mode: mode, demod_bw: S.demodBw });
             if (stereoIndicator) stereoIndicator.innerText = 'Stereo: -';
