@@ -1,3 +1,4 @@
+import { blocked } from './lock.js';
 import { S, CANVAS_FONT_MONO, BAND_AUTO_MODE_KEY, bwPresets } from './state.js';
 import { $, getUi, isMobileViewport, scaleHeight, formatFreq, formatScaleFreq, formatSpan, getNiceInterval, ICON_PATHS } from './utils.js';
 import { BAND_PLAN, BAND_TYPE_COLORS, bandsAt, layoutBandLanes, fitBandLabel, formatBandFreq, formatBandRange } from './bandplan.js';
@@ -477,6 +478,7 @@ export function bandHintAt(freq) {
 }
 
 export function applyBandHint(band) {
+    if (blocked()) return;
     if (!band || !band.mode) return;
     const demodModeSelect = $('demod-mode');
     const demodBwSelect = $('demod-bw');
@@ -1046,6 +1048,7 @@ export function initWaterfallBindings() {
         scaleCanvas.addEventListener('pointerdown', (e) => {
             if (e.pointerType === 'mouse' && e.button !== 0) return;
             suppressScaleClick = false;
+            if (blocked()) return;
             try { scaleCanvas.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
             scaleDrag = {
                 pointerId: e.pointerId,

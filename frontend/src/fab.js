@@ -1,3 +1,4 @@
+import { blocked } from './lock.js';
 import { S, MODE_GROUPS, ADV_DECODERS, ADV_MODES, FAB_MODES, bwPresets } from './state.js';
 import { $, formatFreq, formatSpan, bwLabel } from './utils.js';
 import { scheduleControl, scheduleSavePrefs } from './api.js';
@@ -26,6 +27,7 @@ export function setFabOpen(open) {
 }
 
 export function stepBw(dir) {
+    if (blocked()) return;
     const demodModeSelect = $('demod-mode');
     const demodBwSelect = $('demod-bw');
     const mode = demodModeSelect ? demodModeSelect.value : 'AM';
@@ -107,6 +109,7 @@ export function closeAdvModal() {
 }
 
 export function selectAdvDecoder(mode) {
+    if (blocked()) return;
     const demodModeSelect = $('demod-mode');
     if (!mode || !demodModeSelect) return;
     demodModeSelect.value = mode;
@@ -164,6 +167,7 @@ export function stepDemod(place, dir) {
 }
 
 export function setDemodFreq(freq) {
+    if (blocked()) return;
     if (!isFinite(freq)) return;
     let f = Math.round(freq);
     const lo = S.hwFreqRange ? S.hwFreqRange.minimum : 0;

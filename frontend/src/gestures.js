@@ -1,3 +1,4 @@
+import { blocked } from './lock.js';
 import { S, bwPresets, STICKY_KEY, TUNE_STEP_KEY, MAX_FFT_INPUT, TARGET_HZ_PER_BIN } from './state.js';
 import { $, getUi, clamp01 } from './utils.js';
 import { updateControl, scheduleControl, applySettings, scheduleSavePrefs } from './api.js';
@@ -122,6 +123,7 @@ export function formatPpm(v) {
 }
 
 export function setPpm(ppm, apply) {
+    if (apply && blocked()) return;
     const n = Math.max(-PPM_MAX, Math.min(PPM_MAX, Number(ppm) || 0));
     const ppmSlider = $('ppm-slider');
     const ppmDisplay = $('ppm-display');
@@ -258,6 +260,7 @@ export function applyPanDb(anchorDb, range, frac) {
 }
 
 export function tuneAt(clientX, rect) {
+    if (blocked()) return;
     const oldFreq = S.demodFreq;
     const raw = S.centerFreq + (clientX - rect.left) / Math.max(1, rect.width) * S.actualSpan
         - S.actualSpan / 2;

@@ -81,6 +81,7 @@ try {
 
 export const S = {
     sessionId: null,
+    locked: false,
     centerFreq: 100000000,
     demodFreq: 100000000,
     hwCenterFreq: 100000000,

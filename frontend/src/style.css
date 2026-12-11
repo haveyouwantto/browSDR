@@ -377,6 +377,13 @@ button:disabled { opacity: 0.38; cursor: default; }
 .icon-btn.muted { color: var(--error); }
 #bm-add { color: var(--warn); }
 
+/* parameter lock */
+[inert] { opacity: 0.38; }
+#lock-btn .icon-locked, #lock-btn.active .icon-open, .fab .icon-locked, .fab.locked .icon-tune { display: none; }
+#lock-btn.active { background: var(--primary); color: var(--on-primary); }
+#lock-btn.active .icon-locked, .fab.locked .icon-locked { display: block; }
+.fab.open.locked svg { transform: none; }
+
 /* tools */
 .tools-block { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; margin-left: auto; }
 .tool { display: flex; align-items: center; gap: 8px; }

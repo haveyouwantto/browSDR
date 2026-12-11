@@ -28,6 +28,7 @@ import {
     initFabBindings, buildDial, renderFab, stepBw, setDemodFreq, stepDemod,
 } from './fab.js';
 import { initUi, openSidebar, updateCanvasClock } from './ui.js';
+import { initLock } from './lock.js';
 import { bwLabel, fmtSI } from './utils.js';
 
 registerApiHooks({
@@ -90,6 +91,7 @@ initAudioBindings();
 initDecoderBindings();
 initFabBindings();
 initUi();
+initLock();
 
 register();
 

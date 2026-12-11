@@ -1,3 +1,4 @@
+import { blocked } from './lock.js';
 import { S, MODES, bwPresets } from './state.js';
 import { $, store, formatSpan, iconSvg } from './utils.js';
 import { BAND_PLAN, bandsAt } from './bandplan.js';
@@ -87,6 +88,7 @@ function currentState() {
 }
 
 export function tuneTo(p) {
+    if (blocked()) return;
     if (!p || !isFinite(p.freq)) return;
     const demodModeSelect = $('demod-mode');
     const demodBwSelect = $('demod-bw');
@@ -681,6 +683,7 @@ function stepTuneStepSize(dir) {
 }
 
 function askFrequency() {
+    if (blocked()) return;
     if (typeof prompt !== 'function') return;
     const text = prompt('Frequency (MHz, or add k for kHz, g for GHz):', '');
     if (text === null || !text.trim()) return;
@@ -721,7 +724,9 @@ function initKeys() {
         else if (k === 'f' || k === 'F') askFrequency();
         else if (k === 's' || k === 'S') toggleSidebar();
         else if (k === '?' || k === '/') toggleHelp();
-        else if (MODE_KEY_CYCLE[k] && demodModeSelect) {
+        else if ((MODE_KEY_CYCLE[k] || MODE_KEYS[k]) && blocked()) {
+            handled = true;
+        } else if (MODE_KEY_CYCLE[k] && demodModeSelect) {
             const list = MODE_KEY_CYCLE[k];
             const idx = list.indexOf(demodModeSelect.value);
             demodModeSelect.value = idx >= 0 ? list[(idx + 1) % list.length] : list[0];
