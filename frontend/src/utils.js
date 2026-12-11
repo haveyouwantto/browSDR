@@ -50,14 +50,18 @@ export function formatFreq(hz) {
 }
 
 export function parseFreq(text) {
-    const m = /^\s*([0-9]*\.?[0-9]+)\s*([kmg]?)(?:hz)?\s*$/i.exec(String(text || ''));
+    const clean = String(text || '').trim().replace(/[,_\s]+(?=[0-9])/g, '');
+    const m = /^((?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*([kmg]?)(hz)?$/i.exec(clean);
     if (!m) return null;
-    let v = parseFloat(m[1]);
-    const unit = m[2].toLowerCase();
-    if (unit === 'k') v *= 1e3;
-    else if (unit === 'm') v *= 1e6;
-    else if (unit === 'g') v *= 1e9;
-    else if (v < 1e5) v *= 1e6;
+    let v = Number(m[1]);
+    if (!Number.isFinite(v)) return null;
+    const prefix = m[2].toLowerCase();
+    const hasHz = Boolean(m[3]);
+    const hasExp = /e/i.test(m[1]);
+    if (prefix === 'k') v *= 1e3;
+    else if (prefix === 'm') v *= 1e6;
+    else if (prefix === 'g') v *= 1e9;
+    else if (!hasHz && !hasExp && v < 1e5) v *= 1e6;
     return Math.round(v);
 }
 

@@ -441,8 +441,8 @@
                 </div>
                 <div class="control-group">
                     <label for="bm-edit-freq">Frequency</label>
-                    <input id="bm-edit-freq" class="md-field mono" type="text" inputmode="decimal" placeholder="e.g. 100.000 MHz or 7050k" autocomplete="off" required>
-                    <small id="bm-edit-freq-hint" class="hint">Hz, or k / M / G suffix (numbers &lt; 100k treated as MHz)</small>
+                    <input id="bm-edit-freq" class="md-field mono" type="text" inputmode="text" placeholder="e.g. 1000000, 100k, 2 M, 1GHz, 1e7" autocomplete="off" required>
+                    <small id="bm-edit-freq-hint" class="hint">Supports Hz/k/M/G, 1e7 (bare &lt; 100k treated as MHz)</small>
                 </div>
                 <div class="bm-field-row">
                     <div class="control-group">

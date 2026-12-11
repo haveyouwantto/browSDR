@@ -12,7 +12,7 @@ const KEY = {
 const RECENT_MAX = 10;
 const TOP_MAX = 5;
 const DWELL_MS = 3000;
-const FREQ_HINT_DEFAULT = 'Hz, or k / M / G suffix (numbers < 100k treated as MHz)';
+const FREQ_HINT_DEFAULT = 'Supports Hz/k/M/G, 1e7 (bare < 100k treated as MHz)';
 
 let bookmarks = store.get(KEY.bookmarks, []);
 let recent = store.get(KEY.recent, []);
