@@ -23,3 +23,6 @@ rtl_tcp_async.py
 *.log
 nohup.out
 drm_dump/
+
+
+config.json

@@ -10,6 +10,7 @@ dependencies = [
     "fastapi>=0.100",
     "uvicorn>=0.23",
     "soundfile>=0.12",
+    "numba>=0.68.1",
 ]
 
 [project.optional-dependencies]
