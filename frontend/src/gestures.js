@@ -1,6 +1,6 @@
 import { blocked } from './lock.js';
 import { S, bwPresets, STICKY_KEY, TUNE_STEP_KEY, MAX_FFT_INPUT, TARGET_HZ_PER_BIN } from './state.js';
-import { $, getUi, clamp01 } from './utils.js';
+import { $, getUi, clamp01, store } from './utils.js';
 import { updateControl, scheduleControl, applySettings, scheduleSavePrefs } from './api.js';
 import {
     beginHistoryTransform, compensateZoomDb, getSpecSmooth, renderSpectrum,
@@ -74,7 +74,14 @@ export function snapTuneFreq(freq) {
     return Math.round(freq / S.tuneStep) * S.tuneStep;
 }
 
-export function updateBwOptions(mode, keep) {
+// last bandwidth used in each mode, kept across reloads
+const BW_MEMORY_KEY = 'browSDR.modeBw';
+const lastBw = (mode) => (store.get(BW_MEMORY_KEY, {}) || {})[mode];
+const rememberBw = (mode, bw) => {
+    store.set(BW_MEMORY_KEY, { ...store.get(BW_MEMORY_KEY, {}), [mode]: bw });
+};
+
+export function updateBwOptions(mode, keep = lastBw(mode)) {
     const demodBwSelect = $('demod-bw');
     const list = bwPresets[mode] || [9000];
     const maxRate = mode === 'RAW' && hooks.getBrowserAudioRate ? hooks.getBrowserAudioRate() : null;
@@ -93,6 +100,7 @@ export function updateBwOptions(mode, keep) {
     const def = (keep && allowed.includes(keep)) ? keep : allowed[Math.floor(allowed.length / 2)];
     if (demodBwSelect) demodBwSelect.value = def;
     S.demodBw = def;
+    rememberBw(mode, def);
 }
 
 const PPM_MAX = 200;
@@ -469,7 +477,8 @@ export function initControlBindings() {
     if (demodModeSelect) {
         demodModeSelect.onchange = () => {
             const mode = demodModeSelect.value;
-            updateBwOptions(mode, S.demodBw);
+            // remembered width first; DRM starts at 10 kHz; otherwise carry the current one
+            updateBwOptions(mode, lastBw(mode) || (mode === 'DRM' ? 10000 : S.demodBw));
             applyStickyStep(true);
             const ctrlPromise = updateControl({ demod_mode: mode, demod_bw: S.demodBw });
             if (stereoIndicator) stereoIndicator.innerText = 'Stereo: -';
@@ -490,6 +499,7 @@ export function initControlBindings() {
     if (demodBwSelect) {
         demodBwSelect.onchange = () => {
             S.demodBw = parseInt(demodBwSelect.value, 10);
+            if (demodModeSelect) rememberBw(demodModeSelect.value, S.demodBw);
             const ctrlPromise = updateControl({ demod_bw: S.demodBw });
             scheduleSavePrefs();
             updateDisplay();
