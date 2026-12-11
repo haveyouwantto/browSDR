@@ -1,5 +1,5 @@
 import { S, CANVAS_FONT_MONO } from './state.js';
-import { $, getUi, fmtBytes, fmtDuration } from './utils.js';
+import { $, getUi, fmtBytes, fmtDuration, iconSvg } from './utils.js';
 import { updateControl, scheduleSavePrefs } from './api.js';
 import { updateBwOptions } from './gestures.js';
 import { updateDisplay, getHotColor } from './waterfall.js';
@@ -178,7 +178,9 @@ export function setAudioUi() {
     const on = S.audioStreaming;
     const fabAudioBtn = $('fab-audio');
     if (fabAudioBtn) {
-        fabAudioBtn.textContent = on ? 'STOP' : 'AUDIO';
+        const label = on ? 'Stop audio' : 'Start audio';
+        fabAudioBtn.title = `${label} (Space)`;
+        fabAudioBtn.setAttribute('aria-label', label);
         fabAudioBtn.classList.toggle('active', on);
     }
     const btn = $('start-audio-btn');
@@ -254,7 +256,7 @@ export function updateBufferStatus(bufferLength, state = null) {
     bufferStatusElement.innerHTML = `
         <div style="display: flex; align-items: center; justify-content: flex-end; gap: 6px; line-height: 1.2;">
             ${waitingTag}
-            <span style="color: ${color}; font-weight: 600;">● ${bufferLength.toFixed(2)}s</span>
+            <span style="color: ${color}; font-weight: 600;">${iconSvg('record', 10)} ${bufferLength.toFixed(2)}s</span>
         </div>`;
 }
 
@@ -792,7 +794,7 @@ export function updateRecordingUi() {
             const fmtLabel = recIsRaw
                 ? `WAV ${Math.round(recSampleRate / 1000)}k`
                 : (recCodec === 'webm' ? 'Opus' : 'MP3');
-            recStatusEl.innerHTML = `<span class="rec-live">● REC ${fmtDuration(elapsed)}</span> · ${fmtLabel} · ${fmtBytes(recBytes)}`;
+            recStatusEl.innerHTML = `<span class="rec-live">${iconSvg('record', 10)} REC ${fmtDuration(elapsed)}</span> · ${fmtLabel} · ${fmtBytes(recBytes)}`;
         } else {
             const isRawNow = demodModeSelect && demodModeSelect.value === 'RAW';
             const idleCodec = S.audioStreaming
@@ -835,7 +837,8 @@ function renderRecordingsList() {
         const del = document.createElement('button');
         del.type = 'button';
         del.className = 'mem-del';
-        del.textContent = '\u00d7';
+        del.innerHTML = iconSvg('close', 18);
+        del.setAttribute('aria-label', 'Remove recording');
         del.title = 'Remove recording';
         del.onclick = () => {
             try { URL.revokeObjectURL(item.url); } catch (e) { /* ignore */ }

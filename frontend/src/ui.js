@@ -1,5 +1,5 @@
 import { S, MODES, bwPresets } from './state.js';
-import { $, store, formatSpan } from './utils.js';
+import { $, store, formatSpan, iconSvg } from './utils.js';
 import { BAND_PLAN, bandsAt } from './bandplan.js';
 import { getAudioPlayer, setOutputVolume, toggleAudioMse } from './audio.js';
 import { syncDecoderStream } from './decoder.js';
@@ -473,7 +473,8 @@ function memItem(entry, opts) {
         del.className = 'mem-del';
         del.type = 'button';
         del.title = 'remove';
-        del.textContent = '\u00d7';
+        del.innerHTML = iconSvg('close', 18);
+        del.setAttribute('aria-label', 'Remove');
         del.addEventListener('click', (e) => { e.stopPropagation(); opts.onDelete(); });
         li.appendChild(del);
     }

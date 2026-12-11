@@ -1,5 +1,5 @@
 import { S, CANVAS_FONT_MONO, BAND_AUTO_MODE_KEY, bwPresets } from './state.js';
-import { $, getUi, isMobileViewport, scaleHeight, formatFreq, formatScaleFreq, formatSpan, getNiceInterval } from './utils.js';
+import { $, getUi, isMobileViewport, scaleHeight, formatFreq, formatScaleFreq, formatSpan, getNiceInterval, ICON_PATHS } from './utils.js';
 import { BAND_PLAN, BAND_TYPE_COLORS, bandsAt, layoutBandLanes, fitBandLabel, formatBandFreq, formatBandRange } from './bandplan.js';
 import { updateControl, scheduleSavePrefs } from './api.js';
 
@@ -654,6 +654,8 @@ function drawSpectrumBookmarks(startFreq, endFreq, span, wLogical, hLogical) {
     tctx.textBaseline = 'middle';
     tctx.textAlign = 'left';
 
+    const star = typeof Path2D === 'function' ? new Path2D(ICON_PATHS.star) : null;
+
     for (const bm of list) {
         const bx = ((bm.freq - startFreq) / span) * wLogical;
         tctx.strokeStyle = 'rgba(240, 195, 109, 0.55)';
@@ -666,8 +668,9 @@ function drawSpectrumBookmarks(startFreq, endFreq, span, wLogical, hLogical) {
         if (tctx.setLineDash) tctx.setLineDash([]);
 
         const rawName = String(bm.name || formatScaleFreq(bm.freq));
-        const label = '\u2605 ' + (rawName.length > 20 ? rawName.slice(0, 19) + '\u2026' : rawName);
-        const tw = measure(label);
+        const label = rawName.length > 20 ? rawName.slice(0, 19) + '\u2026' : rawName;
+        const iconW = star ? fontSize + 3 : 0;
+        const tw = iconW + measure(label);
         const pw = tw + 10;
         const px = Math.min(Math.max(4, bx - pw / 2), Math.max(4, wLogical - pw - 4));
 
@@ -688,7 +691,14 @@ function drawSpectrumBookmarks(startFreq, endFreq, span, wLogical, hLogical) {
         tctx.lineWidth = 1;
         tctx.strokeRect(px + 0.5, py + 0.5, pw - 1, rowH - 1);
         tctx.fillStyle = '#fde047';
-        tctx.fillText(label, px + 5, py + rowH / 2 + 0.5);
+        if (star) {
+            tctx.save();
+            tctx.translate(px + 5, py + (rowH - fontSize) / 2);
+            tctx.scale(fontSize / 24, fontSize / 24);
+            tctx.fill(star);
+            tctx.restore();
+        }
+        tctx.fillText(label, px + 5 + iconW, py + rowH / 2 + 0.5);
 
         S.bookmarkHits.push({ x1: px, y1: py, x2: px + pw, y2: py + rowH, bm });
     }

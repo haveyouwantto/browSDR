@@ -223,8 +223,17 @@ body {
     opacity: 0;
     transition: opacity 120ms var(--md-ease-standard), transform 120ms var(--md-ease-standard);
 }
-.tune-digit .half.up::after { content: "\25B2"; top: 0; transform: translateY(2px); }
-.tune-digit .half.dn::after { content: "\25BC"; bottom: 0; transform: translateY(-2px); }
+.tune-digit .half.up::after,
+.tune-digit .half.dn::after {
+    content: "";
+    height: 5px;
+    background: currentColor;
+    -webkit-mask: var(--icon) center / 10px 5px no-repeat;
+    mask: var(--icon) center / 10px 5px no-repeat;
+}
+/* Material Icons arrow_drop_up / arrow_drop_down, cropped to the glyph */
+.tune-digit .half.up::after { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='7 9 10 5'%3E%3Cpath d='m7 14 5-5 5 5z'/%3E%3C/svg%3E"); top: 0; transform: translateY(2px); }
+.tune-digit .half.dn::after { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='7 10 10 5'%3E%3Cpath d='m7 10 5 5 5-5z'/%3E%3C/svg%3E"); bottom: 0; transform: translateY(-2px); }
 .tune-digit .half.up:hover::after,
 .tune-digit .half.dn:hover::after { opacity: 1; transform: translateY(0); }
 
@@ -340,6 +349,14 @@ button:disabled { opacity: 0.38; cursor: default; }
 .filled-btn:hover { background: #29497a; }
 .filled-btn.active { background: var(--primary); color: var(--on-primary); }
 .filled-btn.active:hover { background: #a2c4fa; }
+
+.md-icon { flex: 0 0 auto; vertical-align: middle; }
+.text-btn .md-icon, .wide-btn .md-icon { margin-right: 8px; vertical-align: -4px; }
+
+/* top-bar audio toggle: filled tonal icon button */
+.audio-btn { flex: 0 0 auto; width: 40px; height: 40px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+.audio-btn .icon-stop, .audio-btn.active .icon-start { display: none; }
+.audio-btn.active .icon-stop { display: block; }
 
 .text-btn { background: transparent; color: var(--primary); padding: 0 12px; }
 .text-btn:hover { background: var(--hover); }
@@ -1152,7 +1169,6 @@ kbd {
     .brand-block { flex: 1 1 auto; gap: 6px; }
     .mobile-status { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .chip { max-width: 28vw; }
-    #fab-audio { padding: 0 14px; }
 
     #sidebar {
         position: fixed;

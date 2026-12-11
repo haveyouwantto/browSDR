@@ -123,3 +123,14 @@ export function decodeUtf8(bytes) {
     for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
     return s;
 }
+
+// Material Icons (filled, 24px grid), Apache-2.0
+export const ICON_PATHS = {
+    close: 'M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z',
+    star: 'M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z',
+    record: 'M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16z',
+};
+
+export function iconSvg(name, size = 24) {
+    return `<svg class="md-icon" width="${size}" height="${size}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="${ICON_PATHS[name]}"/></svg>`;
+}
