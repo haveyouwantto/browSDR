@@ -191,7 +191,7 @@ See [PROTOCOL.md](PROTOCOL.md) for the complete wire-format specification (gzipp
 
 ## Debug dumps
 
-xHE-AAC audio is decoded when the system provides the Fraunhofer FDK AAC library: the plugin looks for `libfdk-aac` with `ctypes.util.find_library` (or the path in `BROWSDR_DRM_FDK`) and stays silent when it is absent, so no extra dependency is required. On Debian/Ubuntu `apt install libfdk-aac2` (non-free) is enough; the audio badge shows `xHE-AAC · mono · 32 kHz` when active and `· no decoder` otherwise. The decoder parses the super frame directory, conceals damaged super frames and resamples the result; AAC (non xHE-AAC) services are still silent.
+xHE-AAC and AAC audio are decoded when the system provides the Fraunhofer FDK AAC library: the plugin looks for `libfdk-aac` with `ctypes.util.find_library` (or the path in `BROWSDR_DRM_FDK`) and stays silent when it is absent, so no extra dependency is required. On Debian/Ubuntu `apt install libfdk-aac2` (non-free) is enough; the audio badge shows e.g. `xHE-AAC · mono · 32 kHz` or `AAC · mono · 12 kHz` when active and `· no decoder` otherwise. The decoder parses the super frame directory, conceals damaged super frames and resamples the result. Opus services are decoded through the system `libopus` (or the path in `BROWSDR_OPUS_LIB`) and fall back to `av` when that library is not directly loadable.
 
 Damaged super frames are detected by their fixed header CRC (annexe D of the specification), not by an error rate: every super frame with an intact header is decoded and only the ones that lost the header or that the decoder rejects are concealed, so the audio never turns into noise.
 

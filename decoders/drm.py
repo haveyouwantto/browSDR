@@ -94,7 +94,7 @@ class DRMDecoder(BaseDecoder):
         self._ir_resp_smooth: Optional[np.ndarray] = None
         # optional raw dump of the coded audio stream (BROWSDR_DRM_DUMP=<folder>)
         self.dump = drm_dump.DrmAudioDump()
-        # decoded DRM audio (Standard AAC / xHE-AAC via FDK, Dream Opus via libopus)
+        # decoded DRM audio (AAC / xHE-AAC via FDK, Opus via libopus)
         self.audio = None
         self._audio_config = b""
         self._audio_sid = -1

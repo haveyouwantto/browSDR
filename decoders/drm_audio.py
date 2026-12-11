@@ -1,20 +1,19 @@
-"""Audio decoding for the DRM plugin (xHE-AAC, Standard AAC, and Dream Opus).
+"""Audio decoding for the DRM plugin (xHE-AAC, AAC and Opus).
 
 xHE-AAC audio super frames follow ETSI ES 201 980 clause 5.3.1.1: a 2 byte
 header (frame border count ``b`` 4 bits, bit reservoir level 4 bits, CRC-8 8
 bits), the payload with coded USAC frames that may span super frames, and a
 reverse-ordered directory of ``b`` 16 bit entries at the end.
 
-Standard AAC audio super frames (ETSI ES 201 980 clause 5.3.1.1) carry ``N``
-frames per 400 ms multiplex frame (5 at 12 kHz, 10 at 24 kHz, 20 at 48 kHz),
-a header of ``N - 1`` 12-bit frame borders, optional Part A higher-protected
-prefixes, ``N`` 8-bit CRCs at the start of Part B, and Part B lower-protected
-tails.  Each frame is handed to ``libfdk-aac`` (``TT_DRM``) as ``[CRC] + HPP + LPP``.
+AAC audio super frames (ETSI ES 201 980 clause 5.3.1.1) carry ``N`` frames per
+400 ms multiplex frame (5 at 12 kHz, 10 at 24 kHz, 20 at 48 kHz), a header of
+``N - 1`` 12-bit frame borders, optional Part A higher-protected prefixes,
+``N`` 8-bit CRCs at the start of Part B, and Part B lower-protected tails.
+Each frame is handed to ``libfdk-aac`` (``TT_DRM``) as ``[CRC] + HPP + LPP``.
 
-Dream's non-standard Opus extension (``coding_code=0, rate_code=7``) packs 20
-fixed-20 ms 48 kHz Opus packets per 400 ms super frame: 30 bytes of twenty
-12-bit cumulative end offsets, 20 bytes of per-packet CRC-8 check words, and
-the Opus packets starting at byte 50.
+Opus (``coding_code=0, rate_code=7``) packs 20 fixed-20 ms 48 kHz packets per
+400 ms super frame: 30 bytes of twenty 12-bit cumulative end offsets, 20 bytes
+of per-packet CRC-8 check words, and the packets starting at byte 50.
 """
 
 from __future__ import annotations
@@ -497,7 +496,7 @@ class XheAacAudio:
 
 
 # --------------------------------------------------------------------------
-# Standard AAC (ETSI ES 201 980 clause 5.3.1.1)
+# AAC (ETSI ES 201 980 clause 5.3.1.1)
 # --------------------------------------------------------------------------
 
 
@@ -515,7 +514,7 @@ def _unpack_12bit_borders(buf: bytes, count: int) -> List[int]:
 
 
 class AacFramer:
-    """Split a Standard DRM AAC stream into ``[CRC-8] + HPP + LPP`` access units."""
+    """Split an AAC stream into ``[CRC-8] + HPP + LPP`` access units."""
 
     def __init__(self, n_frames: int, len_a: int = 0) -> None:
         self.n_frames = int(n_frames)
@@ -584,7 +583,7 @@ class AacFramer:
 
 
 class AacAudio:
-    """Decode a Standard DRM AAC stream into PCM via ``libfdk-aac`` (``TT_DRM``)."""
+    """Decode an AAC stream into PCM via ``libfdk-aac`` (``TT_DRM``)."""
 
     def __init__(
         self,
@@ -700,12 +699,12 @@ class AacAudio:
 
 
 # --------------------------------------------------------------------------
-# Dream Opus extension (coding_code=0, rate_code=7)
+# Opus (coding_code=0, rate_code=7)
 # --------------------------------------------------------------------------
 
 
-class DreamOpusFramer:
-    """Split a Dream Opus superframe (20 × 20 ms @ 48 kHz) into Opus packets.
+class OpusFramer:
+    """Split an Opus superframe (20 × 20 ms @ 48 kHz) into Opus packets.
 
     Layout per 400 ms superframe:
     - 30 bytes: twenty 12-bit cumulative end offsets (in bytes from byte 50)
@@ -927,13 +926,13 @@ class OpusDecoder:
             pass
 
 
-class DreamOpusAudio:
-    """Decode a Dream Opus extension stream (48 kHz, 20 ms packets) into PCM."""
+class OpusAudio:
+    """Decode an Opus stream (48 kHz, 20 ms packets) into PCM."""
 
     NATIVE_RATE = 48000.0
 
     def __init__(self, stream_len: int, out_rate: float, channels: int = 1) -> None:
-        self._framer = DreamOpusFramer()
+        self._framer = OpusFramer()
         self._stream_len = max(int(stream_len or 0), 0)
         self._decoder = OpusDecoder(sample_rate=48000, channels=channels)
         self._out_rate = float(out_rate)
@@ -1029,7 +1028,7 @@ def create_drm_audio(au, stream_len: int, len_a: int, out_rate: float):
     """Build the audio pipeline matching SDC Entity 9 ``AudioInfo``."""
     if au.opus_extension:
         ch = 2 if au.mode_code == 2 else 1
-        return DreamOpusAudio(stream_len=stream_len, out_rate=out_rate, channels=ch)
+        return OpusAudio(stream_len=stream_len, out_rate=out_rate, channels=ch)
     if au.coding_code == 0:
         core_rate = au.sample_rate or 0
         n_frames = {12000: 5, 24000: 10, 48000: 20}.get(core_rate, 0)

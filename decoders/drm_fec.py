@@ -599,12 +599,12 @@ class AudioInfo:
 
     @property
     def opus_extension(self) -> bool:
-        """AAC with the reserved sampling-rate code 7: Dream's non-standard Opus signalling."""
+        """Audio coding AAC with the reserved sampling-rate code 7: Opus signalling."""
         return self.coding_code == 0 and self.rate_code == 7
 
     @property
     def coding(self) -> str:
-        return "Opus (Dream ext.)" if self.opus_extension else _AUDIO_CODING.get(self.coding_code, "?")
+        return "Opus" if self.opus_extension else _AUDIO_CODING.get(self.coding_code, "?")
 
     @property
     def mode(self) -> str:

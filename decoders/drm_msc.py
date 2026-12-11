@@ -432,7 +432,7 @@ def audio_frame_counts(au) -> Tuple[int, int]:
     """(audio frames per superframe, number of 12-bit borders in the header) for an audio service.
 
     AAC in robustness modes A-D: 5 frames at 12 kHz, 10 at 24 kHz, header of N-1 borders.
-    Opus (Dream extension): 20 frames with 20 borders.  xHE-AAC has no frame header.
+    Opus: 20 frames with 20 borders.  xHE-AAC has no frame header.
     Returns (0, 0) when the layout is not known.
     """
     if au.opus_extension:
