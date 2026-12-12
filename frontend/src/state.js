@@ -135,6 +135,9 @@ export const S = {
     denoiseOn: false,
     denoiseStrength: 1.0,
     denoiseTouchTs: 0,
+    squelchOn: false,
+    squelchDb: -70,
+    squelchTouchTs: 0,
     fabOpen: false,
     bookmarkHits: [],
 };

@@ -97,6 +97,93 @@ function sendDenoise() {
     scheduleSavePrefs();
 }
 
+/* ---------------------------------------------------------------------------
+ * Server-side squelch: the gate itself runs in the demodulator (channel power
+ * vs. threshold), the UI only chooses on/off and the threshold.
+ * ------------------------------------------------------------------------- */
+
+export function updateSquelchUi() {
+    const enable = $('squelch-enable');
+    const level = $('squelch-level');
+    const value = $('squelch-level-value');
+    const stateEl = $('squelch-state');
+    const group = $('squelch-group');
+
+    const demodModeSelect = $('demod-mode');
+    const isRaw = !!demodModeSelect && demodModeSelect.value === 'RAW';
+
+    if (enable) {
+        enable.checked = S.squelchOn;
+        enable.disabled = isRaw;
+    }
+    if (level) {
+        level.disabled = !S.squelchOn || isRaw;
+        level.value = String(S.squelchDb);
+    }
+    if (value) value.innerText = `${Math.round(S.squelchDb)} dBFS`;
+    if (group) group.classList.toggle('muted', isRaw);
+    if (stateEl) {
+        if (isRaw) {
+            stateEl.className = 'muted-text';
+            stateEl.innerText = 'n/a in RAW';
+        } else if (!S.squelchOn) {
+            stateEl.className = 'muted-text';
+            stateEl.innerText = 'off';
+        }
+    }
+}
+
+/** Paint the live gate state pushed by the server (``squelch_open``/``level``). */
+export function applySquelchStatus(sess) {
+    const stateEl = $('squelch-state');
+    if (!stateEl || !sess) return;
+    const demodModeSelect = $('demod-mode');
+    const isRaw = !!demodModeSelect && demodModeSelect.value === 'RAW';
+    if (isRaw || !sess.squelch) {
+        updateSquelchUi();
+        return;
+    }
+    const lvl = Number(sess.squelch_level);
+    const lvlTag = isFinite(lvl) ? ` ${lvl.toFixed(0)}` : '';
+    if (sess.squelch_open) {
+        stateEl.className = 'squelch-live open';
+        stateEl.innerText = `open${lvlTag}`;
+    } else {
+        stateEl.className = 'squelch-live closed';
+        stateEl.innerText = `muted${lvlTag}`;
+    }
+}
+
+function sendSquelch() {
+    S.squelchTouchTs = Date.now();
+    updateControl({
+        squelch: S.squelchOn,
+        squelch_db: Math.round(S.squelchDb),
+    });
+    scheduleSavePrefs();
+}
+
+function bindSquelch() {
+    const enable = $('squelch-enable');
+    const level = $('squelch-level');
+    if (enable) {
+        enable.onchange = () => {
+            S.squelchOn = !!enable.checked;
+            S.squelchTouchTs = Date.now();
+            updateSquelchUi();
+            sendSquelch();
+        };
+    }
+    if (level) {
+        level.oninput = () => {
+            S.squelchDb = parseFloat(level.value);
+            S.squelchTouchTs = Date.now();
+            updateSquelchUi();
+        };
+        level.onchange = () => sendSquelch();
+    }
+}
+
 function bindDenoisePair(chk, slider) {
     if (chk) {
         chk.onchange = () => {
@@ -666,6 +753,8 @@ export function initAudioBindings() {
     bindDenoisePair($('denoise-enable'), $('denoise-strength'));
     bindDenoisePair($('fab-denoise-enable'), $('fab-denoise-strength'));
     updateDenoiseUi();
+    bindSquelch();
+    updateSquelchUi();
 
     if (typeof document !== 'undefined' && document.addEventListener) {
         document.addEventListener('visibilitychange', syncWakeLock);

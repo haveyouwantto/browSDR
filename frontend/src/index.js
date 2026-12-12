@@ -16,7 +16,7 @@ import {
 } from './gestures.js';
 import {
     initAudioBindings, setAudioUi, updateBufferStatus, updateRecordingUi,
-    updateDenoiseUi, startAudioMSE, stopAudioMSE, toggleAudioMse,
+    updateDenoiseUi, updateSquelchUi, applySquelchStatus, startAudioMSE, stopAudioMSE, toggleAudioMse,
     getBrowserAudioRate, buildWavHeader, findMp3Sync, startRecording,
     stopRecording, recFeedChunk, createJitterTracker, jitterRecord, jitterBounds,
 } from './audio.js';
@@ -45,6 +45,8 @@ registerApiHooks({
     stopDecoderStream,
     updateDecoderModeTag,
     updateDenoiseUi,
+    updateSquelchUi,
+    applySquelchStatus,
     updateBwOptions,
     applyStickyStep,
     maxZoom,
@@ -144,5 +146,7 @@ if (typeof globalThis !== 'undefined') {
         refreshFftFps,
         resetFftFps,
         getFftFps,
+        updateSquelchUi,
+        applySquelchStatus,
     });
 }

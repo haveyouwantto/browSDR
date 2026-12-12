@@ -16,7 +16,12 @@ class NFMDecoder(BaseDecoder):
 
     def __init__(self, ctx: DecoderContext) -> None:
         super().__init__(ctx)
-        cutoff = min(0.32 * ctx.bw, 3500.0)
+        # The channel filter already passes everything up to bw/2, which is the
+        # highest instantaneous frequency (and therefore audio tone) a channel
+        # of this width can represent, so the audio low-pass follows the same
+        # limit instead of the old fixed 3.5 kHz ceiling.
+        cutoff = min(0.5 * ctx.bw, 0.45 * ctx.audio_rate, 0.45 * ctx.ch_rate)
+        cutoff = max(cutoff, 300.0)
         self.audio_lpf = lowpass(ctx.ch_rate, cutoff, order=4)
         self.deemph = deemph_sos(ctx.audio_fs, 300e-6)
         self.dcblock = DcBlocker(ctx.ch_rate, 20.0)

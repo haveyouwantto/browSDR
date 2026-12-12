@@ -529,6 +529,9 @@ class Client:
         #: server-side audio post-processing
         self.denoise = False
         self.denoise_strength = 1.0
+        #: server-side squelch (channel power gate); never used in RAW
+        self.squelch = False
+        self.squelch_db = -70.0
         self._denoiser: Optional[WienerDenoiser] = None   # built on first use
         self.audio_ptr = 0
         self.last_seen = time.time()
@@ -607,6 +610,8 @@ Client._SETTINGS = {
     "fft_fps": _finite(1.0, 60.0),
     "denoise": bool,
     "denoise_strength": _finite(0.0, 1.0),
+    "squelch": bool,
+    "squelch_db": _finite(-120.0, 0.0),
 }
 
 
@@ -1080,6 +1085,8 @@ class SDRWorker:
             client.denoise_strength = float(
                 self.config.get("denoise_strength", 1.0)
             )
+            client.squelch = bool(self.config.get("squelch", False))
+            client.squelch_db = float(self.config.get("squelch_db", -70.0))
             client.fft_fps = float(self.config.get("fft_fps", 20.0))
             client.audio_ptr = self.ring.total
             self.clients[session_id] = client
@@ -1405,6 +1412,9 @@ class SDRWorker:
                 )
                 if rebuilt:
                     client.reset_denoiser()
+                client.demod.configure_squelch(
+                    client.squelch, float(client.squelch_db)
+                )
                 audio = client.demod.process_chunks(slices)
                 if zero_copy and (ring.oldest > start or ring.total < start + got):
                     client.audio_ptr = max(0, ring.total - int(self.sample_rate * 0.08))

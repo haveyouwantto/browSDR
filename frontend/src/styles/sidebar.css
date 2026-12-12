@@ -153,6 +153,18 @@ input[type="number"]:focus, select:focus { outline: none; border-color: var(--pr
 }
 .fps-live.muted { color: var(--dim); font-weight: 400; }
 
+/* squelch gate state (Audio panel) */
+.squelch-live {
+    flex: 0 0 auto;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.squelch-live.open { color: var(--ok); }
+.squelch-live.closed { color: var(--dim); }
+
 .range-row { display: flex; align-items: center; gap: 10px; }
 .range-row span { font-family: var(--font-mono); font-size: 0.75rem; color: var(--on-surface-variant); }
 .range-inputs { display: flex; gap: 12px; }

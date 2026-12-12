@@ -14,6 +14,8 @@ const hooks = {
     stopDecoderStream: null,
     updateDecoderModeTag: null,
     updateDenoiseUi: null,
+    updateSquelchUi: null,
+    applySquelchStatus: null,
     updateBwOptions: null,
     applyStickyStep: null,
     maxZoom: null,
@@ -335,6 +337,8 @@ export function flushSavePrefs() {
         fftEnabled: fftEnableCb ? !!fftEnableCb.checked : true,
         denoise: !!S.denoiseOn,
         denoiseStrength: S.denoiseStrength,
+        squelch: !!S.squelchOn,
+        squelchDb: Math.round(S.squelchDb),
     });
     if (S.currentDeviceId) {
         const all = readStorageJson(DEV_PREFS_KEY, {});
@@ -388,6 +392,12 @@ export function restoreGlobalPrefs() {
     }
     S.denoiseTouchTs = Date.now();
     if (hooks.updateDenoiseUi) hooks.updateDenoiseUi();
+    if (typeof p.squelch === 'boolean') S.squelchOn = p.squelch;
+    if (isFinite(p.squelchDb)) {
+        S.squelchDb = Math.min(-20, Math.max(-110, Number(p.squelchDb)));
+    }
+    S.squelchTouchTs = Date.now();
+    if (hooks.updateSquelchUi) hooks.updateSquelchUi();
 }
 
 export function restoreDevicePrefs(devId) {
@@ -402,6 +412,8 @@ export function restoreDevicePrefs(devId) {
         fft_fps: (fftFpsSelect && Number(fftFpsSelect.value) >= 1) ? Number(fftFpsSelect.value) : 20,
         denoise: !!S.denoiseOn,
         denoise_strength: S.denoiseStrength,
+        squelch: !!S.squelchOn,
+        squelch_db: Math.round(S.squelchDb),
     };
     const all = readStorageJson(DEV_PREFS_KEY, {});
     const dp = devId ? all[devId] : null;
@@ -522,6 +534,19 @@ export function applySessionUpdate(s) {
         }
         if (changed && hooks.updateDenoiseUi) hooks.updateDenoiseUi();
     }
+    if (hooks.applySquelchStatus) hooks.applySquelchStatus(s);
+    if (Date.now() - S.squelchTouchTs > 1500) {
+        let changed = false;
+        if (typeof s.squelch === 'boolean' && s.squelch !== S.squelchOn) {
+            S.squelchOn = s.squelch;
+            changed = true;
+        }
+        if (typeof s.squelch_db === 'number' && Math.abs(s.squelch_db - S.squelchDb) > 0.5) {
+            S.squelchDb = s.squelch_db;
+            changed = true;
+        }
+        if (changed && hooks.updateSquelchUi) hooks.updateSquelchUi();
+    }
 }
 
 export async function reRegisterSession() {
@@ -562,6 +587,8 @@ export async function reRegisterSession() {
             fft_fps: fftFpsSelect ? parseInt(fftFpsSelect.value, 10) || 20 : 20,
             denoise: S.denoiseOn,
             denoise_strength: S.denoiseStrength,
+            squelch: S.squelchOn,
+            squelch_db: Math.round(S.squelchDb),
         });
         startEventStream();
         startPingTimer();

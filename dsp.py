@@ -40,6 +40,7 @@ from decoders.common import (  # noqa: F401 - re-exported for callers
     LinearResampler,
     MultiFirDecimator,
     Nco,
+    Squelch,
     lowpass,
     steep_lowpass,
 )
@@ -262,6 +263,11 @@ class Demodulator:
         self.ch_rate = self.fs
         self._stereo_enabled = True
 
+        #: server-side squelch (channel power gate); RAW never uses it
+        self.squelch = Squelch()
+        self.squelch_enabled = False
+        self.squelch_threshold = -70.0
+
         self._diag_until: float = 0.0
         self._diag_last_ts: float = 0.0
         self._diag_seq: int = 0
@@ -420,6 +426,44 @@ class Demodulator:
         with self._diag_lock:
             self._diag_payload = None
 
+    # -- squelch -----------------------------------------------------------
+    def configure_squelch(self, enabled: bool, threshold_db: float) -> None:
+        """Apply the client's squelch settings (cheap; safe to call per block)."""
+        enabled = bool(enabled) and self.mode != "RAW"
+        if not enabled and self.squelch_enabled:
+            self.squelch.reset()
+        self.squelch_enabled = enabled
+        self.squelch_threshold = float(threshold_db)
+
+    @property
+    def squelch_level_db(self) -> Optional[float]:
+        return self.squelch.level_db
+
+    @property
+    def squelch_open(self) -> bool:
+        return bool(self.squelch.open)
+
+    def _apply_squelch(self, y: np.ndarray, audio: np.ndarray) -> np.ndarray:
+        """Gate ``audio`` on the channel power, ramping so the mute never clicks."""
+        sq = self.squelch
+        if not self.squelch_enabled:
+            return audio
+        sq.update(y)
+        target = 1.0 if sq.gate(self.squelch_threshold) else 0.0
+        if audio.size == 0:
+            return audio
+        if target == 1.0 and sq.gain >= 0.999:
+            sq.gain = 1.0
+            return audio
+        if target == 0.0 and sq.gain <= 0.001:
+            sq.gain = 0.0
+            return np.zeros_like(audio)
+        ramp = np.linspace(sq.gain, target, audio.shape[0], dtype=np.float32)
+        sq.gain = target
+        if audio.ndim == 1:
+            return (audio * ramp).astype(np.float32, copy=False)
+        return (audio * ramp[:, None]).astype(np.float32, copy=False)
+
     # -- main entry point -------------------------------------------------
     def process(self, x: np.ndarray) -> np.ndarray:
         """Consume a block of complex baseband, return float32 audio."""
@@ -435,6 +479,8 @@ class Demodulator:
         diag_due = diag_active and (now - self._diag_last_ts) >= self.DIAG_INTERVAL
         self.decoder.diag_active = diag_active
         audio, widgets = self.decoder.process(y, capture_diag=diag_due)
+        if self.squelch_enabled:
+            audio = self._apply_squelch(y, audio)
         out = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
         if diag_due and widgets is not None:
             self._diag_last_ts = time.monotonic()
@@ -462,6 +508,8 @@ class Demodulator:
         diag_due = diag_active and (now - self._diag_last_ts) >= self.DIAG_INTERVAL
         self.decoder.diag_active = diag_active
         audio, widgets = self.decoder.process(y, capture_diag=diag_due)
+        if self.squelch_enabled:
+            audio = self._apply_squelch(y, audio)
         out = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
         if diag_due and widgets is not None:
             self._diag_last_ts = time.monotonic()

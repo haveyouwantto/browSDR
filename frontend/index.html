@@ -293,6 +293,20 @@
                                     <span id="denoise-strength-value">100%</span>
                                 </div>
                             </div>
+                            <div class="control-group" id="squelch-group">
+                                <div class="label-row">
+                                    <label for="squelch-enable">Squelch</label>
+                                    <span id="squelch-state" class="muted-text">--</span>
+                                </div>
+                                <label class="checkbox-label" title="Mute the audio while the channel power stays below the threshold (decided on the server)">
+                                    <input type="checkbox" id="squelch-enable">
+                                    <span>Enable squelch</span>
+                                </label>
+                                <div class="range-row">
+                                    <input type="range" id="squelch-level" min="-110" max="-20" step="1" value="-70" aria-label="Squelch threshold (dBFS)">
+                                    <span id="squelch-level-value">-70 dBFS</span>
+                                </div>
+                            </div>
                         </div>
                     </details>
 

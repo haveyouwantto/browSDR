@@ -380,6 +380,10 @@ def _session_payload(worker: SDRWorker, client) -> dict:
         "fft_fps": float(getattr(client, "fft_fps", FFT_FPS)),
         "denoise": bool(getattr(client, "denoise", False)),
         "denoise_strength": float(getattr(client, "denoise_strength", 1.0)),
+        "squelch": bool(getattr(client, "squelch", False)),
+        "squelch_db": float(getattr(client, "squelch_db", -70.0)),
+        "squelch_open": bool(getattr(demod, "squelch_open", False)),
+        "squelch_level": getattr(demod, "squelch_level_db", None),
         "stereo": bool(getattr(demod, "stereo", False)),
         "pilot": float(getattr(demod, "_pilot_amp", 0.0)),
         "agc": float(getattr(demod.audio_agc, "gain", 1.0) or 1.0)
@@ -695,7 +699,8 @@ def _state_fingerprint(st: dict, sess: dict) -> str:
     st_cmp = {k: v for k, v in st.items() if k != "samples_seen"}
     sess_cmp = {
         k: v for k, v in sess.items()
-        if k not in ("audio_ptr_lag", "pilot", "agc", "demod_freq", "offset")
+        if k not in ("audio_ptr_lag", "pilot", "agc", "demod_freq", "offset",
+                     "squelch_level")
     }
     return json.dumps(
         {"status": st_cmp, "session": sess_cmp},

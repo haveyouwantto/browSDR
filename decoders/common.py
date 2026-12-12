@@ -583,6 +583,60 @@ class DcBlocker:
         self.zi = np.zeros(1, dtype=np.float32)
 
 
+class Squelch:
+    """Channel-power squelch with hysteresis-driven open/close state.
+
+    The level is the smoothed power of the *channel* (IF) samples in dBFS, so
+    the decision is made on the same signal the demodulator sees, on the
+    server, and costs one ``mean`` per block.  Rising levels follow ``attack``,
+    falling ones ``release``, so a short gap in speech does not drop the gate.
+    ``hysteresis_db`` keeps a signal sitting right at the threshold from
+    chattering; the caller ramps the gain to avoid clicks.
+    """
+
+    def __init__(
+        self,
+        attack: float = 0.55,
+        release: float = 0.14,
+        hysteresis_db: float = 3.0,
+    ) -> None:
+        self.attack = float(np.clip(attack, 0.01, 1.0))
+        self.release = float(np.clip(release, 0.01, 1.0))
+        self.hysteresis_db = float(max(0.0, hysteresis_db))
+        self.level_db: Optional[float] = None
+        self.open: bool = False
+        self.gain: float = 0.0
+
+    def reset(self) -> None:
+        self.level_db = None
+        self.open = False
+        self.gain = 0.0
+
+    def update(self, y: Optional[np.ndarray]) -> float:
+        """Fold one channel block into the smoothed power estimate (dBFS)."""
+        if y is None or y.size == 0:
+            return self.level_db if self.level_db is not None else -200.0
+        p = float(np.mean(y.real * y.real + y.imag * y.imag))
+        db = 10.0 * float(np.log10(max(p, 1e-20)))
+        if self.level_db is None:
+            self.level_db = db
+        else:
+            coeff = self.attack if db > self.level_db else self.release
+            self.level_db += coeff * (db - self.level_db)
+        return self.level_db
+
+    def gate(self, threshold_db: float) -> bool:
+        """Update and return whether the gate is open (hysteresis applied)."""
+        if self.level_db is None:
+            self.open = False
+        elif self.open:
+            if self.level_db < float(threshold_db) - self.hysteresis_db:
+                self.open = False
+        elif self.level_db > float(threshold_db) + self.hysteresis_db:
+            self.open = True
+        return self.open
+
+
 class IncrementalTextLog:
     """Bounded rolling log producing per-tick incremental deltas for ``mltext_inc``."""
 
