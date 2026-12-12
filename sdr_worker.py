@@ -37,6 +37,8 @@ from dsp import (
 )
 
 #: upper bound for one FFT frame (samples pulled out of the ring buffer)
+# How long an unread client may keep its DSP running before we skip it.
+IDLE_DSP_GRACE = 3.0
 MAX_FFT_INPUT = 1 << 21
 #: audio block size in seconds (also the input burst per audio request)
 AUDIO_BLOCK_SECONDS = 0.04
@@ -438,6 +440,8 @@ class Client:
         self.demod_bw = 9000.0
         self.fft_enabled = True
         self.fft_fps = 20.0
+        #: last time a reader asked for a frame; drives IDLE_DSP_GRACE
+        self.poll_seen = time.time()
         #: server-side audio post-processing
         self.denoise = False
         self.denoise_strength = 1.0
@@ -1137,12 +1141,17 @@ class SDRWorker:
         if client is None:
             return None
         client.touch()
+        client.poll_seen = time.time()
         if not client.fft_enabled:
             return None
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._fft_executor, self._compute_fft, client)
 
     def _compute_fft(self, client: Client) -> Optional[Dict[str, object]]:
+        # A client nobody is reading from must not keep costing an FFT per
+        # frame: the browser may have closed the tab, or stopped scrolling.
+        if time.time() - getattr(client, "poll_seen", 0.0) > IDLE_DSP_GRACE:
+            return None
         width = int(max(64, min(client.canvas_width, 8192)))
         zoom = max(1.0, float(client.zoom))
         if self.ring.total < 16:
@@ -1254,8 +1263,21 @@ class SDRWorker:
             client.demod_freq = float(freq)
             client.update(demod_freq=float(freq))
 
-    def drop_idle_clients(self, max_age: float = 900.0) -> int:
-        """Forget sessions that have not talked to the server for a while."""
+    def drop_client(self, session_id: str) -> bool:
+        """Forget one session now. Called when its SSE/FFT stream ends."""
+        if self.clients.pop(session_id, None) is None:
+            return False
+        self.notify_state()
+        return True
+
+    def drop_idle_clients(self, max_age: float = 30.0) -> int:
+        """Forget sessions that have not talked to the server for a while.
+
+        A closed browser tab leaves its Client behind: the SSE stream ends, but
+        nothing told us, so every idle client would keep its own FFT and
+        demodulator running. 15 minutes of that multiplied the DSP load by the
+        number of tabs ever opened. The keep-alive is 5 s, so 30 s is generous.
+        """
         cutoff = time.time() - max_age
         stale = [sid for sid, c in self.clients.items() if c.last_seen < cutoff]
         for sid in stale:

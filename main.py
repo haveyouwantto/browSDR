@@ -450,6 +450,14 @@ async def _stream_guard(source):
 
 async def fft_bin_stream(session_id: str):
     """gzip + SLIP framed binary spectrum stream."""
+    try:
+        async for chunk in _fft_bin_stream_body(session_id):
+            yield chunk
+    finally:
+        _forget_client(session_id)
+
+
+async def _fft_bin_stream_body(session_id: str):
     compressor = zlib.compressobj(level=1, wbits=31)  # gzip container
     yield compressor.compress(b"")
     yield compressor.flush(zlib.Z_SYNC_FLUSH)
@@ -510,6 +518,16 @@ async def fft_stream(session_id: str):
     """Legacy SSE spectrum stream (base64 payload)."""
     import base64
 
+    try:
+        async for chunk in _fft_stream_body(session_id):
+            yield chunk
+    finally:
+        _forget_client(session_id)
+
+
+async def _fft_stream_body(session_id: str):
+    import base64
+
     while True:
         started = time.monotonic()
         worker = _resolve_worker(session_id=session_id)
@@ -540,6 +558,22 @@ async def get_fft_stream(session_id: str) -> StreamingResponse:
     return StreamingResponse(
         _stream_guard(fft_stream(session_id)), media_type="text/event-stream"
     )
+
+
+def _forget_client(session_id: str) -> None:
+    """Drop a session as soon as its stream ends.
+
+    The browser closing a tab only closes the TCP connection; the Client object
+    and its DSP keep running until the idle sweep notices, which used to take
+    15 minutes. Ending the stream is the one reliable signal we get.
+    """
+    worker = _resolve_worker(session_id=session_id)
+    if worker is None:
+        return
+    try:
+        worker.drop_client(session_id)
+    except Exception:  # noqa: BLE001 - cleanup must never break the response
+        pass
 
 
 def _state_fingerprint(st: dict, sess: dict) -> str:
