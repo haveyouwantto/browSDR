@@ -1,5 +1,5 @@
 import { blocked } from './lock.js';
-import { S, CANVAS_FONT_MONO } from './state.js';
+import { S, CANVAS_FONT_MONO, clampToHwBand } from './state.js';
 import { $, getUi, isMobileViewport, scaleHeight, formatFreq, formatScaleFreq, formatSpan, getNiceInterval } from './utils.js';
 import { updateControl, scheduleSavePrefs } from './api.js';
 import { hotLut, getHotColor } from './colormap.js';
@@ -681,9 +681,7 @@ export function initWaterfallBindings() {
     }
     if (scaleCanvas) {
         const clampHwCenterFreq = (freq) => {
-            if (S.hwFreqRange && S.hwFreqRange.maximum > S.hwFreqRange.minimum) {
-                return Math.min(S.hwFreqRange.maximum, Math.max(S.hwFreqRange.minimum, freq));
-            }
+            if (S.hwFreqRange) return Math.max(0, clampToHwBand(freq));
             return Math.max(0, freq);
         };
         let scaleDrag = null;

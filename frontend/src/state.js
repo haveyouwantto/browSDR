@@ -138,3 +138,27 @@ export const S = {
     fabOpen: false,
     bookmarkHits: [],
 };
+
+/**
+ * Clamp a frequency to the nearest usable band reported by the device.
+ * Devices like the MT7921 report disjoint ranges (e.g. 2.19-2.61 GHz and
+ * 4.5-6.2 GHz); collapsing them into one min/max hull would make the dead
+ * zone between them look tunable.
+ */
+export function clampToHwBand(freq) {
+    const r = S.hwFreqRange;
+    if (!r) return freq;
+    const f = Number(freq);
+    if (!isFinite(f)) return freq;
+    const bands = r.bands && r.bands.length ? r.bands : [{ minimum: r.minimum, maximum: r.maximum }];
+    for (const b of bands) {
+        if (f >= b.minimum && f <= b.maximum) return f;   // already inside
+    }
+    // outside every band: snap to the edge of the closest one
+    let best = bands[0], bestD = Infinity;
+    for (const b of bands) {
+        const d = f < b.minimum ? b.minimum - f : f - b.maximum;
+        if (d < bestD) { bestD = d; best = b; }
+    }
+    return f < best.minimum ? best.minimum : best.maximum;
+}

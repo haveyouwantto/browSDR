@@ -1,5 +1,5 @@
 ﻿import { blocked } from './lock.js';
-import { S, MODES, bwPresets } from './state.js';
+import { S, MODES, bwPresets, clampToHwBand } from './state.js';
 import { $, store, formatSpan, parseFreq, fmtMHz } from './utils.js';
 import { getAudioPlayer, setOutputVolume, toggleAudioMse } from './audio.js';
 import { syncDecoderStream } from './decoder.js';
@@ -260,9 +260,19 @@ function setChip(text, cls, title) {
 }
 
 export function checkPresetRange() {
-    const key = S.hwFreqRange
-        ? S.hwFreqRange.minimum + '-' + S.hwFreqRange.maximum : '0-1e12';
-    if (key !== presetRangeKey) renderPresets();
+    const r = S.hwFreqRange;
+    const bands = r && r.bands && r.bands.length
+        ? r.bands
+        : (r ? [{ minimum: r.minimum, maximum: r.maximum }] : []);
+    const key = bands.length
+        ? bands.map((b) => b.minimum + '-' + b.maximum).join(',')
+        : '0-1e12';
+    if (key !== presetRangeKey) {
+        renderHwBands();
+        renderPresets();
+    } else {
+        renderHwBands();
+    }
 }
 
 export function onStatus(st) {
@@ -348,16 +358,16 @@ function toggleMute() {
 
 const QUICK_BANDS = [
     { label: 'MW 1 MHz', freq: 1000000, mode: 'AM', bw: 9000 },
+    { label: '80 m', freq: 3700000, mode: 'LSB', bw: 2700 },
     { label: '49 m', freq: 6000000, mode: 'AM', bw: 9000 },
+    { label: '40 m', freq: 7100000, mode: 'LSB', bw: 2700 },
     { label: '41 m', freq: 7300000, mode: 'AM', bw: 9000 },
     { label: '31 m', freq: 9650000, mode: 'AM', bw: 9000 },
     { label: '25 m', freq: 11850000, mode: 'AM', bw: 9000 },
-    { label: '19 m', freq: 15400000, mode: 'AM', bw: 9000 },
-    { label: '80 m', freq: 3700000, mode: 'LSB', bw: 2700 },
-    { label: '40 m', freq: 7100000, mode: 'LSB', bw: 2700 },
     { label: '20 m', freq: 14200000, mode: 'USB', bw: 2700 },
-    { label: '10 m', freq: 28400000, mode: 'USB', bw: 2700 },
+    { label: '19 m', freq: 15400000, mode: 'AM', bw: 9000 },
     { label: 'CB', freq: 27185000, mode: 'AM', bw: 9000 },
+    { label: '10 m', freq: 28400000, mode: 'USB', bw: 2700 },
     { label: 'FM', freq: 100000000, mode: 'WFM', bw: 180000 },
     { label: 'Air 121.5', freq: 121500000, mode: 'AM', bw: 9000 },
     { label: 'WX sat', freq: 137500000, mode: 'NFM', bw: 25000 },
@@ -366,14 +376,29 @@ const QUICK_BANDS = [
     { label: 'NOAA WX', freq: 162550000, mode: 'NFM', bw: 12500 },
     { label: '70 cm', freq: 433500000, mode: 'NFM', bw: 12500 },
     { label: 'PMR446', freq: 446006250, mode: 'NFM', bw: 12500 },
+    { label: '2.4 G', freq: 2437000000, mode: 'RAW', bw: 2000000 },
+    { label: '5 G', freq: 5180000000, mode: 'RAW', bw: 2000000 },
 ];
+
+// True when freq falls inside any band the hardware actually supports.
+// Devices with disjoint ranges (MT7921: 2.19-2.61 and 4.5-6.2 GHz) must not be
+// tested against a single min/max hull, or everything above 2.61 GHz is offered
+// even though the 2.61-4.5 GHz gap cannot be tuned.
+function freqInHwBands(freq) {
+    if (!S.hwFreqRange) return true;
+    const r = S.hwFreqRange;
+    const bands = r.bands && r.bands.length ? r.bands : [{ minimum: r.minimum, maximum: r.maximum }];
+    return bands.some((b) => freq >= b.minimum && freq <= b.maximum);
+}
 
 export function renderPresets() {
     const host = $('preset-list');
     if (!host) return;
-    const lo = S.hwFreqRange ? S.hwFreqRange.minimum : 0;
-    const hi = S.hwFreqRange ? S.hwFreqRange.maximum : 1e12;
-    presetRangeKey = lo + '-' + hi;
+    const r = S.hwFreqRange;
+    const bands = r && r.bands && r.bands.length
+        ? r.bands
+        : (r ? [{ minimum: r.minimum, maximum: r.maximum }] : []);
+    presetRangeKey = bands.map((b) => b.minimum + '-' + b.maximum).join(',');
     host.innerHTML = '';
     QUICK_BANDS.forEach((p) => {
         const b = document.createElement('button');
@@ -381,9 +406,27 @@ export function renderPresets() {
         b.className = 'chip-btn';
         b.textContent = p.label;
         b.title = `${fmtMHz(p.freq)} ${p.mode}`;
-        b.disabled = p.freq < lo || p.freq > hi;
+        b.disabled = !freqInHwBands(p.freq);
         b.addEventListener('click', () => tuneTo(p));
         host.appendChild(b);
+    });
+}
+
+// Show every usable band in the Hardware panel, so a second range such as the
+// 5 GHz one is visible instead of being hidden behind the first band's maximum.
+export function renderHwBands() {
+    const el = $('hw-bands');
+    if (!el) return;
+    const r = S.hwFreqRange;
+    if (!r) { el.textContent = '-'; return; }
+    const bands = r.bands && r.bands.length
+        ? r.bands
+        : [{ minimum: r.minimum, maximum: r.maximum }];
+    el.textContent = '';
+    bands.forEach((b) => {
+        const row = document.createElement('div');
+        row.textContent = `${fmtMHz(b.minimum)} \u2013 ${fmtMHz(b.maximum)}`;
+        el.appendChild(row);
     });
 }
 

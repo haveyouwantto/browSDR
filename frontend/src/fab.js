@@ -1,5 +1,5 @@
 import { blocked } from './lock.js';
-import { S, MODE_GROUPS, ADV_DECODERS, ADV_MODES, FAB_MODES, bwPresets } from './state.js';
+import { S, MODE_GROUPS, ADV_DECODERS, ADV_MODES, FAB_MODES, bwPresets, clampToHwBand } from './state.js';
 import { $, formatFreq, formatSpan, bwLabel } from './utils.js';
 import { scheduleControl, scheduleSavePrefs } from './api.js';
 import { applyStickyStepBand, requestRender, autoScaleFft } from './gestures.js';
@@ -170,9 +170,7 @@ export function setDemodFreq(freq) {
     if (blocked()) return;
     if (!isFinite(freq)) return;
     let f = Math.round(freq);
-    const lo = S.hwFreqRange ? S.hwFreqRange.minimum : 0;
-    const hi = S.hwFreqRange ? S.hwFreqRange.maximum : 999999999999;
-    f = Math.min(hi, Math.max(lo, f));
+    f = S.hwFreqRange ? clampToHwBand(f) : Math.max(0, f);
     if (f === Math.round(S.demodFreq)) return;
     const oldFreq = S.demodFreq;
     S.demodFreq = f;

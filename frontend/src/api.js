@@ -1,4 +1,4 @@
-import { S, bwPresets, PREFS_KEY, DEV_PREFS_KEY } from './state.js';
+import { S, bwPresets, PREFS_KEY, DEV_PREFS_KEY, clampToHwBand } from './state.js';
 import { $, getUi, formatSpan, readStorageJson, writeStorageJson } from './utils.js';
 
 const hooks = {
@@ -246,7 +246,7 @@ export function applyStatus(st) {
         deviceLabel.innerText = `${dev.driver || st.source || '?'} ${dev.hardware || ''} ${dev.stream_format ? '(' + dev.stream_format + ')' : ''}`.trim();
     }
 
-    const rates = (dev.sample_rates || []).filter(r => r >= 250e3 && r <= 20e6);
+    const rates = (dev.sample_rates || []);
     if (rates.length) {
         fillSelect(sampleRateSelect, rates, String(Math.round(st.sample_rate || S.sampleRate)),
             r => formatSpan(Number(r)));
@@ -264,9 +264,19 @@ export function applyStatus(st) {
     fillSelect(bandwidthSelect, bwValues, String(Math.round(st.bandwidth || 0)),
         b => (Number(b) === 0 ? 'Auto' : formatSpan(Number(b))));
 
-    const fr = (dev.frequency_range || [])[0];
-    if (fr && fr.maximum > fr.minimum) {
-        S.hwFreqRange = { minimum: fr.minimum, maximum: fr.maximum };
+    // Keep EVERY usable band: the MT7921 reports two disjoint ranges
+    // (2.19-2.61 GHz and 4.5-6.2 GHz) and clamping to ranges[0] alone made
+    // 5 GHz unreachable. `minimum`/`maximum` stay as the outer hull for
+    // callers that only need a coarse bound; `bands` drives exact clamping.
+    const frs = (dev.frequency_range || []).filter(r => r && r.maximum > r.minimum);
+    if (frs.length) {
+        S.hwFreqRange = {
+            minimum: Math.min(...frs.map(r => r.minimum)),
+            maximum: Math.max(...frs.map(r => r.maximum)),
+            bands: frs.map(r => ({ minimum: r.minimum, maximum: r.maximum })),
+        };
+    } else {
+        S.hwFreqRange = null;
     }
 
     if (ppmSlider) {
