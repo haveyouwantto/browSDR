@@ -1,5 +1,5 @@
 import { S } from './state.js';
-import { $ } from './utils.js';
+import { $, iconSvg } from './utils.js';
 import { updateControl, scheduleSavePrefs } from './api.js';
 import { updateBwOptions } from './gestures.js';
 import { updateDisplay } from './waterfall.js';
@@ -9,7 +9,7 @@ import {
 } from './audio_fft.js';
 import {
     WEBM_OPUS_MIME, registerRecorderHooks, shouldUseOpusMse,
-    setActiveMseCodec, isRecording, isRecordingRaw, setRecSampleRate,
+    setActiveMseCodec, getActiveMseCodec, isRecording, isRecordingRaw, setRecSampleRate,
     resetWebmInit, captureWebmInit, findMp3Sync, buildWavHeader,
     recFeedChunk, updateRecordingUi, startRecording, stopRecording, toggleRecording,
 } from './recorder.js';
@@ -221,7 +221,7 @@ export function updateBufferStatus(bufferLength, state = null) {
         ? '<span style="color: #94a3b8; font-size: 0.78em;">waiting</span>'
         : '';
     const bounds = jitterBounds(audioJitter);
-    const codecTag = S.activeAudioRaw ? 'PCM' : (activeMseCodec === 'opus' ? 'Opus' : 'MP3');
+    const codecTag = S.activeAudioRaw ? 'PCM' : (getActiveMseCodec() === 'opus' ? 'Opus' : 'MP3');
     bufferStatusElement.title = `${codecTag} · target ${Math.round(bounds.target * 1000)} ms · jitter ${Math.round(audioJitter.jitterSec * 1000)} ms`;
     bufferStatusElement.innerHTML = `
         <div style="display: flex; align-items: center; justify-content: flex-end; gap: 6px; line-height: 1.2;">

@@ -497,6 +497,9 @@ class SoapyRx:
         with self._lock:
             if self._stream is None:
                 return 0
+            # MTU is a hard limit, not a hint: HydraSDR answers a larger
+            # request with STREAM_ERROR (-12, "unexpected hardware or receiver
+            # state"), which the worker sees as a lost device. Keep the clamp.
             n = min(len(buffer) // 2, self._mtu)
             ptr = ctypes.cast(buffer.ctypes.data, ctypes.c_void_p)
             buffs = (ctypes.c_void_p * 1)(ptr)
