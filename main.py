@@ -101,6 +101,10 @@ def save_config(updates: dict, device_id: str | None = None) -> None:
     _write_config(config)
 
 
+def _backend_ready() -> bool:
+    return manager is not None or sdr_worker is not None
+
+
 def _resolve_worker(device_id: str | None = None,
                     session_id: str | None = None) -> SDRWorker | None:
     if manager is None:
@@ -110,6 +114,17 @@ def _resolve_worker(device_id: str | None = None,
     if session_id:
         return manager.worker_for(session_id) or manager.get_worker(None)
     return manager.get_worker(None)
+
+
+def _resolve_session(session_id: str) -> tuple[SDRWorker | None, object | None]:
+    """Return ``(worker, client)`` only when ``session_id`` currently exists."""
+    if manager is not None:
+        w = manager.worker_for(session_id)
+        return (w, w.clients.get(session_id)) if w is not None else (None, None)
+    if sdr_worker is not None:
+        c = sdr_worker.clients.get(session_id)
+        return (sdr_worker, c) if c is not None else (None, None)
+    return None, None
 
 
 def _status_payload(worker: SDRWorker) -> dict:
@@ -208,9 +223,11 @@ async def register(device_id: str | None = None) -> dict:
 
 @app.post("/control/{session_id}")
 async def control(session_id: str, request: Request):
-    worker = _resolve_worker(session_id=session_id)
-    if worker is None:
+    if not _backend_ready():
         return {"status": "error", "detail": "worker not ready"}
+    worker, client = _resolve_session(session_id)
+    if worker is None or client is None:
+        return JSONResponse({"status": "error", "detail": "unknown session"}, 404)
     try:
         data = await request.json()
     except ValueError:
@@ -227,17 +244,27 @@ async def control(session_id: str, request: Request):
     # "center_freq" retunes the *hardware*, the frontend sends view_center_freq
     # for the display and demod_freq for the channel.
     try:
-        if data or session_id not in worker.clients:
+        if data:
             worker.update_client(session_id, **data)
+        else:
+            client.touch()
     except (TypeError, ValueError) as exc:
         return JSONResponse({"status": "error", "detail": str(exc)}, 400)
     return {"status": "ok", "device_id": worker.device_id}
+
+
+@app.post("/unregister/{session_id}")
+@app.delete("/api/session/{session_id}")
+async def unregister(session_id: str) -> dict:
+    return {"status": "ok", "dropped": _forget_client(session_id)}
 
 
 @app.post("/api/session/{session_id}/device")
 async def api_switch_device(session_id: str, request: Request) -> JSONResponse:
     if manager is None:
         return JSONResponse({"status": "error", "detail": "worker not ready"}, 503)
+    if manager.worker_for(session_id) is None:
+        return JSONResponse({"status": "error", "detail": "unknown session"}, 404)
     try:
         data = await request.json()
     except ValueError:
@@ -352,11 +379,10 @@ def _session_payload(worker: SDRWorker, client) -> dict:
 
 @app.get("/api/session/{session_id}")
 async def api_session(session_id: str) -> JSONResponse:
-    worker = _resolve_worker(session_id=session_id)
-    if worker is None:
+    if not _backend_ready():
         return JSONResponse({"detail": "worker not ready"}, 503)
-    client = worker.clients.get(session_id)
-    if client is None:
+    worker, client = _resolve_session(session_id)
+    if worker is None or client is None:
         return JSONResponse({"detail": "unknown session"}, 404)
     return JSONResponse(_session_payload(worker, client))
 
@@ -430,11 +456,31 @@ async def api_settings(request: Request) -> JSONResponse:
 # ---------------------------------------------------------------------------
 
 
+STREAM_KEEPALIVE_SEC = 5.0
+_session_streams: dict[str, set[object]] = {}
+
+
+def _acquire_stream(session_id: str) -> object:
+    token = object()
+    _session_streams.setdefault(session_id, set()).add(token)
+    return token
+
+
+def _release_stream(session_id: str, token: object, *, drop_always: bool = False) -> None:
+    tokens = _session_streams.get(session_id)
+    if tokens is not None:
+        tokens.discard(token)
+        if not tokens:
+            _session_streams.pop(session_id, None)
+    if drop_always or not _session_streams.get(session_id):
+        _forget_client(session_id)
+
+
 def _frame(payload: bytes) -> bytes:
     return dsp.slip_frame(payload)
 
 
-async def _stream_guard(source):
+async def _stream_guard(source, on_close=None):
     """End a streaming response quietly when the server shuts down.
 
     uvicorn cancels stream tasks after ``--timeout-graceful-shutdown``; without
@@ -446,6 +492,18 @@ async def _stream_guard(source):
             yield chunk
     except asyncio.CancelledError:
         return
+    finally:
+        aclose = getattr(source, "aclose", None)
+        if aclose is not None:
+            try:
+                await aclose()
+            except BaseException:  # noqa: BLE001
+                pass
+        if on_close is not None:
+            try:
+                on_close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 async def fft_bin_stream(session_id: str):
@@ -464,23 +522,26 @@ async def _fft_bin_stream_body(session_id: str):
 
     last_total = -1
     last_dev = None
+    last_emit = time.monotonic()
     while True:
         started = time.monotonic()
-        worker = _resolve_worker(session_id=session_id)
-        if worker is None:
+        if not _backend_ready():
             await asyncio.sleep(0.1)
             continue
+        worker, client = _resolve_session(session_id)
+        if worker is None or client is None:
+            return
         if worker.device_id != last_dev:
             last_dev = worker.device_id
             last_total = -1
 
-        client = worker.clients.get(session_id)
-        fps = float(getattr(client, "fft_fps", FFT_FPS)) if client else FFT_FPS
+        fps = float(getattr(client, "fft_fps", FFT_FPS))
         period = 1.0 / max(1.0, min(60.0, fps))
 
         res = await worker.get_fft(session_id)
         if res and res.get("data") and worker.ring.total != last_total:
             last_total = worker.ring.total
+            last_emit = time.monotonic()
             header = struct.pack(
                 "<dddff",
                 float(res["hw_center"]),
@@ -496,15 +557,30 @@ async def _fft_bin_stream_body(session_id: str):
             flush = compressor.flush(zlib.Z_SYNC_FLUSH)
             if flush:
                 yield flush
+        elif started - last_emit >= STREAM_KEEPALIVE_SEC:
+            last_emit = started
+            # Empty SLIP frame (ignored by PacketParser) probes dead sockets
+            # even when FFT is disabled or the device is offline.
+            chunk = compressor.compress(_frame(b""))
+            flush = compressor.flush(zlib.Z_SYNC_FLUSH)
+            pkt = chunk + flush
+            if pkt:
+                yield pkt
 
         elapsed = time.monotonic() - started
         await asyncio.sleep(max(0.0, period - elapsed))
 
 
 @app.get("/stream/fft_bin/{session_id}")
-async def get_fft_bin_stream(session_id: str) -> StreamingResponse:
+async def get_fft_bin_stream(session_id: str) -> Response:
+    if _backend_ready() and _resolve_session(session_id) == (None, None):
+        return JSONResponse({"detail": "unknown session"}, 404)
+    token = _acquire_stream(session_id)
     return StreamingResponse(
-        _stream_guard(fft_bin_stream(session_id)),
+        _stream_guard(
+            fft_bin_stream(session_id),
+            on_close=lambda: _release_stream(session_id, token, drop_always=True),
+        ),
         media_type="application/octet-stream",
         headers={
             "Content-Encoding": "gzip",
@@ -516,8 +592,6 @@ async def get_fft_bin_stream(session_id: str) -> StreamingResponse:
 
 async def fft_stream(session_id: str):
     """Legacy SSE spectrum stream (base64 payload)."""
-    import base64
-
     try:
         async for chunk in _fft_stream_body(session_id):
             yield chunk
@@ -528,17 +602,20 @@ async def fft_stream(session_id: str):
 async def _fft_stream_body(session_id: str):
     import base64
 
+    last_emit = time.monotonic()
     while True:
         started = time.monotonic()
-        worker = _resolve_worker(session_id=session_id)
-        if worker is None:
+        if not _backend_ready():
             await asyncio.sleep(0.1)
             continue
-        client = worker.clients.get(session_id)
-        fps = float(getattr(client, "fft_fps", FFT_FPS)) if client else FFT_FPS
+        worker, client = _resolve_session(session_id)
+        if worker is None or client is None:
+            return
+        fps = float(getattr(client, "fft_fps", FFT_FPS))
         period = 1.0 / max(1.0, min(60.0, fps))
         res = await worker.get_fft(session_id)
         if res:
+            last_emit = time.monotonic()
             payload = {
                 "data": base64.b64encode(res["data"]).decode("utf-8"),
                 "center_freq": res["center_freq"],
@@ -549,31 +626,43 @@ async def _fft_stream_body(session_id: str):
                 "width": res.get("width", 1024),
             }
             yield f"data: {json.dumps(payload)}\n\n"
+        elif started - last_emit >= STREAM_KEEPALIVE_SEC:
+            last_emit = started
+            yield ": keepalive\n\n"
         elapsed = time.monotonic() - started
         await asyncio.sleep(max(0.0, period - elapsed))
 
 
 @app.get("/stream/fft/{session_id}")
-async def get_fft_stream(session_id: str) -> StreamingResponse:
+async def get_fft_stream(session_id: str) -> Response:
+    if _backend_ready() and _resolve_session(session_id) == (None, None):
+        return JSONResponse({"detail": "unknown session"}, 404)
+    token = _acquire_stream(session_id)
     return StreamingResponse(
-        _stream_guard(fft_stream(session_id)), media_type="text/event-stream"
+        _stream_guard(
+            fft_stream(session_id),
+            on_close=lambda: _release_stream(session_id, token, drop_always=True),
+        ),
+        media_type="text/event-stream",
     )
 
 
-def _forget_client(session_id: str) -> None:
+def _forget_client(session_id: str) -> bool:
     """Drop a session as soon as its stream ends.
 
     The browser closing a tab only closes the TCP connection; the Client object
     and its DSP keep running until the idle sweep notices, which used to take
     15 minutes. Ending the stream is the one reliable signal we get.
     """
-    worker = _resolve_worker(session_id=session_id)
-    if worker is None:
-        return
+    _session_streams.pop(session_id, None)
     try:
-        worker.drop_client(session_id)
+        if manager is not None:
+            return manager.drop_client(session_id)
+        if sdr_worker is not None:
+            return sdr_worker.drop_client(session_id)
     except Exception:  # noqa: BLE001 - cleanup must never break the response
         pass
+    return False
 
 
 def _state_fingerprint(st: dict, sess: dict) -> str:
@@ -591,7 +680,7 @@ def _state_fingerprint(st: dict, sess: dict) -> str:
 
 async def events_stream(session_id: str):
     """Push status + session changes over SSE instead of client polling."""
-    while manager is None and sdr_worker is None:
+    while not _backend_ready():
         await asyncio.sleep(0.1)
 
     hub = manager if manager is not None else sdr_worker
@@ -601,20 +690,11 @@ async def events_stream(session_id: str):
     last_fp: str | None = None
     try:
         while True:
-            if manager is not None:
-                worker = manager.worker_for(session_id)
-            else:
-                worker = (
-                    sdr_worker
-                    if (sdr_worker is not None and session_id in sdr_worker.clients)
-                    else None
-                )
-            client = worker.clients.get(session_id) if worker is not None else None
+            worker, client = _resolve_session(session_id)
             if worker is None or client is None:
                 yield 'event: reset\ndata: {"reason":"unknown_session"}\n\n'
                 return
 
-            client.touch()
             ev.clear()
             st = _status_payload(worker)
             sess = _session_payload(worker, client)
@@ -625,21 +705,26 @@ async def events_stream(session_id: str):
                     {"status": st, "session": sess}, separators=(",", ":")
                 )
                 yield f"event: state\ndata: {payload}\n\n"
+            client.touch()
 
             try:
-                await asyncio.wait_for(ev.wait(), timeout=15.0)
+                await asyncio.wait_for(ev.wait(), timeout=STREAM_KEEPALIVE_SEC)
                 await asyncio.sleep(0.03)
             except asyncio.TimeoutError:
-                client.touch()
                 yield ": keepalive\n\n"
+                client.touch()
     finally:
         hub.unsubscribe_state(token)
 
 
 @app.get("/stream/events/{session_id}")
 async def get_events_stream(session_id: str) -> StreamingResponse:
+    token = _acquire_stream(session_id)
     return StreamingResponse(
-        _stream_guard(events_stream(session_id)),
+        _stream_guard(
+            events_stream(session_id),
+            on_close=lambda: _release_stream(session_id, token, drop_always=False),
+        ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )
@@ -668,8 +753,7 @@ async def decoder_stream(session_id: str):
     last_emit = time.monotonic()
     try:
         while True:
-            worker = _resolve_worker(session_id=session_id)
-            client = worker.clients.get(session_id) if worker is not None else None
+            worker, client = _resolve_session(session_id)
             if worker is None or client is None:
                 pkt = send(_frame(b"\x03"))
                 if pkt:
@@ -731,7 +815,9 @@ async def decoder_stream(session_id: str):
 
 
 @app.get("/stream/decoder/{session_id}")
-async def get_decoder_stream(session_id: str) -> StreamingResponse:
+async def get_decoder_stream(session_id: str) -> Response:
+    if _backend_ready() and _resolve_session(session_id) == (None, None):
+        return JSONResponse({"detail": "unknown session"}, 404)
     return StreamingResponse(
         _stream_guard(decoder_stream(session_id)),
         media_type="application/octet-stream",
@@ -745,9 +831,11 @@ async def get_decoder_stream(session_id: str) -> StreamingResponse:
 
 @app.get("/api/decoder/{session_id}")
 async def api_decoder(session_id: str) -> JSONResponse:
-    worker = _resolve_worker(session_id=session_id)
-    if worker is None:
+    if not _backend_ready():
         return JSONResponse({"detail": "worker not ready"}, 503)
+    worker, _client = _resolve_session(session_id)
+    if worker is None:
+        return JSONResponse({"detail": "unknown session"}, 404)
     snap = worker.get_decoder_status(session_id, enable_ttl=2.0)
     if snap is None:
         return JSONResponse({"detail": "unknown session"}, 404)
@@ -826,18 +914,18 @@ def _wav_stream_header(sample_rate: int, channels: int = 2) -> bytes:
 
 
 def _session_output_rate(session_id: str) -> int:
-    worker = _resolve_worker(session_id=session_id)
-    if worker is not None:
-        client = worker.clients.get(session_id)
-        if client is not None:
-            return dsp.Demodulator.output_rate(
-                client.demod_mode, client.demod_bw, worker.sample_rate
-            )
+    worker, client = _resolve_session(session_id)
+    if worker is not None and client is not None:
+        return dsp.Demodulator.output_rate(
+            client.demod_mode, client.demod_bw, worker.sample_rate
+        )
     return dsp.AUDIO_FS
 
 
 @app.get("/audio/{session_id}.mp3")
-async def audio_mp3_view(session_id: str) -> StreamingResponse:
+async def audio_mp3_view(session_id: str) -> Response:
+    if _backend_ready() and _resolve_session(session_id) == (None, None):
+        return JSONResponse({"detail": "unknown session"}, 404)
     return StreamingResponse(
         _stream_guard(mp3_generator(session_id)),
         media_type="audio/mpeg",
@@ -847,6 +935,8 @@ async def audio_mp3_view(session_id: str) -> StreamingResponse:
 
 @app.get("/audio/{session_id}.webm")
 async def audio_webm_view(session_id: str) -> Response:
+    if _backend_ready() and _resolve_session(session_id) == (None, None):
+        return JSONResponse({"detail": "unknown session"}, 404)
     if not opus_webm.available():
         return Response(status_code=501, content=b"opus encoder unavailable")
     return StreamingResponse(
@@ -857,8 +947,10 @@ async def audio_webm_view(session_id: str) -> Response:
 
 
 @app.get("/audio/{session_id}.pcm")
-async def audio_pcm_view(session_id: str) -> StreamingResponse:
+async def audio_pcm_view(session_id: str) -> Response:
     """Lossless raw stereo s16le stream (I=L, Q=R in RAW mode)."""
+    if _backend_ready() and _resolve_session(session_id) == (None, None):
+        return JSONResponse({"detail": "unknown session"}, 404)
     rate = _session_output_rate(session_id)
     return StreamingResponse(
         _stream_guard(pcm_generator(session_id, wav_header=False)),
@@ -873,8 +965,10 @@ async def audio_pcm_view(session_id: str) -> StreamingResponse:
 
 
 @app.get("/audio/{session_id}.wav")
-async def audio_wav_view(session_id: str) -> StreamingResponse:
+async def audio_wav_view(session_id: str) -> Response:
     """Lossless streaming s16le WAV (stereo, I=L, Q=R in RAW)."""
+    if _backend_ready() and _resolve_session(session_id) == (None, None):
+        return JSONResponse({"detail": "unknown session"}, 404)
     rate = _session_output_rate(session_id)
     return StreamingResponse(
         _stream_guard(pcm_generator(session_id, wav_header=True)),
@@ -894,18 +988,20 @@ async def pcm_generator(session_id: str, wav_header: bool = False):
     snapped_dev: str | None = None
     try:
         while True:
-            worker = _resolve_worker(session_id=session_id)
-            if worker is None:
+            if not _backend_ready():
                 await asyncio.sleep(0.1)
                 continue
+            worker, client = _resolve_session(session_id)
+            if worker is None or client is None:
+                return
             if snapped_dev != worker.device_id:
                 snapped_dev = worker.device_id
                 worker.snap_audio_live(session_id)
 
             res = await worker.demodulate_audio(session_id)
             if not res:
-                known = session_id in worker.clients
-                await asyncio.sleep(0.005 if known else 0.25)
+                streaming = (time.time() - worker.last_sample_time) < 1.0
+                await asyncio.sleep(0.005 if streaming else 0.05)
                 continue
 
             samples, _agc, audio_fs = res
@@ -939,19 +1035,20 @@ async def mp3_generator(session_id: str):
 
     try:
         while True:
-            worker = _resolve_worker(session_id=session_id)
-            if worker is None:
+            if not _backend_ready():
                 await asyncio.sleep(0.1)
                 continue
+            worker, client = _resolve_session(session_id)
+            if worker is None or client is None:
+                return
             if snapped_dev != worker.device_id:
                 snapped_dev = worker.device_id
                 worker.snap_audio_live(session_id)
 
             res = await worker.demodulate_audio(session_id)
             if not res:
-                # unknown session: do not spin; known session: wait for samples
-                known = session_id in worker.clients
-                await asyncio.sleep(0.005 if known else 0.25)
+                streaming = (time.time() - worker.last_sample_time) < 1.0
+                await asyncio.sleep(0.005 if streaming else 0.05)
                 continue
 
             samples, _agc, audio_fs = res
@@ -992,18 +1089,20 @@ async def webm_opus_generator(session_id: str):
 
     try:
         while True:
-            worker = _resolve_worker(session_id=session_id)
-            if worker is None:
+            if not _backend_ready():
                 await asyncio.sleep(0.1)
                 continue
+            worker, client = _resolve_session(session_id)
+            if worker is None or client is None:
+                return
             if snapped_dev != worker.device_id:
                 snapped_dev = worker.device_id
                 worker.snap_audio_live(session_id)
 
             res = await worker.demodulate_audio(session_id)
             if not res:
-                known = session_id in worker.clients
-                await asyncio.sleep(0.005 if known else 0.25)
+                streaming = (time.time() - worker.last_sample_time) < 1.0
+                await asyncio.sleep(0.005 if streaming else 0.05)
                 continue
 
             samples, _agc, audio_fs = res

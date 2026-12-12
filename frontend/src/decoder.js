@@ -254,6 +254,10 @@ export async function startDecoderStream() {
                 `/stream/decoder/${encodeURIComponent(S.sessionId)}`,
                 ac ? { signal: ac.signal } : undefined
             );
+            if (response.status === 404) {
+                stopDecoderStream();
+                return;
+            }
             if (!response.ok || !response.body) throw new Error(`decoder stream ${response.status}`);
             const reader = response.body.getReader();
             const parser = new PacketParser(handleDecoderPacket);

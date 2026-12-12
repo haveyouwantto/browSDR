@@ -39,6 +39,8 @@ from dsp import (
 #: upper bound for one FFT frame (samples pulled out of the ring buffer)
 # How long an unread client may keep its DSP running before we skip it.
 IDLE_DSP_GRACE = 3.0
+#: how long a completely quiet session survives before the idle sweep drops it
+IDLE_CLIENT_MAX_AGE = 30.0
 MAX_FFT_INPUT = 1 << 21
 #: audio block size in seconds (also the input burst per audio request)
 AUDIO_BLOCK_SECONDS = 0.04
@@ -449,8 +451,15 @@ class Client:
         self.audio_ptr = 0
         self.last_seen = time.time()
         self.audio_fs = AUDIO_FS
+        self.closed = False
 
     _MODES = MODES
+
+    def close(self) -> None:
+        self.closed = True
+        with self.lock:
+            self.demod.close()
+            self._denoiser = None
 
     @property
     def denoiser(self) -> WienerDenoiser:
@@ -573,6 +582,7 @@ class SDRWorker:
         self._state_waiters: Set[Tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
         self._waiters_lock = threading.Lock()
         self._on_state_change: Optional[Callable[[], None]] = None
+        self._on_client_drop: Optional[Callable[[str], None]] = None
 
         # automatic hardware recentring (filter vs analog bandwidth)
         self.auto_retune = bool(self.config.get("auto_retune", True))
@@ -730,6 +740,14 @@ class SDRWorker:
                 await task
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
+        for sid, client in list(self.clients.items()):
+            self.clients.pop(sid, None)
+            self._retire_client(client)
+            if self._on_client_drop is not None:
+                try:
+                    self._on_client_drop(sid)
+                except Exception:  # noqa: BLE001
+                    pass
         await self.stop()
 
     async def restart(self, config: Optional[Dict[str, object]] = None) -> bool:
@@ -769,7 +787,7 @@ class SDRWorker:
                 await asyncio.sleep(0.5)
                 now = time.monotonic()
                 if now >= self._next_gc:
-                    self._next_gc = now + 30.0
+                    self._next_gc = now + 10.0
                     self.drop_idle_clients()
                 if self._busy or self._closing:
                     continue
@@ -897,11 +915,28 @@ class SDRWorker:
                 self.notify_state()
 
     # -- clients ----------------------------------------------------------
+    def _retire_client(self, client: Client) -> None:
+        client.closed = True
+        if client.lock.acquire(blocking=False):
+            try:
+                client.demod.close()
+                client._denoiser = None
+            finally:
+                client.lock.release()
+            return
+        try:
+            self._executor.submit(client.close)
+        except RuntimeError:
+            client.close()
+
     def _rebind_client(self, client: Client) -> None:
-        client.demod = Demodulator(self.sample_rate)
-        client.spectrum = SpectrumAnalyzer(self.sample_rate)
-        client.reset_denoiser()
-        client.audio_ptr = self.ring.total
+        with client.lock:
+            old_demod = client.demod
+            client.demod = Demodulator(self.sample_rate)
+            client.spectrum = SpectrumAnalyzer(self.sample_rate)
+            client.reset_denoiser()
+            client.audio_ptr = self.ring.total
+            old_demod.close()
 
     def update_client(self, session_id: str, /, **kwargs) -> Client:
         client = self.clients.get(session_id)
@@ -1138,19 +1173,17 @@ class SDRWorker:
     # -- DSP entry points (called from the event loop) --------------------
     async def get_fft(self, session_id: str) -> Optional[Dict[str, object]]:
         client = self.clients.get(session_id)
-        if client is None:
+        if client is None or client.closed or not client.fft_enabled or self.ring.total < 16:
             return None
         client.touch()
         client.poll_seen = time.time()
-        if not client.fft_enabled:
-            return None
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._fft_executor, self._compute_fft, client)
 
     def _compute_fft(self, client: Client) -> Optional[Dict[str, object]]:
         # A client nobody is reading from must not keep costing an FFT per
         # frame: the browser may have closed the tab, or stopped scrolling.
-        if time.time() - getattr(client, "poll_seen", 0.0) > IDLE_DSP_GRACE:
+        if client.closed or time.time() - getattr(client, "poll_seen", 0.0) > IDLE_DSP_GRACE:
             return None
         width = int(max(64, min(client.canvas_width, 8192)))
         zoom = max(1.0, float(client.zoom))
@@ -1159,6 +1192,8 @@ class SDRWorker:
         f_offset = float(client.view_center_freq) - self.center_freq
         try:
             with client.fft_lock:
+                if client.closed:
+                    return None
                 db, span = client.spectrum.compute_from_ring(
                     self.ring, width, zoom, f_offset, MAX_FFT_INPUT
                 )
@@ -1182,13 +1217,13 @@ class SDRWorker:
         self, session_id: str
     ) -> Optional[Tuple[np.ndarray, float, int]]:
         client = self.clients.get(session_id)
-        if client is None:
+        if client is None or client.closed:
             return None
-        client.touch()
         n_in = max(1024, int(self.sample_rate * AUDIO_BLOCK_SECONDS))
         avail = self.ring.total - client.audio_ptr
         if 0 <= avail < n_in:
             return None
+        client.touch()
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._executor, self._compute_audio, client)
 
@@ -1200,6 +1235,8 @@ class SDRWorker:
     def _compute_audio(
         self, client: Client
     ) -> Optional[Tuple[np.ndarray, float, int]]:
+        if client.closed:
+            return None
         n_in = max(1024, int(self.sample_rate * AUDIO_BLOCK_SECONDS))
         lag_limit = min(int(self.sample_rate * MAX_AUDIO_LAG_SECONDS), int(self.ring.cap * 0.8))
 
@@ -1217,6 +1254,8 @@ class SDRWorker:
 
         try:
             with client.lock:
+                if client.closed:
+                    return None
                 rebuilt = client.demod.configure(
                     client.demod_mode,
                     float(client.demod_bw),
@@ -1246,9 +1285,8 @@ class SDRWorker:
         self, session_id: str, enable_ttl: float = 2.0
     ) -> Optional[Dict[str, object]]:
         client = self.clients.get(session_id)
-        if client is None:
+        if client is None or client.closed:
             return None
-        client.touch()
         if enable_ttl > 0:
             client.demod.enable_diagnostics(enable_ttl)
         return client.demod.diagnostics(
@@ -1265,12 +1303,19 @@ class SDRWorker:
 
     def drop_client(self, session_id: str) -> bool:
         """Forget one session now. Called when its SSE/FFT stream ends."""
-        if self.clients.pop(session_id, None) is None:
+        client = self.clients.pop(session_id, None)
+        if client is None:
             return False
+        self._retire_client(client)
+        if self._on_client_drop is not None:
+            try:
+                self._on_client_drop(session_id)
+            except Exception:  # noqa: BLE001
+                pass
         self.notify_state()
         return True
 
-    def drop_idle_clients(self, max_age: float = 30.0) -> int:
+    def drop_idle_clients(self, max_age: float = IDLE_CLIENT_MAX_AGE) -> int:
         """Forget sessions that have not talked to the server for a while.
 
         A closed browser tab leaves its Client behind: the SSE stream ends, but
@@ -1279,9 +1324,16 @@ class SDRWorker:
         number of tabs ever opened. The keep-alive is 5 s, so 30 s is generous.
         """
         cutoff = time.time() - max_age
-        stale = [sid for sid, c in self.clients.items() if c.last_seen < cutoff]
+        stale = [sid for sid, c in list(self.clients.items()) if c.last_seen < cutoff]
         for sid in stale:
-            del self.clients[sid]
+            client = self.clients.pop(sid, None)
+            if client is not None:
+                self._retire_client(client)
+            if self._on_client_drop is not None:
+                try:
+                    self._on_client_drop(sid)
+                except Exception:  # noqa: BLE001
+                    pass
         if stale:
             self.notify_state()
         return len(stale)
@@ -1323,6 +1375,7 @@ class WorkerManager:
                 )
                 w = SDRWorker(merged, device_id=dev_id, name=name)
                 w._on_state_change = self.notify_state
+                w._on_client_drop = self._forget_session_mapping
                 self.workers[dev_id] = w
         if not self.workers:
             name = str(
@@ -1333,6 +1386,7 @@ class WorkerManager:
             dev_id = str(self.config.get("device_id") or "default")
             w = SDRWorker(shared, device_id=dev_id, name=name)
             w._on_state_change = self.notify_state
+            w._on_client_drop = self._forget_session_mapping
             self.workers[dev_id] = w
 
         req_default = str(self.config.get("default_device") or "")
@@ -1395,6 +1449,21 @@ class WorkerManager:
                 return w
         return None
 
+    def _forget_session_mapping(self, session_id: str) -> None:
+        self.session_device.pop(session_id, None)
+
+    def drop_client(self, session_id: str) -> bool:
+        """Drop a session from whichever worker owns it and clean routing."""
+        dev_id = self.session_device.pop(session_id, None)
+        if dev_id and dev_id in self.workers:
+            if self.workers[dev_id].drop_client(session_id):
+                return True
+        dropped = False
+        for w in self.workers.values():
+            if w.drop_client(session_id):
+                dropped = True
+        return dropped
+
     def register(self, session_id: str, device_id: Optional[str] = None) -> Tuple[SDRWorker, Client]:
         w = self.get_worker(device_id)
         self.session_device[session_id] = w.device_id
@@ -1423,6 +1492,7 @@ class WorkerManager:
                     "demod_mode": old_client.demod_mode,
                     "demod_bw": old_client.demod_bw,
                 }
+                old_w._retire_client(old_client)
 
         self.session_device[session_id] = new_w.device_id
         prefs["view_center_freq"] = new_w.center_freq
@@ -1467,6 +1537,7 @@ class WorkerManager:
         name = str(cfg.get("name") or cfg.get("soapy_device") or dev_id)
         w = SDRWorker(merged, device_id=dev_id, name=name)
         w._on_state_change = self.notify_state
+        w._on_client_drop = self._forget_session_mapping
         self.workers[dev_id] = w
         await w.start()
         w.start_supervisor()
@@ -1486,7 +1557,7 @@ class WorkerManager:
         await w.shutdown()
         self.notify_state()
 
-    def drop_idle_clients(self, max_age: float = 900.0) -> int:
+    def drop_idle_clients(self, max_age: float = IDLE_CLIENT_MAX_AGE) -> int:
         removed = 0
         for w in self.workers.values():
             removed += w.drop_idle_clients(max_age)

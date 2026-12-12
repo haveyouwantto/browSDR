@@ -144,6 +144,10 @@ class BaseDecoder(ABC):
         if self.resampler is not None:
             self.resampler.reset()
 
+    def close(self) -> None:
+        """Release any external/native resources held by the decoder."""
+        self._spec_windows.clear()
+
     @property
     def pilot_amp(self) -> float:
         return 0.0

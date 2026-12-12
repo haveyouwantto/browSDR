@@ -121,6 +121,20 @@ class DRMDecoder(BaseDecoder):
         if self.dump.enabled:
             self.dump.mark("reset")
 
+    def close(self) -> None:
+        if self.audio is not None:
+            try:
+                self.audio.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self.audio = None
+        if self.dump is not None:
+            try:
+                self.dump.close()
+            except Exception:  # noqa: BLE001
+                pass
+        super().close()
+
     def process(
         self, y: np.ndarray, capture_diag: bool = False
     ) -> Tuple[np.ndarray, Optional[List[Dict[str, object]]]]:

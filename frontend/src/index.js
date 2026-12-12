@@ -1,11 +1,12 @@
 import './style.css';
 import {
     registerApiHooks, initApiBindings, flushSavePrefs, restoreGlobalPrefs,
-    restoreDevicePrefs, applyStatus, register, updateControl,
+    restoreDevicePrefs, applyStatus, register, reRegisterSession, updateControl,
+    teardownSession, resumeSession,
 } from './api.js';
 import {
     registerWaterfallHooks, initWaterfallBindings, updateDisplay, resizeCanvas,
-    startFFTStream, resetWaterfallOnDeviceSwitch, viewMapping, historyTransform,
+    startFFTStream, stopFFTStream, resetWaterfallOnDeviceSwitch, viewMapping, historyTransform,
     smoothSpectrum, handleFFTPacket,
 } from './waterfall.js';
 import {
@@ -20,7 +21,7 @@ import {
     stopRecording, recFeedChunk, createJitterTracker, jitterRecord, jitterBounds,
 } from './audio.js';
 import {
-    registerDecoderHooks, initDecoderBindings, syncDecoderStream,
+    registerDecoderHooks, initDecoderBindings, syncDecoderStream, stopDecoderStream,
     updateDecoderModeTag, handleDecoderPacket, openDecoderPanel,
     isDecoderStreamActive,
 } from './decoder.js';
@@ -38,8 +39,10 @@ registerApiHooks({
     stopAudioMSE,
     startAudioMSE,
     startFFTStream,
+    stopFFTStream,
     resizeCanvas,
     syncDecoderStream,
+    stopDecoderStream,
     updateDecoderModeTag,
     updateDenoiseUi,
     updateBwOptions,
@@ -58,6 +61,7 @@ registerWaterfallHooks({
     setDemodFreq,
     snapTuneFreq,
     applyStickyStepBand,
+    reRegisterSession,
 });
 
 registerGestureHooks({
@@ -78,6 +82,10 @@ buildDial();
 restoreGlobalPrefs();
 if (typeof window !== 'undefined' && window.addEventListener) {
     window.addEventListener('beforeunload', flushSavePrefs);
+    window.addEventListener('pagehide', teardownSession);
+    window.addEventListener('pageshow', (e) => {
+        if (e && e.persisted) resumeSession();
+    });
 }
 applyStickyStep(true);
 setAudioUi();

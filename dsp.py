@@ -363,7 +363,13 @@ class Demodulator:
             channel_lpf=self.channel_lpf,
             stereo_enabled=self._stereo_enabled,
         )
+        old_dec = getattr(self, "decoder", None)
         self.decoder = create_decoder(ctx)
+        if old_dec is not None and old_dec is not self.decoder:
+            try:
+                old_dec.close()
+            except Exception:  # noqa: BLE001
+                pass
 
         with self._diag_lock:
             self._diag_payload = None
@@ -371,6 +377,17 @@ class Demodulator:
     def reset(self) -> None:
         self._key = None
         self._build(self.mode, self.bw, self.f_offset)
+
+    def close(self) -> None:
+        self.disable_diagnostics()
+        dec = getattr(self, "decoder", None)
+        if dec is not None:
+            try:
+                dec.close()
+            except Exception:  # noqa: BLE001
+                pass
+        with self._diag_lock:
+            self._diag_payload = None
 
     # -- main entry point -------------------------------------------------
     def process(self, x: np.ndarray) -> np.ndarray:

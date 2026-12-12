@@ -26,6 +26,7 @@ let bufferQueue = [];
 let bufferStatusElement = null;
 let audioObjectUrl = null;
 let audioReader = null;
+let audioAbort = null;
 let audioStopped = false;
 let audioStreamGen = 0;
 let audioBuffering = false;
@@ -317,10 +318,19 @@ async function startAudioPCM(gen) {
         return;
     }
 
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    audioAbort = ac;
     try {
-        const response = await fetch(`/audio/${S.sessionId}.pcm`);
+        const response = await fetch(`/audio/${encodeURIComponent(S.sessionId)}.pcm`, ac ? { signal: ac.signal } : undefined);
+        if (response.status === 404) {
+            stopAudioMSE();
+            return;
+        }
         if (!response.ok || !response.body) throw new Error(`PCM stream ${response.status}`);
-        if (audioStopped || gen !== audioStreamGen) return;
+        if (audioStopped || gen !== audioStreamGen) {
+            try { response.body.cancel(); } catch (e) { /* ignore */ }
+            return;
+        }
 
         const streamRate = Math.max(8000, Number(response.headers.get('X-Audio-Sample-Rate')) || 48000);
         const fmt = (response.headers.get('X-Audio-Format') || 's16le').toLowerCase();
@@ -452,7 +462,9 @@ async function startAudioPCM(gen) {
             }
         }
     } catch (e) {
-        if (!audioStopped) console.error('PCM fetch error:', e);
+        if (!audioStopped && !(e && e.name === 'AbortError')) console.error('PCM fetch error:', e);
+    } finally {
+        if (audioAbort === ac) audioAbort = null;
     }
 }
 
@@ -528,17 +540,26 @@ export async function startAudioMSE() {
             if (gen === audioStreamGen) pumpSourceBuffer();
         });
 
+        const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        audioAbort = ac;
         try {
-            const url = useOpus ? `/audio/${S.sessionId}.webm` : `/audio/${S.sessionId}.mp3`;
-            const response = await fetch(url);
+            const url = useOpus ? `/audio/${encodeURIComponent(S.sessionId)}.webm` : `/audio/${encodeURIComponent(S.sessionId)}.mp3`;
+            const response = await fetch(url, ac ? { signal: ac.signal } : undefined);
             if (useOpus && response.status === 501) {
                 if (S.status) S.status.audio_codecs = ['mp3'];
                 stopAudioMSE();
                 startAudioMSE();
                 return;
             }
+            if (response.status === 404) {
+                stopAudioMSE();
+                return;
+            }
             if (!response.ok || !response.body) throw new Error(`Audio stream ${response.status}`);
-            if (audioStopped || gen !== audioStreamGen) return;
+            if (audioStopped || gen !== audioStreamGen) {
+                try { response.body.cancel(); } catch (e) { /* ignore */ }
+                return;
+            }
             const reader = response.body.getReader();
             audioReader = reader;
             for (; ;) {
@@ -561,7 +582,11 @@ export async function startAudioMSE() {
                 mediaSource.endOfStream();
             }
         } catch (e) {
-            if (!audioStopped && gen === audioStreamGen) console.error('MSE fetch error:', e);
+            if (!audioStopped && gen === audioStreamGen && !(e && e.name === 'AbortError')) {
+                console.error('MSE fetch error:', e);
+            }
+        } finally {
+            if (audioAbort === ac) audioAbort = null;
         }
     });
 
@@ -581,18 +606,28 @@ export function stopAudioMSE() {
     S.activeAudioRaw = false;
     setAudioUi();
 
+    if (audioAbort) {
+        try { audioAbort.abort(); } catch (e) { /* ignore */ }
+        audioAbort = null;
+    }
     if (audioReader) {
         try { audioReader.cancel(); } catch (e) { /* already closed */ }
         audioReader = null;
     }
     if (pcmSources.length) {
-        pcmSources.forEach((s) => { try { s.stop(); } catch (e) { /* ignore */ } });
+        pcmSources.forEach((s) => {
+            try { s.stop(); } catch (e) { /* ignore */ }
+            try { s.disconnect(); } catch (e) { /* ignore */ }
+        });
         pcmSources = [];
     }
-    if (pcmCtx) {
-        try { pcmCtx.close(); } catch (e) { /* ignore */ }
-        pcmCtx = null;
+    if (pcmGain) {
+        try { pcmGain.disconnect(); } catch (e) { /* ignore */ }
         pcmGain = null;
+    }
+    if (pcmCtx) {
+        try { pcmCtx.close().catch(() => {}); } catch (e) { /* ignore */ }
+        pcmCtx = null;
         setPcmAnalyser(null);
         pcmNextTime = 0;
     }

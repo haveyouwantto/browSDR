@@ -8,8 +8,10 @@ const hooks = {
     stopAudioMSE: null,
     startAudioMSE: null,
     startFFTStream: null,
+    stopFFTStream: null,
     resizeCanvas: null,
     syncDecoderStream: null,
+    stopDecoderStream: null,
     updateDecoderModeTag: null,
     updateDenoiseUi: null,
     updateBwOptions: null,
@@ -36,18 +38,27 @@ export async function api(path, options) {
     return res.json();
 }
 
+let pageUnloading = false;
+
 export function updateControl(params) {
-    if (!S.sessionId) return Promise.resolve();
-    return fetch(`/control/${S.sessionId}`, {
+    if (!S.sessionId || pageUnloading) return Promise.resolve();
+    const sid = S.sessionId;
+    return fetch(`/control/${encodeURIComponent(sid)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params),
+    }).then((res) => {
+        if (res.status === 404 && S.sessionId === sid && !pageUnloading && !reRegistering) {
+            reRegisterSession();
+        }
+        return res;
     }).catch(e => console.error('control failed', e));
 }
 
 let pendingParams = {};
 let controlTimer = null;
 export function scheduleControl(params) {
+    if (pageUnloading) return;
     Object.assign(pendingParams, params);
     if (controlTimer !== null) return;
     controlTimer = setTimeout(() => {
@@ -478,7 +489,7 @@ export function applySessionUpdate(s) {
 }
 
 export async function reRegisterSession() {
-    if (reRegistering) return;
+    if (reRegistering || pageUnloading) return;
     reRegistering = true;
     const demodModeSelect = $('demod-mode');
     const spectrumCanvas = $('spectrum-canvas');
@@ -526,8 +537,7 @@ export async function reRegisterSession() {
     }
 }
 
-export function startEventStream() {
-    if (!S.sessionId || typeof EventSource === 'undefined') return;
+export function stopEventStream() {
     if (eventsRetryTimer) {
         clearTimeout(eventsRetryTimer);
         eventsRetryTimer = null;
@@ -536,6 +546,41 @@ export function startEventStream() {
         try { eventsSource.close(); } catch (e) { /* ignore */ }
         eventsSource = null;
     }
+}
+
+export function teardownSession() {
+    pageUnloading = true;
+    flushSavePrefs();
+    if (controlTimer !== null) {
+        clearTimeout(controlTimer);
+        controlTimer = null;
+    }
+    pendingParams = {};
+    stopEventStream();
+    if (hooks.stopFFTStream) hooks.stopFFTStream();
+    if (hooks.stopDecoderStream) hooks.stopDecoderStream();
+    if (hooks.stopAudioMSE) hooks.stopAudioMSE();
+    const sid = S.sessionId;
+    S.sessionId = null;
+    if (!sid) return;
+    const url = `/unregister/${encodeURIComponent(sid)}`;
+    let sent = false;
+    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        try { sent = navigator.sendBeacon(url, ''); } catch (e) { /* ignore */ }
+    }
+    if (!sent && typeof fetch === 'function') {
+        try { fetch(url, { method: 'POST', keepalive: true }).catch(() => {}); } catch (e) { /* ignore */ }
+    }
+}
+
+export function resumeSession() {
+    pageUnloading = false;
+    if (!S.sessionId && !reRegistering) reRegisterSession();
+}
+
+export function startEventStream() {
+    if (!S.sessionId || pageUnloading || typeof EventSource === 'undefined') return;
+    stopEventStream();
     const es = new EventSource(`/stream/events/${encodeURIComponent(S.sessionId)}`);
     eventsSource = es;
 
@@ -563,7 +608,7 @@ export function startEventStream() {
         if (ui && ui.onStatus) ui.onStatus(null);
         if (es.readyState === EventSource.CLOSED) {
             eventsSource = null;
-            if (!eventsRetryTimer) {
+            if (!eventsRetryTimer && !pageUnloading) {
                 eventsRetryTimer = setTimeout(() => {
                     eventsRetryTimer = null;
                     startEventStream();
@@ -574,6 +619,7 @@ export function startEventStream() {
 }
 
 export async function register() {
+    pageUnloading = false;
     const saved = readStorageJson(PREFS_KEY, {});
     const qs = saved && saved.deviceId ? `?device_id=${encodeURIComponent(saved.deviceId)}` : '';
     const data = await api(`/register${qs}`);

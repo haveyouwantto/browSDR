@@ -47,6 +47,7 @@ const hooks = {
     setDemodFreq: null,
     snapTuneFreq: null,
     applyStickyStepBand: null,
+    reRegisterSession: null,
 };
 
 export function registerWaterfallHooks(h) {
@@ -610,7 +611,8 @@ export function handleFFTPacket(packet) {
     }
 }
 
-export async function startFFTStream() {
+export function stopFFTStream() {
+    fftStreamGen++;
     if (fftReconnectTimer) {
         clearTimeout(fftReconnectTimer);
         fftReconnectTimer = null;
@@ -619,15 +621,27 @@ export async function startFFTStream() {
         try { fftAbort.abort(); } catch (e) { /* ignore */ }
         fftAbort = null;
     }
-    const gen = ++fftStreamGen;
+}
+
+export async function startFFTStream() {
+    stopFFTStream();
+    if (!S.sessionId) return;
+    const gen = fftStreamGen;
     let retry = 0;
     const connect = async () => {
-        if (gen !== fftStreamGen) return;
+        if (gen !== fftStreamGen || !S.sessionId) return;
         const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
         fftAbort = ac;
+        let sessionGone = false;
         try {
-            const response = await fetch(`/stream/fft_bin/${S.sessionId}`, ac ? { signal: ac.signal } : undefined);
-            if (!response.ok) throw new Error(`stream ${response.status}`);
+            const response = await fetch(`/stream/fft_bin/${encodeURIComponent(S.sessionId)}`, ac ? { signal: ac.signal } : undefined);
+            if (response.status === 404) {
+                sessionGone = true;
+                stopFFTStream();
+                if (hooks.reRegisterSession) hooks.reRegisterSession();
+                return;
+            }
+            if (!response.ok || !response.body) throw new Error(`stream ${response.status}`);
             const reader = response.body.getReader();
             const parser = new PacketParser(handleFFTPacket);
             retry = 0;
@@ -640,7 +654,8 @@ export async function startFFTStream() {
             if (gen !== fftStreamGen || (e && e.name === 'AbortError')) return;
             console.error('FFT stream error:', e);
         } finally {
-            if (gen === fftStreamGen) {
+            if (fftAbort === ac) fftAbort = null;
+            if (!sessionGone && gen === fftStreamGen && S.sessionId) {
                 const delay = Math.min(5000, 500 * Math.pow(2, retry++));
                 fftReconnectTimer = setTimeout(connect, delay);
             }
