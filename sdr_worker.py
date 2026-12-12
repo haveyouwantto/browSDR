@@ -172,23 +172,62 @@ class RingBuffer:
                 src = src[2 * count:]
 
     def read(self, start: int, n: int) -> Tuple[np.ndarray, int]:
-        """Copy ``n`` samples starting at absolute index ``start``."""
+        """Copy ``n`` samples starting at absolute index ``start`` without stalling the writer."""
+        for _ in range(3):
+            with self._lock:
+                total = self._total
+                oldest = self.oldest
+                if start < oldest:
+                    start = oldest
+                want = min(int(n), total - start)
+                if want <= 0:
+                    return np.empty(0, dtype=np.complex64), start
+                i0 = (self._w - (total - start)) % self.cap
+                # Hold the lock only when the reader is already close to the
+                # overwrite edge; otherwise copy outside the lock so the
+                # hardware thread is never blocked on a multi-MB memcpy.
+                if (total - start) > (self.cap // 2):
+                    return self._copy_span(i0, want), start
+            out = self._copy_span(i0, want)
+            with self._lock:
+                if self.oldest <= start and self._total >= start + want:
+                    return out, start
         with self._lock:
             total = self._total
             if start < self.oldest:
                 start = self.oldest
-            n = min(int(n), total - start)
-            if n <= 0:
+            want = min(int(n), total - start)
+            if want <= 0:
                 return np.empty(0, dtype=np.complex64), start
             i0 = (self._w - (total - start)) % self.cap
-            if i0 + n <= self.cap:
-                out = self.buf[i0:i0 + n].copy()
-            else:
+            return self._copy_span(i0, want), start
+
+    def _copy_span(self, i0: int, n: int) -> np.ndarray:
+        if i0 + n <= self.cap:
+            return self.buf[i0:i0 + n].copy()
+        k = self.cap - i0
+        out = np.empty(n, dtype=np.complex64)
+        out[:k] = self.buf[i0:]
+        out[k:] = self.buf[: n - k]
+        return out
+
+    def read_slices(self, start: int, n: int) -> Tuple[Tuple[np.ndarray, ...], int, int, bool]:
+        """Return zero-copy views into ``buf`` when safe, else copy."""
+        with self._lock:
+            total = self._total
+            oldest = self.oldest
+            if start < oldest:
+                start = oldest
+            want = min(int(n), total - start)
+            if want <= 0:
+                return (), start, 0, False
+            i0 = (self._w - (total - start)) % self.cap
+            if (total - start) <= (self.cap // 2):
+                if i0 + want <= self.cap:
+                    return (self.buf[i0:i0 + want],), start, want, True
                 k = self.cap - i0
-                out = np.empty(n, dtype=np.complex64)
-                out[:k] = self.buf[i0:]
-                out[k:] = self.buf[: n - k]
-            return out, start
+                return (self.buf[i0:], self.buf[: want - k]), start, want, True
+            return (self._copy_span(i0, want),), start, want, False
 
     def latest(self, n: int) -> Tuple[np.ndarray, int]:
         with self._lock:
@@ -1240,7 +1279,8 @@ class SDRWorker:
         n_in = max(1024, int(self.sample_rate * AUDIO_BLOCK_SECONDS))
         lag_limit = min(int(self.sample_rate * MAX_AUDIO_LAG_SECONDS), int(self.ring.cap * 0.8))
 
-        total = self.ring.total
+        ring = self.ring
+        total = ring.total
         if client.audio_ptr > total or total - client.audio_ptr > lag_limit:
             # client fell behind, ring wrapped/reset, or just tuned: jump to the live edge
             client.audio_ptr = max(0, total - int(self.sample_rate * 0.08))
@@ -1248,8 +1288,8 @@ class SDRWorker:
         if total - client.audio_ptr < n_in:
             return None
 
-        segment, start = self.ring.read(client.audio_ptr, n_in)
-        if segment.size < n_in:
+        slices, start, got, zero_copy = ring.read_slices(client.audio_ptr, n_in)
+        if got < n_in:
             return None
 
         try:
@@ -1264,7 +1304,10 @@ class SDRWorker:
                 )
                 if rebuilt:
                     client.reset_denoiser()
-                audio = client.demod.process(segment)
+                audio = client.demod.process_chunks(slices)
+                if zero_copy and (ring.oldest > start or ring.total < start + got):
+                    client.audio_ptr = max(0, ring.total - int(self.sample_rate * 0.08))
+                    return None
                 if client.denoise and client.demod.mode != "RAW":
                     audio = client.denoiser.process(
                         audio, strength=client.denoise_strength
@@ -1277,7 +1320,7 @@ class SDRWorker:
             traceback.print_exc()
             return None
 
-        client.audio_ptr = start + segment.size
+        client.audio_ptr = start + got
         client.stereo = stereo
         return audio, agc, client.audio_fs
 

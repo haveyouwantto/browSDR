@@ -79,7 +79,7 @@ class WFMDecoder(BaseDecoder):
         ch_rate = fs / max(1, decim)
         pb = min(passband, 88e3, 0.36 * ch_rate)
         sb = min(0.48 * ch_rate, max(pb + 35e3, min(140e3, 0.5 * bw + 40e3)))
-        return _build_wfm_decimator(fs, decim, pb=pb, sb=sb, atten=55.0)
+        return _build_wfm_decimator(fs, decim, pb=pb, sb=sb, atten=55.0, bandpass=True)
 
     @property
     def pilot_amp(self) -> float:

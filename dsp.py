@@ -33,6 +33,7 @@ from decoders import (  # noqa: F401 - re-exported / plugin registry
 from decoders.common import (  # noqa: F401 - re-exported for callers
     AUDIO_FS,
     AudioAgc,
+    BandpassFirDecimator,
     DcBlocker,
     Decimator,
     FirDecimator,
@@ -252,6 +253,9 @@ class Demodulator:
         self.audio_fs = int(audio_fs)
         self.out_fs = int(audio_fs)
         self._key: Optional[Tuple] = None
+        self._chain_key: Optional[Tuple] = None
+        self._bp_stage: Optional[BandpassFirDecimator] = None
+        self.mixer: Optional[Nco] = None
         self.mode = "AM"
         self.bw = 6000.0
         self.f_offset = 0.0
@@ -266,6 +270,8 @@ class Demodulator:
 
         self.decoder: BaseDecoder
         self._build("AM", 6000.0, 0.0)
+        self._chain_key = ("AM", 6000.0, self.fs)
+        self._key = ("AM", 6000.0, 0.0)
 
     @property
     def stereo_enabled(self) -> bool:
@@ -301,12 +307,22 @@ class Demodulator:
         if fs is not None and float(fs) != self.fs:
             self.fs = float(fs)
             self._key = None
+            self._chain_key = None
+        chain_key = (mode, round(bw, 3), self.fs)
         key = (mode, round(bw, 3), round(f_offset, 1))
-        if key == self._key:
-            return False
-        self._build(mode, bw, f_offset)
-        self._key = key
-        return True
+        if chain_key != self._chain_key:
+            self._build(mode, bw, f_offset)
+            self._chain_key = chain_key
+            self._key = key
+            return True
+        if key != self._key:
+            self.f_offset = f_offset
+            if self._bp_stage is not None:
+                self._bp_stage.set_freq(f_offset)
+            elif self.mixer is not None:
+                self.mixer.freq = f_offset
+            self._key = key
+        return False
 
     @staticmethod
     def output_rate(
@@ -335,8 +351,22 @@ class Demodulator:
             else None
         )
 
-        self.mixer = Nco(self.fs, f_offset)
         self.decimator = decoder_cls.build_decimator(mode, self.fs, decim, passband, bw)
+        if isinstance(self.decimator, BandpassFirDecimator):
+            self._bp_stage = self.decimator
+            self._bp_stage.set_freq(f_offset)
+            self.mixer = None
+        elif (
+            isinstance(self.decimator, MultiFirDecimator)
+            and self.decimator.stages
+            and isinstance(self.decimator.stages[0], BandpassFirDecimator)
+        ):
+            self._bp_stage = self.decimator.stages[0]
+            self._bp_stage.set_freq(f_offset)
+            self.mixer = None
+        else:
+            self._bp_stage = None
+            self.mixer = Nco(self.fs, f_offset)
 
         self.audio_decim = max(1, int(self.ch_rate // self.audio_fs))
         self.ad1 = 1
@@ -376,6 +406,7 @@ class Demodulator:
 
     def reset(self) -> None:
         self._key = None
+        self._chain_key = None
         self._build(self.mode, self.bw, self.f_offset)
 
     def close(self) -> None:
@@ -394,10 +425,37 @@ class Demodulator:
         """Consume a block of complex baseband, return float32 audio."""
         if x.size == 0:
             return np.zeros(0, dtype=np.float32)
-        y = self.mixer.process(x)
+        y = self.mixer.process(x) if self.mixer is not None else x
         y = self.decimator.process(y)
         if y.size == 0:
             return np.zeros(0, dtype=np.float32)
+
+        now = time.monotonic()
+        diag_active = now < self._diag_until
+        diag_due = diag_active and (now - self._diag_last_ts) >= self.DIAG_INTERVAL
+        self.decoder.diag_active = diag_active
+        audio, widgets = self.decoder.process(y, capture_diag=diag_due)
+        out = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
+        if diag_due and widgets is not None:
+            self._diag_last_ts = time.monotonic()
+            self._capture_diag_commit(self.mode, widgets)
+        return out
+
+    def process_chunks(self, chunks: Tuple[np.ndarray, ...] | List[np.ndarray]) -> np.ndarray:
+        """Consume one or two contiguous slices without concatenating at input rate."""
+        if len(chunks) == 1:
+            return self.process(chunks[0])
+        parts = []
+        for ch in chunks:
+            if ch.size == 0:
+                continue
+            y = self.mixer.process(ch) if self.mixer is not None else ch
+            y = self.decimator.process(y)
+            if y.size:
+                parts.append(y)
+        if not parts:
+            return np.zeros(0, dtype=np.float32)
+        y = parts[0] if len(parts) == 1 else np.concatenate(parts)
 
         now = time.monotonic()
         diag_active = now < self._diag_until

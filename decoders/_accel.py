@@ -158,6 +158,161 @@ if NUMBA_AVAILABLE:
         return out
 
     @_njit
+    def _nco_mul_tiled_c64_nb(
+        x: np.ndarray, tile: np.ndarray, state: np.complex64, tile_step: np.complex64
+    ) -> np.ndarray:
+        n = x.size
+        out = np.empty(n, dtype=np.complex64)
+        tl = tile.size
+        sr = np.float32(state.real)
+        si = np.float32(state.imag)
+        tsr = np.float32(tile_step.real)
+        tsi = np.float32(tile_step.imag)
+        pos = 0
+        while pos < n:
+            end = pos + tl
+            if end > n:
+                end = n
+            cnt = end - pos
+            for j in range(cnt):
+                v = x[pos + j]
+                t = tile[j]
+                cr = t.real * sr - t.imag * si
+                ci = t.real * si + t.imag * sr
+                out[pos + j] = np.complex64((v.real * cr - v.imag * ci) + 1j * (v.real * ci + v.imag * cr))
+            pos = end
+            if pos < n:
+                nsr = sr * tsr - si * tsi
+                nsi = sr * tsi + si * tsr
+                inv_mag = np.float32(1.0) / np.sqrt(nsr * nsr + nsi * nsi)
+                sr = nsr * inv_mag
+                si = nsi * inv_mag
+        return out
+
+    @_njit
+    def _nco_mul_tiled_r2c_nb(
+        x: np.ndarray, tile: np.ndarray, state: np.complex64, tile_step: np.complex64
+    ) -> np.ndarray:
+        n = x.size
+        out = np.empty(n, dtype=np.complex64)
+        tl = tile.size
+        sr = np.float32(state.real)
+        si = np.float32(state.imag)
+        tsr = np.float32(tile_step.real)
+        tsi = np.float32(tile_step.imag)
+        pos = 0
+        while pos < n:
+            end = pos + tl
+            if end > n:
+                end = n
+            cnt = end - pos
+            for j in range(cnt):
+                xv = np.float32(x[pos + j])
+                t = tile[j]
+                cr = t.real * sr - t.imag * si
+                ci = t.real * si + t.imag * sr
+                out[pos + j] = np.complex64((xv * cr) + 1j * (xv * ci))
+            pos = end
+            if pos < n:
+                nsr = sr * tsr - si * tsi
+                nsi = sr * tsi + si * tsr
+                inv_mag = np.float32(1.0) / np.sqrt(nsr * nsr + nsi * nsi)
+                sr = nsr * inv_mag
+                si = nsi * inv_mag
+        return out
+
+    @_njit
+    def _bp_fir_decim_c64_nb(
+        hist: np.ndarray,
+        x: np.ndarray,
+        taps_r: np.ndarray,
+        taps_i: np.ndarray,
+        decim: int,
+        i_first: int,
+        n_out: int,
+        hist_len: int,
+        tile: np.ndarray,
+        state: np.complex64,
+        tile_step: np.complex64,
+    ) -> np.ndarray:
+        nt = taps_r.size
+        out = np.empty(n_out, dtype=np.complex64)
+        tl = tile.size
+        sr = np.float32(state.real)
+        si = np.float32(state.imag)
+        tsr = np.float32(tile_step.real)
+        tsi = np.float32(tile_step.imag)
+
+        # Split border outputs (reading hist+x) from interior outputs (pure x).
+        start_idx = i_first * decim - nt + 1
+        if start_idx >= hist_len:
+            k_split = 0
+        else:
+            need = hist_len - start_idx
+            k_split = (need + decim - 1) // decim
+            if k_split > n_out:
+                k_split = n_out
+
+        ti_idx = 0
+        for k in range(k_split):
+            base = start_idx + k * decim
+            re = np.float32(0.0)
+            im = np.float32(0.0)
+            for j in range(nt):
+                p = base + j
+                v = hist[p] if p < hist_len else x[p - hist_len]
+                a = taps_r[j]
+                b = taps_i[j]
+                re += v.real * a - v.imag * b
+                im += v.real * b + v.imag * a
+            t = tile[ti_idx]
+            cr = t.real * sr - t.imag * si
+            ci = t.real * si + t.imag * sr
+            out[k] = np.complex64((re * cr - im * ci) + 1j * (re * ci + im * cr))
+            ti_idx += 1
+            if ti_idx == tl:
+                ti_idx = 0
+                nsr = sr * tsr - si * tsi
+                nsi = sr * tsi + si * tsr
+                inv_mag = np.float32(1.0) / np.sqrt(nsr * nsr + nsi * nsi)
+                sr = nsr * inv_mag
+                si = nsi * inv_mag
+
+        k = k_split
+        x_off = start_idx - hist_len
+        while k < n_out:
+            rem_tile = tl - ti_idx
+            end = k + rem_tile
+            if end > n_out:
+                end = n_out
+            t_pos = ti_idx
+            for kk in range(k, end):
+                x_base = x_off + kk * decim
+                re = np.float32(0.0)
+                im = np.float32(0.0)
+                for j in range(nt):
+                    v = x[x_base + j]
+                    a = taps_r[j]
+                    b = taps_i[j]
+                    re += v.real * a - v.imag * b
+                    im += v.real * b + v.imag * a
+                t = tile[t_pos]
+                cr = t.real * sr - t.imag * si
+                ci = t.real * si + t.imag * sr
+                out[kk] = np.complex64((re * cr - im * ci) + 1j * (re * ci + im * cr))
+                t_pos += 1
+            k = end
+            ti_idx = t_pos
+            if ti_idx == tl:
+                ti_idx = 0
+                nsr = sr * tsr - si * tsi
+                nsi = sr * tsi + si * tsr
+                inv_mag = np.float32(1.0) / np.sqrt(nsr * nsr + nsi * nsi)
+                sr = nsr * inv_mag
+                si = nsi * inv_mag
+        return out
+
+    @_njit
     def _fm_disc_dc_nb(
         y: np.ndarray,
         last_sample: np.complex64,
@@ -351,6 +506,57 @@ def nco_mul_fast(x: np.ndarray, table: np.ndarray, state: np.complex64) -> np.nd
             return _nco_mul_c64_nb(np.ascontiguousarray(x, dtype=np.complex64), table, st)
         return _nco_mul_r2c_nb(np.ascontiguousarray(x, dtype=np.float32), table, st)
     return x * (table * state)
+
+
+def nco_mul_tiled_fast(
+    x: np.ndarray, tile: np.ndarray, state: np.complex64, tile_step: np.complex64
+) -> np.ndarray:
+    n = x.shape[-1]
+    if n == 0:
+        return x.astype(np.complex64, copy=False)
+    if NUMBA_AVAILABLE and x.ndim == 1:
+        st = np.complex64(state)
+        ts = np.complex64(tile_step)
+        if np.iscomplexobj(x):
+            return _nco_mul_tiled_c64_nb(np.ascontiguousarray(x, dtype=np.complex64), tile, st, ts)
+        return _nco_mul_tiled_r2c_nb(np.ascontiguousarray(x, dtype=np.float32), tile, st, ts)
+    out = np.empty(n, dtype=np.complex64)
+    tl = tile.size
+    cur = np.complex128(state)
+    step = np.complex128(tile_step)
+    pos = 0
+    while pos < n:
+        end = min(n, pos + tl)
+        out[pos:end] = x[pos:end] * (tile[:end - pos] * np.complex64(cur))
+        cur *= step
+        pos = end
+    return out
+
+
+def bp_fir_decim_fast(
+    hist: np.ndarray,
+    x: np.ndarray,
+    ctaps: np.ndarray,
+    taps_r: np.ndarray,
+    taps_i: np.ndarray,
+    decim: int,
+    i_first: int,
+    n_out: int,
+    tile: np.ndarray,
+    state: np.complex64,
+    tile_step: np.complex64,
+) -> np.ndarray:
+    if NUMBA_AVAILABLE and x.ndim == 1:
+        xc = np.ascontiguousarray(x, dtype=np.complex64)
+        return _bp_fir_decim_c64_nb(
+            hist, xc, taps_r, taps_i, decim, i_first, n_out, hist.size,
+            tile, np.complex64(state), np.complex64(tile_step),
+        )
+    buf = np.concatenate((hist, x))
+    if buf.dtype != np.complex64:
+        buf = buf.astype(np.complex64)
+    conv = signal.upfirdn(ctaps, buf, 1, decim)[i_first:i_first + n_out]
+    return nco_mul_tiled_fast(conv, tile, state, tile_step)
 
 
 def fir_decim_fast(

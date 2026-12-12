@@ -8,9 +8,11 @@ import numpy as np
 from scipy import signal
 
 from ._accel import (
+    bp_fir_decim_fast,
     fir_decim_fast,
     linear_resample_f32_fast,
     nco_mul_fast,
+    nco_mul_tiled_fast,
     sosfilt_fast,
 )
 
@@ -72,12 +74,16 @@ def _split_decim(decim: int, max_stage: int = 12) -> List[int]:
 class Nco:
     """Stateful complex mixer ``exp(-2j*pi*f*n/fs)``."""
 
+    TILE = 4096
+
     def __init__(self, fs: float, freq: float = 0.0):
         self.fs = float(fs)
         self._freq = float(freq)
         self._phase = 0.0
         self.state = np.complex64(1.0)
         self._tables: Dict[int, np.ndarray] = {}
+        self._tile: Optional[np.ndarray] = None
+        self._tile_step = np.complex64(1.0)
 
     @property
     def freq(self) -> float:
@@ -89,6 +95,7 @@ class Nco:
         if value != self._freq:
             self._freq = value
             self._tables.clear()
+            self._tile = None
 
     def _table(self, n: int) -> np.ndarray:
         table = self._tables.get(n)
@@ -101,11 +108,21 @@ class Nco:
             self._tables[n] = table
         return table
 
+    def _ensure_tile(self) -> Tuple[np.ndarray, np.complex64]:
+        if self._tile is None:
+            w = -2.0 * np.pi * self._freq / self.fs
+            self._tile = np.exp(
+                1j * w * np.arange(self.TILE, dtype=np.float64)
+            ).astype(np.complex64)
+            self._tile_step = np.complex64(np.exp(1j * w * self.TILE))
+        return self._tile, self._tile_step
+
     def process(self, x: np.ndarray) -> np.ndarray:
         n = x.shape[-1]
         if n == 0 or abs(self._freq) < 1e-6:
             return x
-        y = nco_mul_fast(x, self._table(n), self.state)
+        tile, tile_step = self._ensure_tile()
+        y = nco_mul_tiled_fast(x, tile, self.state, tile_step)
         self._phase = (self._phase - 2.0 * np.pi * self._freq * n / self.fs) % (2.0 * np.pi)
         self.state = np.complex64(np.exp(1j * self._phase))
         return y
@@ -244,10 +261,117 @@ class FirDecimator:
         extra = (total_len - keep_min) % self.decim
         keep = keep_min + extra
         if x.size >= keep:
-            self._history = np.ascontiguousarray(x[-keep:], dtype=np.complex64).copy()
+            self._history = np.array(x[-keep:], dtype=np.complex64, copy=True)
         else:
             merged = np.concatenate((hist, x.astype(np.complex64, copy=False)))
-            self._history = np.ascontiguousarray(merged[-keep:], dtype=np.complex64).copy()
+            self._history = np.array(merged[-keep:], dtype=np.complex64, copy=True)
+        self._start_abs += total_len - keep
+        self.in_count += x.size
+        return y
+
+
+class BandpassFirDecimator(FirDecimator):
+    """Frequency-translating polyphase FIR decimator (fuses NCO + stage-1 FIR)."""
+
+    TILE = 4096
+
+    def __init__(
+        self,
+        fs: float,
+        decim: int,
+        passband: float,
+        stopband: Optional[float] = None,
+        atten: float = 50.0,
+        freq: float = 0.0,
+    ):
+        self._freq = float(freq)
+        self._phase = 0.0
+        self._state = np.complex64(1.0)
+        self._ctaps = np.zeros(0, dtype=np.complex64)
+        self._taps_rev_r = np.zeros(0, dtype=np.float32)
+        self._taps_rev_i = np.zeros(0, dtype=np.float32)
+        self._tile = np.zeros(0, dtype=np.complex64)
+        self._tile_step = np.complex64(1.0)
+        super().__init__(fs, decim, passband, stopband=stopband, atten=atten)
+        self._rebuild_freq_tables()
+
+    @property
+    def freq(self) -> float:
+        return self._freq
+
+    @freq.setter
+    def freq(self, value: float) -> None:
+        value = float(value)
+        if value != self._freq:
+            self._freq = value
+            self._rebuild_freq_tables()
+
+    def set_freq(self, value: float) -> None:
+        self.freq = value
+
+    def _rebuild_freq_tables(self) -> None:
+        nt = len(self.taps)
+        w0 = 2.0 * np.pi * self._freq / self.fs
+        ctaps = (self.taps * np.exp(1j * w0 * np.arange(nt, dtype=np.float64))).astype(np.complex64)
+        self._ctaps = ctaps
+        rev = ctaps[::-1]
+        self._taps_rev_r = np.ascontiguousarray(rev.real, dtype=np.float32)
+        self._taps_rev_i = np.ascontiguousarray(rev.imag, dtype=np.float32)
+        w_out = -w0 * self.decim
+        self._tile = np.exp(1j * w_out * np.arange(self.TILE, dtype=np.float64)).astype(np.complex64)
+        self._tile_step = np.complex64(np.exp(1j * w_out * self.TILE))
+
+    def reset(self) -> None:
+        super().reset()
+        self._phase = 0.0
+        self._state = np.complex64(1.0)
+
+    def process(self, x: np.ndarray, stateful: bool = True) -> np.ndarray:
+        if x.size == 0:
+            return x
+        if abs(self._freq) < 1e-6:
+            return super().process(x, stateful=stateful)
+        if not stateful:
+            y = signal.upfirdn(self._ctaps, x, 1, self.decim)
+            skip = self.delay // self.decim
+            y = y[skip:]
+            w_out = -2.0 * np.pi * self._freq * self.decim / self.fs
+            k = np.arange(skip, skip + y.size, dtype=np.float64)
+            return (y * np.exp(1j * w_out * k)).astype(np.complex64, copy=False)
+        if not self._primed:
+            head = len(self.taps) - 1
+            head += (-head) % self.decim
+            self._history = np.zeros(head, dtype=np.complex64)
+            self._start_abs = -head
+            self._primed = True
+
+        hist = self._history
+        total_len = hist.size + x.size
+        i_first = (self._next_abs - self._start_abs) // self.decim
+        i_last = (total_len - 1) // self.decim
+        n_out = i_last - i_first + 1
+        if n_out <= 0:
+            y = np.zeros(0, dtype=np.complex64)
+        else:
+            y = bp_fir_decim_fast(
+                hist, x, self._ctaps, self._taps_rev_r, self._taps_rev_i,
+                self.decim, i_first, n_out,
+                self._tile, self._state, self._tile_step,
+            )
+            self._next_abs += n_out * self.decim
+            self._phase = (
+                self._phase - 2.0 * np.pi * self._freq * (n_out * self.decim) / self.fs
+            ) % (2.0 * np.pi)
+            self._state = np.complex64(np.exp(1j * self._phase))
+
+        keep_min = len(self.taps) - 1
+        extra = (total_len - keep_min) % self.decim
+        keep = keep_min + extra
+        if x.size >= keep:
+            self._history = np.array(x[-keep:], dtype=np.complex64, copy=True)
+        else:
+            merged = np.concatenate((hist, x.astype(np.complex64, copy=False)))
+            self._history = np.array(merged[-keep:], dtype=np.complex64, copy=True)
         self._start_abs += total_len - keep
         self.in_count += x.size
         return y
@@ -298,11 +422,28 @@ def _smooth_wfm_decim(fs: float, min_rate: float = 320_000.0) -> int:
 
 
 def _build_wfm_decimator(
-    fs: float, decim: int, pb: float, sb: float, atten: float = 55.0
+    fs: float, decim: int, pb: float, sb: float, atten: float = 55.0,
+    bandpass: bool = False,
 ):
     factors: List[int] = []
     d = int(decim)
     cur_fs = float(fs)
+    # At high input rates (e.g. 80 MS/s), take a larger first stage (e.g. 25)
+    # so the heavy input pass runs only once instead of cascading multiple
+    # high-rate stages.
+    if d >= 10:
+        min_fs1 = max(2.2 * sb, 1_500_000.0 if fs >= 4_000_000.0 else 450_000.0)
+        max_d1 = int(cur_fs // min_fs1)
+        best_d1 = 1
+        for cand in range(min(d, max_d1, 36), 3, -1):
+            if d % cand == 0 and (d // cand) >= 2:
+                best_d1 = cand
+                break
+        if best_d1 >= 4:
+            factors.append(best_d1)
+            cur_fs /= best_d1
+            d //= best_d1
+
     while d >= 4:
         picked = None
         for f in (5, 4, 3, 2):
@@ -320,11 +461,12 @@ def _build_wfm_decimator(
     f_in = float(fs)
     for idx, f in enumerate(factors):
         f_out = f_in / f
+        stage_cls = BandpassFirDecimator if (idx == 0 and bandpass) else FirDecimator
         if idx < len(factors) - 1:
             st_sb = max(pb * 1.1, f_out - sb)
-            stages.append(FirDecimator(f_in, f, passband=pb, stopband=st_sb, atten=atten))
+            stages.append(stage_cls(f_in, f, passband=pb, stopband=st_sb, atten=atten))
         else:
-            stages.append(FirDecimator(f_in, f, passband=pb, stopband=sb, atten=atten))
+            stages.append(stage_cls(f_in, f, passband=pb, stopband=sb, atten=atten))
         f_in = f_out
     return MultiFirDecimator(stages) if len(stages) > 1 else stages[0]
 

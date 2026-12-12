@@ -10,7 +10,68 @@ import numpy as np
 
 from . import constellation
 from ._accel import sosfilt_fast
-from .common import AudioAgc, Decimator, FirDecimator, LinearResampler, MultiFirDecimator
+from .common import (
+    AudioAgc,
+    BandpassFirDecimator,
+    Decimator,
+    FirDecimator,
+    LinearResampler,
+    MultiFirDecimator,
+)
+
+
+def _largest_prime_factor(n: int) -> int:
+    n = max(1, int(n))
+    best = 1
+    d = 2
+    while d * d <= n:
+        while n % d == 0:
+            best = d
+            n //= d
+        d += 1 if d == 2 else 2
+    if n > 1:
+        best = max(best, n)
+    return best
+
+
+def _factor_decim_stages(fs: float, decim: int, sb_final: float) -> List[int]:
+    """Factor ``decim`` into a wide-band first stage plus compact FIR stages."""
+    d = int(decim)
+    if d <= 1:
+        return []
+    if d < 12:
+        return [d]
+
+    min_fs1 = max(2.5 * sb_final, 800_000.0 if fs >= 4_000_000.0 else 200_000.0)
+    max_d1 = min(d // 2, 48, max(3, int(fs // max(min_fs1, 1.0))))
+    d1 = 1
+    for cand in range(max_d1, 2, -1):
+        if d % cand == 0:
+            d1 = cand
+            break
+    if d1 <= 1:
+        # Factorable fallback: pick smallest divisor >= 2
+        for cand in range(2, min(d, 49)):
+            if d % cand == 0:
+                d1 = cand
+                break
+        if d1 <= 1:
+            return [d]
+
+    stages = [d1]
+    rem = d // d1
+    while rem > 1:
+        picked = None
+        for f in (8, 7, 6, 5, 4, 3, 2, 11, 13, 17):
+            if f <= rem and rem % f == 0:
+                picked = f
+                break
+        if picked is None:
+            stages.append(rem)
+            break
+        stages.append(picked)
+        rem //= picked
+    return stages
 
 
 @dataclass
@@ -83,7 +144,14 @@ class BaseDecoder(ABC):
     @classmethod
     def select_decim(cls, mode: str, bw: float, fs: float, audio_fs: int) -> int:
         target = cls.channel_target(mode, bw, fs, audio_fs)
-        return max(1, int(fs // target))
+        d_max = max(1, int(fs // target))
+        if d_max < 32 or _largest_prime_factor(d_max) <= 17:
+            return d_max
+        floor_d = max(16, int(d_max * 0.92))
+        for d in range(d_max, floor_d - 1, -1):
+            if _largest_prime_factor(d) <= 11:
+                return d
+        return d_max
 
     @classmethod
     def passband_for(cls, mode: str, bw: float, ch_rate: float) -> float:
@@ -100,26 +168,43 @@ class BaseDecoder(ABC):
     def build_decimator(
         cls, mode: str, fs: float, decim: int, passband: float, bw: float
     ):
-        ch_rate = fs / max(1, decim)
-        if decim >= 12:
-            for d1 in (8, 7, 6, 5, 4, 3):
-                if decim % d1 != 0:
-                    continue
-                d2 = decim // d1
-                if d2 < 3:
-                    continue
-                r1 = fs / d1
-                sb_final = 0.5 * ch_rate
-                if r1 >= max(2.2 * sb_final, 2.5 * passband):
-                    st1_sb = max(passband * 1.1, r1 - sb_final)
-                    s1 = FirDecimator(fs, d1, passband=passband, stopband=st1_sb, atten=45.0)
-                    s2 = FirDecimator(r1, d2, passband=passband, stopband=sb_final, atten=45.0)
-                    if len(s1.taps) * r1 + len(s2.taps) * ch_rate <= 25e6:
-                        return MultiFirDecimator([s1, s2])
-        fir = FirDecimator(fs, decim, passband=passband, atten=45.0)
-        if len(fir.taps) * ch_rate <= 20e6:
-            return fir
-        return Decimator(fs, decim, passband=passband)
+        decim = max(1, int(decim))
+        if decim <= 1:
+            return Decimator(fs, 1, passband=passband)
+        ch_rate = fs / decim
+        sb_final = 0.5 * ch_rate
+        factors = _factor_decim_stages(fs, decim, sb_final)
+        if len(factors) == 1:
+            fir = BandpassFirDecimator(fs, decim, passband=passband, atten=45.0)
+            if len(fir.taps) <= 256:
+                return fir
+            return Decimator(fs, decim, passband=passband)
+
+        stages: List = []
+        f_in = float(fs)
+        for idx, f in enumerate(factors):
+            f_out = f_in / f
+            if idx < len(factors) - 1:
+                st_sb = max(passband * 1.1, f_out - sb_final)
+                if idx == 0:
+                    st = BandpassFirDecimator(
+                        f_in, f, passband=passband, stopband=st_sb, atten=45.0
+                    )
+                else:
+                    st = FirDecimator(
+                        f_in, f, passband=passband, stopband=st_sb, atten=45.0
+                    )
+                if len(st.taps) > 256:
+                    st = Decimator(f_in, f, passband=passband)
+            else:
+                st = FirDecimator(
+                    f_in, f, passband=passband, stopband=sb_final, atten=45.0
+                )
+                if len(st.taps) > 256:
+                    st = Decimator(f_in, f, passband=passband)
+            stages.append(st)
+            f_in = f_out
+        return MultiFirDecimator(stages) if len(stages) > 1 else stages[0]
 
     # -- runtime contract -------------------------------------------------
     @abstractmethod
