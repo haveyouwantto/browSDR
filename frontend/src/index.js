@@ -7,7 +7,7 @@ import {
 import {
     registerWaterfallHooks, initWaterfallBindings, updateDisplay, resizeCanvas,
     startFFTStream, stopFFTStream, resetWaterfallOnDeviceSwitch, viewMapping, historyTransform,
-    smoothSpectrum, handleFFTPacket,
+    smoothSpectrum, handleFFTPacket, refreshFftFps, resetFftFps, getFftFps,
 } from './waterfall.js';
 import {
     registerGestureHooks, initControlBindings, updateBwOptions, applyStickyStep,
@@ -141,5 +141,8 @@ if (typeof globalThis !== 'undefined') {
         updateControl,
         updateCanvasClock,
         handleFFTPacket,
+        refreshFftFps,
+        resetFftFps,
+        getFftFps,
     });
 }

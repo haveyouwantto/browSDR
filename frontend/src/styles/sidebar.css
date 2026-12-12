@@ -139,6 +139,20 @@ input[type="number"]:focus, select:focus { outline: none; border-color: var(--pr
 .label-row { display: flex; justify-content: space-between; align-items: center; }
 .row-gap { display: flex; gap: 4px; }
 
+/* measured FFT frame rate (Display panel) */
+.fps-live {
+    flex: 0 0 auto;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--primary);
+    min-width: 7ch;
+    text-align: right;
+    white-space: nowrap;
+}
+.fps-live.muted { color: var(--dim); font-weight: 400; }
+
 .range-row { display: flex; align-items: center; gap: 10px; }
 .range-row span { font-family: var(--font-mono); font-size: 0.75rem; color: var(--on-surface-variant); }
 .range-inputs { display: flex; gap: 12px; }

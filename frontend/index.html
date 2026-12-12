@@ -316,7 +316,10 @@
                                 <span>Enable FFT</span>
                             </label>
                             <div class="control-group">
-                                <label for="fft-fps-select">FFT rate</label>
+                                <div class="label-row">
+                                    <label for="fft-fps-select">FFT rate</label>
+                                    <span id="fft-fps-live" class="fps-live muted" title="measured FFT frames per second">--</span>
+                                </div>
                                 <select id="fft-fps-select" class="sidebar-select">
                                     <option value="5">5 fps</option>
                                     <option value="10">10 fps</option>

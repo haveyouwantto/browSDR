@@ -431,6 +431,8 @@ class RtlTcpSource(Source):
             if k <= 0:
                 break
             got += k
+            if got >= 512 and (got & 1) == 0:
+                break
         return got // 2
 
     def set_center_freq(self, freq: float) -> None:
@@ -759,7 +761,7 @@ class SDRWorker:
             int(self.sample_rate * float(self.config.get("buffer_seconds", 1.5)))
         )
         self._hw_buf = np.zeros(
-            source.mtu * 2,
+            self._hw_read_size(source) * 2,
             dtype=np.int16 if source.format == "CS16" else
             np.float32 if source.format == "CF32" else np.uint8,
         )
@@ -1254,6 +1256,11 @@ class SDRWorker:
         if set_ppm(ppm) is False:
             print(f"SDRWorker: {self.source.kind} driver does not support ppm correction")
 
+    def _hw_read_size(self, source: Source) -> int:
+        """Per-read sample count: ~8.3 ms at low rates so FFT keeps 60 fps, full MTU at high rates."""
+        target = max(1024, int(self.sample_rate / 120.0))
+        return max(1, min(int(source.mtu), target))
+
     def _hw_set_sample_rate(self, rate: float) -> None:
         assert self.source is not None
         self.source.set_sample_rate(rate)
@@ -1262,7 +1269,7 @@ class SDRWorker:
             int(self.sample_rate * float(self.config.get("buffer_seconds", 1.5)))
         )
         self._hw_buf = np.zeros(
-            self.source.mtu * 2,
+            self._hw_read_size(self.source) * 2,
             dtype=np.int16 if self.source.format == "CS16" else
             np.float32 if self.source.format == "CF32" else np.uint8,
         )

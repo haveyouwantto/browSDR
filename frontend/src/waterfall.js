@@ -561,8 +561,64 @@ let fftAbort = null;
 let fftReconnectTimer = null;
 let fftStreamGen = 0;
 
+// -- measured FFT frame rate (Display panel readout) ----------------------
+let fpsFrames = 0;
+let fpsWindowStart = 0;
+let fpsValue = 0;
+let fpsIdleTicks = 0;
+
+function paintFftFps() {
+    const el = $('fft-fps-live');
+    if (!el) return;
+    if (fpsValue > 0) {
+        el.textContent = `${fpsValue >= 100 ? fpsValue.toFixed(0) : fpsValue.toFixed(1)} fps`;
+        el.classList.remove('muted');
+    } else {
+        el.textContent = '--';
+        el.classList.add('muted');
+    }
+}
+
+/** Recompute the measured FFT rate; called once per second by the UI ticker. */
+export function refreshFftFps() {
+    const now = performance.now();
+    if (!fpsWindowStart) {
+        fpsWindowStart = now;
+        fpsFrames = 0;
+        return 0;
+    }
+    const dt = (now - fpsWindowStart) / 1000;
+    if (dt <= 0) return fpsValue;
+    fpsValue = fpsFrames / dt;
+    fpsFrames = 0;
+    fpsWindowStart = now;
+    // two idle windows in a row means the stream really stopped
+    if (fpsValue < 0.05) {
+        fpsIdleTicks += 1;
+        if (fpsIdleTicks >= 2) fpsValue = 0;
+    } else {
+        fpsIdleTicks = 0;
+    }
+    paintFftFps();
+    return fpsValue;
+}
+
+/** Forget the measurement (stream stopped / session changed). */
+export function resetFftFps() {
+    fpsFrames = 0;
+    fpsWindowStart = 0;
+    fpsValue = 0;
+    fpsIdleTicks = 0;
+    paintFftFps();
+}
+
+export function getFftFps() {
+    return fpsValue;
+}
+
 export function handleFFTPacket(packet) {
     if (packet.length < 34) return;
+    fpsFrames += 1;
 
     const dv = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
     const hwCenter = dv.getFloat64(0, true);
@@ -613,6 +669,7 @@ export function handleFFTPacket(packet) {
 
 export function stopFFTStream() {
     fftStreamGen++;
+    resetFftFps();
     if (fftReconnectTimer) {
         clearTimeout(fftReconnectTimer);
         fftReconnectTimer = null;
@@ -668,6 +725,11 @@ export function initWaterfallBindings() {
     if (typeof window !== 'undefined' && window.addEventListener) {
         window.addEventListener('resize', resizeCanvas);
     }
+    // 1 Hz ticker for the measured FFT rate readout
+    if (typeof setInterval === 'function') {
+        setInterval(refreshFftFps, 1000);
+    }
+    paintFftFps();
     if (spectrumCanvas) {
         spectrumCanvas.addEventListener('mousemove', (event) => {
             const freq = bandRibbonFreq(event);
