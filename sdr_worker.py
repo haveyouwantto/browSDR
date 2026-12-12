@@ -135,41 +135,76 @@ class RingBuffer:
         if n <= 0:
             return
         with self._lock:
-            src = iq[: 2 * min(n, self.cap)]
-            if n > self.cap:
+            if n >= self.cap:
                 src = iq[-2 * self.cap:]
-            for dst, count in self._dest_f32(n):
-                if count == n:
-                    np.multiply(src, scale, out=dst, dtype=np.float32)
-                else:
-                    np.multiply(src[: 2 * count], scale, out=dst, dtype=np.float32)
-                    src = src[2 * count:]
+                dst = self.buf.view(np.float32)
+                np.multiply(src, scale, out=dst, dtype=np.float32)
+                self._w = 0
+                self._total += self.cap
+                return
+            end = self._w + n
+            dst = self.buf.view(np.float32)
+            if end <= self.cap:
+                np.multiply(iq[: 2 * n], scale, out=dst[2 * self._w: 2 * end], dtype=np.float32)
+                self._w = 0 if end == self.cap else end
+            else:
+                k = self.cap - self._w
+                np.multiply(iq[: 2 * k], scale, out=dst[2 * self._w:], dtype=np.float32)
+                np.multiply(iq[2 * k: 2 * n], scale, out=dst[: 2 * (n - k)], dtype=np.float32)
+                self._w = end - self.cap
+            self._total += n
 
     def write_cf32(self, iq: np.ndarray) -> None:
         n = int(iq.size) // 2
         if n <= 0:
             return
         with self._lock:
-            src = iq[: 2 * min(n, self.cap)]
-            if n > self.cap:
-                src = iq[-2 * self.cap:]
-            for dst, count in self._dest_f32(n):
-                dst[:] = src[: 2 * count]
-                src = src[2 * count:]
+            if n >= self.cap:
+                self.buf.view(np.float32)[:] = iq[-2 * self.cap:]
+                self._w = 0
+                self._total += self.cap
+                return
+            end = self._w + n
+            dst = self.buf.view(np.float32)
+            if end <= self.cap:
+                dst[2 * self._w: 2 * end] = iq[: 2 * n]
+                self._w = 0 if end == self.cap else end
+            else:
+                k = self.cap - self._w
+                dst[2 * self._w:] = iq[: 2 * k]
+                dst[: 2 * (n - k)] = iq[2 * k: 2 * n]
+                self._w = end - self.cap
+            self._total += n
 
     def write_cu8(self, iq: np.ndarray, scale: float = 1.0 / 127.5) -> None:
         n = int(iq.size) // 2
         if n <= 0:
             return
         with self._lock:
-            src = iq[: 2 * min(n, self.cap)]
-            if n > self.cap:
-                src = iq[-2 * self.cap:]
-            for dst, count in self._dest_f32(n):
-                part = src[: 2 * count]
-                np.multiply(part, scale, out=dst, dtype=np.float32)
+            if n >= self.cap:
+                dst = self.buf.view(np.float32)
+                np.multiply(iq[-2 * self.cap:], scale, out=dst, dtype=np.float32)
                 np.subtract(dst, 1.0, out=dst)
-                src = src[2 * count:]
+                self._w = 0
+                self._total += self.cap
+                return
+            end = self._w + n
+            dst = self.buf.view(np.float32)
+            if end <= self.cap:
+                out_view = dst[2 * self._w: 2 * end]
+                np.multiply(iq[: 2 * n], scale, out=out_view, dtype=np.float32)
+                np.subtract(out_view, 1.0, out=out_view)
+                self._w = 0 if end == self.cap else end
+            else:
+                k = self.cap - self._w
+                v1 = dst[2 * self._w:]
+                v2 = dst[: 2 * (n - k)]
+                np.multiply(iq[: 2 * k], scale, out=v1, dtype=np.float32)
+                np.subtract(v1, 1.0, out=v1)
+                np.multiply(iq[2 * k: 2 * n], scale, out=v2, dtype=np.float32)
+                np.subtract(v2, 1.0, out=v2)
+                self._w = end - self.cap
+            self._total += n
 
     def read(self, start: int, n: int) -> Tuple[np.ndarray, int]:
         """Copy ``n`` samples starting at absolute index ``start`` without stalling the writer."""
@@ -324,6 +359,12 @@ class SoapySource(Source):
 
     def set_frequency_correction(self, ppm: float) -> None:
         self.dev.set_frequency_correction(ppm)
+
+    def pause(self) -> None:
+        self.dev.pause_stream()
+
+    def resume(self) -> None:
+        self.dev.resume_stream()
 
     def close(self) -> None:
         self.dev.close()
@@ -610,6 +651,10 @@ class SDRWorker:
         self._closing = False
         self._busy = False               # restart()/reconnect in progress
         self._lost = threading.Event()   # set by the hardware thread
+        self._wake_hw = threading.Event()
+        self._standby = False
+        self.idle_standby = bool(self.config.get("idle_standby", True))
+        self.idle_standby_seconds = float(self.config.get("idle_standby_seconds", 5.0))
         self._sup_task: Optional[asyncio.Task] = None
         self._next_try = 0.0
         self._next_gc = 0.0
@@ -723,6 +768,8 @@ class SDRWorker:
         # dead driver call must never wake up and resume against the new device
         self._stop = threading.Event()
         self._lost.clear()
+        self._wake_hw.clear()
+        self._standby = False
         self._hw_thread = threading.Thread(
             target=self._hw_loop, args=(source, self._stop),
             name="sdr-hw", daemon=True,
@@ -742,6 +789,7 @@ class SDRWorker:
     async def _release_source(self) -> None:
         """Stop the hardware thread and close the device (never blocks forever)."""
         self._stop.set()
+        self._wake_hw.set()
         thread, self._hw_thread = self._hw_thread, None
         loop = asyncio.get_running_loop()
         if thread is not None:
@@ -831,6 +879,8 @@ class SDRWorker:
                 if self._busy or self._closing:
                     continue
                 if self.source is not None and not self._lost.is_set():
+                    if self._standby:
+                        continue
                     streaming = (time.time() - self.last_sample_time) < 1.0
                     if streaming != self._last_streaming:
                         self._last_streaming = streaming
@@ -878,6 +928,7 @@ class SDRWorker:
     def _queue(self, fn, *args) -> None:
         with self._cmd_lock:
             self._cmds.append((fn, args))
+        self._wake_hw.set()
 
     def _apply_commands(self) -> bool:
         with self._cmd_lock:
@@ -900,10 +951,13 @@ class SDRWorker:
         scale = 1.0 / 32768.0
         last_ok = time.monotonic()
         errors = 0
+        empty_since: Optional[float] = None
+        can_pause = self.idle_standby and hasattr(src, "pause") and hasattr(src, "resume")
 
         def lost(reason: str) -> None:
             self.error = f"device lost: {reason}"
             self.state = "lost"
+            self._standby = False
             self._last_streaming = False
             print(f"SDRWorker: {self.error}")
             self._lost.set()
@@ -914,7 +968,42 @@ class SDRWorker:
                 last_ok = time.monotonic()   # a retune/rate change may stall reads
             if stop.is_set():
                 break
+            if not self.clients:
+                now_mono = time.monotonic()
+                if empty_since is None:
+                    empty_since = now_mono
+                elif can_pause and (now_mono - empty_since) >= self.idle_standby_seconds:
+                    try:
+                        src.pause()
+                    except Exception as exc:  # noqa: BLE001
+                        lost(f"pause failed: {type(exc).__name__}: {exc}")
+                        return
+                    self._standby = True
+                    self._last_streaming = False
+                    self.notify_state()
+                    while not stop.is_set() and not self.clients:
+                        self._wake_hw.clear()
+                        if self._apply_commands():
+                            last_ok = time.monotonic()
+                        if stop.is_set() or self.clients:
+                            break
+                        self._wake_hw.wait(0.25)
+                    if stop.is_set():
+                        break
+                    try:
+                        src.resume()
+                    except Exception as exc:  # noqa: BLE001
+                        lost(f"resume failed: {type(exc).__name__}: {exc}")
+                        return
+                    self._standby = False
+                    empty_since = None
+                    errors = 0
+                    last_ok = time.monotonic()
+            else:
+                empty_since = None
+
             hw_buf = self._hw_buf            # replaced by a sample-rate change
+            t_read = time.monotonic()
             try:
                 n = src.read(hw_buf)
             except Exception as exc:  # noqa: BLE001
@@ -934,19 +1023,22 @@ class SDRWorker:
                 if time.monotonic() - last_ok > NO_DATA_TIMEOUT:
                     lost(f"no samples for {NO_DATA_TIMEOUT:.0f} s")
                     return
+                if time.monotonic() - t_read < 0.001:
+                    time.sleep(0.002)
                 continue
             if errors:
                 errors = 0
                 self.error = None
                 self.notify_state()
             last_ok = time.monotonic()
-            view = hw_buf[: 2 * n]
-            if fmt == "CS16":
-                self.ring.write_cs16(view, scale)
-            elif fmt == "CF32":
-                self.ring.write_cf32(view)
-            else:  # CU8 (rtl_tcp)
-                self.ring.write_cu8(view)
+            if self.clients:
+                view = hw_buf[: 2 * n]
+                if fmt == "CS16":
+                    self.ring.write_cs16(view, scale)
+                elif fmt == "CF32":
+                    self.ring.write_cf32(view)
+                else:  # CU8 (rtl_tcp)
+                    self.ring.write_cu8(view)
             self.samples_seen += n
             self.last_sample_time = time.time()
             if not self._last_streaming:
@@ -989,6 +1081,7 @@ class SDRWorker:
             client.fft_fps = float(self.config.get("fft_fps", 20.0))
             client.audio_ptr = self.ring.total
             self.clients[session_id] = client
+            self._wake_hw.set()
         client.update(**kwargs)
         self._apply_hardware(**kwargs)
         self._auto_retune(client, kwargs)
@@ -1199,7 +1292,8 @@ class SDRWorker:
             "frequency_correction": self.ppm,
             "formats": [self.source.format] if self.source else [],
             "clients": len(self.clients),
-            "streaming": streaming,
+            "streaming": streaming and not self._standby,
+            "standby": self._standby,
             "state": self.state,
             "connected": self.source is not None and not self._lost.is_set(),
             "reconnects": self.reconnects,
@@ -1564,7 +1658,8 @@ class WorkerManager:
                 "hardware": desc.get("hardware", ""),
                 "state": w.state,
                 "connected": w.source is not None and not w._lost.is_set(),
-                "streaming": (time.time() - w.last_sample_time) < 1.0,
+                "streaming": (time.time() - w.last_sample_time) < 1.0 and not w._standby,
+                "standby": w._standby,
                 "center_freq": w.center_freq,
                 "sample_rate": w.sample_rate,
                 "clients": len(w.clients),

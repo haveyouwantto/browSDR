@@ -83,6 +83,7 @@ restoreGlobalPrefs();
 if (typeof window !== 'undefined' && window.addEventListener) {
     window.addEventListener('beforeunload', flushSavePrefs);
     window.addEventListener('pagehide', teardownSession);
+    window.addEventListener('unload', teardownSession);
     window.addEventListener('pageshow', (e) => {
         if (e && e.persisted) resumeSession();
     });

@@ -441,7 +441,43 @@ export function restoreDevicePrefs(devId) {
 
 let eventsSource = null;
 let eventsRetryTimer = null;
+let pingTimer = null;
 let reRegistering = false;
+
+function beaconUnregister(sid) {
+    if (!sid) return;
+    const url = `/unregister/${encodeURIComponent(sid)}`;
+    let sent = false;
+    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        try { sent = navigator.sendBeacon(url, ''); } catch (e) { /* ignore */ }
+    }
+    if (!sent && typeof fetch === 'function') {
+        try { fetch(url, { method: 'POST', keepalive: true }).catch(() => {}); } catch (e) { /* ignore */ }
+    }
+}
+
+function stopPingTimer() {
+    if (pingTimer !== null) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+    }
+}
+
+function startPingTimer() {
+    stopPingTimer();
+    if (typeof setInterval !== 'function' || typeof fetch !== 'function') return;
+    pingTimer = setInterval(() => {
+        if (!S.sessionId || pageUnloading || reRegistering) return;
+        const sid = S.sessionId;
+        fetch(`/api/session/${encodeURIComponent(sid)}/ping`, { method: 'POST', keepalive: true })
+            .then((res) => {
+                if (res && res.status === 404 && S.sessionId === sid && !pageUnloading && !reRegistering) {
+                    reRegisterSession();
+                }
+            })
+            .catch(() => { /* offline handled by EventSource */ });
+    }, 15000);
+}
 
 export function applyStatusUpdate(st) {
     if (!st) return;
@@ -491,6 +527,11 @@ export function applySessionUpdate(s) {
 export async function reRegisterSession() {
     if (reRegistering || pageUnloading) return;
     reRegistering = true;
+    const prevSid = S.sessionId;
+    if (prevSid) {
+        S.sessionId = null;
+        beaconUnregister(prevSid);
+    }
     const demodModeSelect = $('demod-mode');
     const spectrumCanvas = $('spectrum-canvas');
     const fftEnableCb = $('fft-enable-checkbox');
@@ -498,6 +539,10 @@ export async function reRegisterSession() {
     try {
         const qs = S.currentDeviceId ? `?device_id=${encodeURIComponent(S.currentDeviceId)}` : '';
         const data = await api(`/register${qs}`);
+        if (pageUnloading) {
+            beaconUnregister(data.session_id);
+            return;
+        }
         S.sessionId = data.session_id;
         if (data.device_id) S.currentDeviceId = data.device_id;
         if (data.devices) applyDevicesList(data.devices);
@@ -519,6 +564,7 @@ export async function reRegisterSession() {
             denoise_strength: S.denoiseStrength,
         });
         startEventStream();
+        startPingTimer();
         if (hooks.syncDecoderStream) hooks.syncDecoderStream();
         if (hooks.startFFTStream) hooks.startFFTStream();
         if (S.audioStreaming) {
@@ -550,6 +596,10 @@ export function stopEventStream() {
 
 export function teardownSession() {
     pageUnloading = true;
+    const sid = S.sessionId;
+    S.sessionId = null;
+    beaconUnregister(sid);
+    stopPingTimer();
     flushSavePrefs();
     if (controlTimer !== null) {
         clearTimeout(controlTimer);
@@ -560,17 +610,6 @@ export function teardownSession() {
     if (hooks.stopFFTStream) hooks.stopFFTStream();
     if (hooks.stopDecoderStream) hooks.stopDecoderStream();
     if (hooks.stopAudioMSE) hooks.stopAudioMSE();
-    const sid = S.sessionId;
-    S.sessionId = null;
-    if (!sid) return;
-    const url = `/unregister/${encodeURIComponent(sid)}`;
-    let sent = false;
-    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
-        try { sent = navigator.sendBeacon(url, ''); } catch (e) { /* ignore */ }
-    }
-    if (!sent && typeof fetch === 'function') {
-        try { fetch(url, { method: 'POST', keepalive: true }).catch(() => {}); } catch (e) { /* ignore */ }
-    }
 }
 
 export function resumeSession() {
@@ -623,6 +662,10 @@ export async function register() {
     const saved = readStorageJson(PREFS_KEY, {});
     const qs = saved && saved.deviceId ? `?device_id=${encodeURIComponent(saved.deviceId)}` : '';
     const data = await api(`/register${qs}`);
+    if (pageUnloading) {
+        beaconUnregister(data.session_id);
+        return;
+    }
     S.sessionId = data.session_id;
     if (data.device_id) S.currentDeviceId = data.device_id;
     S.hwCenterFreq = data.center_freq;
@@ -641,6 +684,7 @@ export async function register() {
     if (hooks.updateDisplay) hooks.updateDisplay();
     if (hooks.startFFTStream) hooks.startFFTStream();
     startEventStream();
+    startPingTimer();
     if (hooks.syncDecoderStream) hooks.syncDecoderStream();
     if (hooks.resizeCanvas) {
         hooks.resizeCanvas();

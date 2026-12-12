@@ -259,6 +259,17 @@ async def unregister(session_id: str) -> dict:
     return {"status": "ok", "dropped": _forget_client(session_id)}
 
 
+@app.post("/api/session/{session_id}/ping")
+async def api_ping_session(session_id: str) -> JSONResponse:
+    if not _backend_ready():
+        return JSONResponse({"status": "error", "detail": "worker not ready"}, 503)
+    _worker, client = _resolve_session(session_id)
+    if client is None:
+        return JSONResponse({"status": "error", "detail": "unknown session"}, 404)
+    client.touch()
+    return JSONResponse({"status": "ok"})
+
+
 @app.post("/api/session/{session_id}/device")
 async def api_switch_device(session_id: str, request: Request) -> JSONResponse:
     if manager is None:
@@ -476,6 +487,21 @@ def _release_stream(session_id: str, token: object, *, drop_always: bool = False
         _forget_client(session_id)
 
 
+class _SafeStreamingResponse(StreamingResponse):
+    """Ensure ``body_iterator.aclose()`` runs even when ``stream_response`` exits on cancel/OSError."""
+
+    async def stream_response(self, send) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            aclose = getattr(self.body_iterator, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except BaseException:  # noqa: BLE001
+                    pass
+
+
 def _frame(payload: bytes) -> bytes:
     return dsp.slip_frame(payload)
 
@@ -576,7 +602,7 @@ async def get_fft_bin_stream(session_id: str) -> Response:
     if _backend_ready() and _resolve_session(session_id) == (None, None):
         return JSONResponse({"detail": "unknown session"}, 404)
     token = _acquire_stream(session_id)
-    return StreamingResponse(
+    return _SafeStreamingResponse(
         _stream_guard(
             fft_bin_stream(session_id),
             on_close=lambda: _release_stream(session_id, token, drop_always=True),
@@ -638,7 +664,7 @@ async def get_fft_stream(session_id: str) -> Response:
     if _backend_ready() and _resolve_session(session_id) == (None, None):
         return JSONResponse({"detail": "unknown session"}, 404)
     token = _acquire_stream(session_id)
-    return StreamingResponse(
+    return _SafeStreamingResponse(
         _stream_guard(
             fft_stream(session_id),
             on_close=lambda: _release_stream(session_id, token, drop_always=True),
@@ -705,14 +731,13 @@ async def events_stream(session_id: str):
                     {"status": st, "session": sess}, separators=(",", ":")
                 )
                 yield f"event: state\ndata: {payload}\n\n"
-            client.touch()
+                client.touch()
 
             try:
                 await asyncio.wait_for(ev.wait(), timeout=STREAM_KEEPALIVE_SEC)
                 await asyncio.sleep(0.03)
             except asyncio.TimeoutError:
                 yield ": keepalive\n\n"
-                client.touch()
     finally:
         hub.unsubscribe_state(token)
 
@@ -720,7 +745,7 @@ async def events_stream(session_id: str):
 @app.get("/stream/events/{session_id}")
 async def get_events_stream(session_id: str) -> StreamingResponse:
     token = _acquire_stream(session_id)
-    return StreamingResponse(
+    return _SafeStreamingResponse(
         _stream_guard(
             events_stream(session_id),
             on_close=lambda: _release_stream(session_id, token, drop_always=False),
@@ -818,7 +843,7 @@ async def decoder_stream(session_id: str):
 async def get_decoder_stream(session_id: str) -> Response:
     if _backend_ready() and _resolve_session(session_id) == (None, None):
         return JSONResponse({"detail": "unknown session"}, 404)
-    return StreamingResponse(
+    return _SafeStreamingResponse(
         _stream_guard(decoder_stream(session_id)),
         media_type="application/octet-stream",
         headers={
@@ -926,7 +951,7 @@ def _session_output_rate(session_id: str) -> int:
 async def audio_mp3_view(session_id: str) -> Response:
     if _backend_ready() and _resolve_session(session_id) == (None, None):
         return JSONResponse({"detail": "unknown session"}, 404)
-    return StreamingResponse(
+    return _SafeStreamingResponse(
         _stream_guard(mp3_generator(session_id)),
         media_type="audio/mpeg",
         headers={"Cache-Control": "no-store"},
@@ -939,7 +964,7 @@ async def audio_webm_view(session_id: str) -> Response:
         return JSONResponse({"detail": "unknown session"}, 404)
     if not opus_webm.available():
         return Response(status_code=501, content=b"opus encoder unavailable")
-    return StreamingResponse(
+    return _SafeStreamingResponse(
         _stream_guard(webm_opus_generator(session_id)),
         media_type='audio/webm; codecs="opus"',
         headers={"Cache-Control": "no-store"},
@@ -952,7 +977,7 @@ async def audio_pcm_view(session_id: str) -> Response:
     if _backend_ready() and _resolve_session(session_id) == (None, None):
         return JSONResponse({"detail": "unknown session"}, 404)
     rate = _session_output_rate(session_id)
-    return StreamingResponse(
+    return _SafeStreamingResponse(
         _stream_guard(pcm_generator(session_id, wav_header=False)),
         media_type="application/octet-stream",
         headers={
@@ -970,7 +995,7 @@ async def audio_wav_view(session_id: str) -> Response:
     if _backend_ready() and _resolve_session(session_id) == (None, None):
         return JSONResponse({"detail": "unknown session"}, 404)
     rate = _session_output_rate(session_id)
-    return StreamingResponse(
+    return _SafeStreamingResponse(
         _stream_guard(pcm_generator(session_id, wav_header=True)),
         media_type="audio/wav",
         headers={

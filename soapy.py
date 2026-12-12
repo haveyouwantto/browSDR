@@ -332,6 +332,10 @@ class SoapyRx:
         self._mtu = 0
         self._active = False
         self._lock = threading.RLock()
+        self._buffs = (ctypes.c_void_p * 1)()
+        self._flags = ctypes.c_int(0)
+        self._time_ns = ctypes.c_longlong(0)
+        self._last_buf_ptr = 0
 
         self._info = _kwargs_to_dict(self._l.SoapySDRDevice_getHardwareInfo(self._dev))
         self.driver = (self._l.SoapySDRDevice_getDriverKey(self._dev) or b"").decode()
@@ -501,13 +505,16 @@ class SoapyRx:
             # request with STREAM_ERROR (-12, "unexpected hardware or receiver
             # state"), which the worker sees as a lost device. Keep the clamp.
             n = min(len(buffer) // 2, self._mtu)
-            ptr = ctypes.cast(buffer.ctypes.data, ctypes.c_void_p)
-            buffs = (ctypes.c_void_p * 1)(ptr)
-            flags = ctypes.c_int(0)
-            time_ns = ctypes.c_longlong(0)
+            addr = buffer.ctypes.data
+            if addr != self._last_buf_ptr:
+                self._buffs[0] = addr
+                self._last_buf_ptr = addr
+            self._flags.value = 0
+            self._time_ns.value = 0
             ret = self._l.SoapySDRDevice_readStream(
-                self._dev, self._stream, buffs, n,
-                ctypes.byref(flags), ctypes.byref(time_ns), self.read_timeout_us,
+                self._dev, self._stream, self._buffs, n,
+                ctypes.byref(self._flags), ctypes.byref(self._time_ns),
+                self.read_timeout_us,
             )
             if ret > 0:
                 return ret
@@ -522,6 +529,33 @@ class SoapyRx:
                 f"readStream: {_ERRORS.get(ret, ret)}"
                 f" ({(self._l.SoapySDRDevice_lastError() or b'').decode()})"
             )
+
+    def pause_stream(self) -> None:
+        """Deactivate the stream while idle (keeps device handle open)."""
+        with self._lock:
+            if self._stream is None or not self._active:
+                return
+            code = self._l.SoapySDRDevice_deactivateStream(self._dev, self._stream, 0, 0)
+            self._active = False
+            if code != 0:
+                self._l.SoapySDRDevice_closeStream(self._dev, self._stream)
+                self._stream = None
+
+    def resume_stream(self) -> None:
+        """Reactivate the stream (recreating it if the driver requires)."""
+        with self._lock:
+            if self._stream is None:
+                self._open_stream()
+                return
+            if self._active:
+                return
+            code = self._l.SoapySDRDevice_activateStream(self._dev, self._stream, 0, 0, 0)
+            if code != 0:
+                self._l.SoapySDRDevice_closeStream(self._dev, self._stream)
+                self._stream = None
+                self._open_stream()
+            else:
+                self._active = True
 
     def restart_stream(self) -> None:
         """Recreate the stream (needed by some drivers after a rate change)."""
