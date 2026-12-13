@@ -16,14 +16,25 @@ from .channelizer import Capture, band_power, runs
 RATE = 20_000_000
 
 
+# 6 GHz channel numbers overlap 2.4 GHz ones; a +1000 offset keeps the key unique.
+SIX_GHZ_BASE = 1000
+
+
 def channel_freq(ch: int) -> int:
+    if ch >= SIX_GHZ_BASE:
+        return 5_950_000_000 + 5_000_000 * (ch - SIX_GHZ_BASE)
     if ch == 14:
         return 2_484_000_000
     return (2_407_000_000 if ch < 14 else 5_000_000_000) + 5_000_000 * ch
 
 
+def channel_label(ch: int) -> int:
+    return ch - SIX_GHZ_BASE if ch >= SIX_GHZ_BASE else ch
+
+
 CHANNELS = {c: channel_freq(c) for c in
-            [*range(1, 15), *range(36, 65, 4), *range(100, 145, 4), *range(149, 166, 4)]}
+            [*range(1, 15), *range(36, 65, 4), *range(100, 145, 4), *range(149, 166, 4),
+             *(SIX_GHZ_BASE + c for c in range(1, 234, 4))]}
 
 
 def channelise(capture: Capture, fs: float, offset: float) -> np.ndarray:
@@ -37,6 +48,27 @@ def channelise(capture: Capture, fs: float, offset: float) -> np.ndarray:
 
 # -- MAC layer ---------------------------------------------------------------
 
+_CIPHERS = {1: "WEP-40", 2: "TKIP", 4: "CCMP", 5: "WEP-104", 6: "AES-CMAC",
+            8: "GCMP", 9: "GCMP-256", 10: "CCMP-256", 11: "BIP-GMAC-128",
+            12: "BIP-GMAC-256", 13: "BIP-CMAC-256"}
+_AKMS = {1: "WPA2-EAP", 2: "WPA2-PSK", 3: "FT-WPA2-EAP", 4: "FT-WPA2-PSK",
+         5: "WPA2-EAP", 6: "WPA2-PSK", 7: "TDLS", 8: "WPA3-SAE", 9: "FT-WPA3-SAE",
+         10: "AP-PEER-KEY", 11: "WPA2-EAP-192", 12: "WPA2-EAP-192",
+         13: "FT-WPA2-EAP-192", 14: "FILS-SHA256", 15: "FILS-SHA384",
+         16: "FT-FILS-SHA256", 17: "FT-FILS-SHA384", 18: "OWE",
+         19: "FT-WPA2-PSK-384", 20: "WPA2-PSK-384", 24: "WPA3-SAE-EXT",
+         25: "FT-WPA3-SAE-EXT"}
+
+_HT_RATES_20 = (6.5, 13, 19.5, 26, 39, 52, 58.5, 65)
+_VHT_RATES_20 = _HT_RATES_20 + (78, 86.7)
+_HE_RATES_20 = (8.6, 17.2, 25.8, 34.4, 51.6, 68.8, 77.4, 86.0,
+                103.2, 114.7, 129.0, 143.4)
+_EHT_RATES_20 = _HE_RATES_20 + (154.9, 172.1)
+# data subcarriers per bandwidth; the rates above are for the 20 MHz column
+_HT_VHT_CARRIERS = {20: 52, 40: 108, 80: 234, 160: 468}
+_HE_CARRIERS = {20: 234, 40: 468, 80: 980, 160: 1960, 320: 3920}
+
+
 def parse_frame(psdu: bytes) -> dict | None:
     """Parse a beacon or probe response whose FCS is correct."""
     if len(psdu) < 40 or zlib.crc32(psdu[:-4]).to_bytes(4, "little") != psdu[-4:]:
@@ -47,7 +79,21 @@ def parse_frame(psdu: bytes) -> dict | None:
     out = {"type": "beacon" if psdu[0] == 0x80 else "probe resp",
            "bssid": ":".join(f"{b:02X}" for b in psdu[16:22]),
            "ssid": "", "channel": None}
-    security = []
+    if len(psdu) >= 36:
+        out["beacon_interval"] = round(int.from_bytes(psdu[32:34], "little") * 1.024)
+        out["uptime"] = int(int.from_bytes(psdu[24:32], "little") / 1e6)
+
+    rates, security = [], []
+    ht_cap = ht_op = vht_cap = vht_op = None
+    he_cap = he_op = eht_cap = eht_op = None
+    he_6ghz_width = he_6ghz_channel = None
+    ds_channel = None
+    rsn = None
+    country = country_env = country_power = None
+    stations = util = admission = None
+    dtim = None
+    wpa = wmm = wps = False
+
     i, body = 36, psdu[:-4]
     while i + 2 <= len(body):
         tag, n = body[i], body[i + 1]
@@ -56,29 +102,355 @@ def parse_frame(psdu: bytes) -> dict | None:
             break
         if tag == 0:
             out["ssid"] = val.rstrip(b"\0").decode("utf-8", "replace")
+        elif tag in (1, 50):                        # supported / extended rates
+            rates += [(b & 0x7F) * 0.5 for b in val if b & 0x7F]
         elif tag == 3 and n == 1:
-            out["channel"] = val[0]
-        elif tag == 61 and n >= 1 and out["channel"] is None:
-            out["channel"] = val[0]                  # HT operation (5 GHz)
-        elif tag == 48 and n >= 8:
-            security += _akm(val)
-        elif tag == 221 and val[:4] == b"\x00\x50\xf2\x01":
-            security.append("WPA")
+            ds_channel = val[0]
+        elif tag == 5 and n >= 2:
+            dtim = val[1]
+        elif tag == 7 and n >= 3:
+            code = val[:2].decode("ascii", "replace").strip()
+            if code:
+                country = code
+            country_env = {0x20: "", ord("I"): "indoor", ord("O"): "outdoor"}.get(val[2], "")
+            powers, j = [], 3
+            while j + 3 <= n and val[j] != 201:      # country extension triplet
+                powers.append(val[j + 2] - 256 if val[j + 2] > 127 else val[j + 2])
+                j += 3
+            if powers:
+                country_power = max(powers)
+        elif tag == 11 and n >= 5:                  # QBSS load
+            stations = int.from_bytes(val[0:2], "little")
+            util = round(val[2] * 100 / 255, 1)
+            admission = int.from_bytes(val[3:5], "little")
+        elif tag == 45 and n >= 26:
+            ht_cap = val
+        elif tag == 48 and n >= 2:
+            rsn = val
+        elif tag == 61 and n >= 2:
+            ht_op = val
+        elif tag == 191 and n >= 12:
+            vht_cap = val
+        elif tag == 192 and n >= 5:
+            vht_op = val
+        elif tag == 221 and val[:3] == b"\x00\x50\xf2" and len(val) >= 4:
+            kind = val[3]
+            if kind == 1:
+                wpa = True
+            elif kind == 2:
+                wmm = True
+            elif kind == 4:
+                wps = True
+        elif tag == 255 and n >= 2:
+            ext, ext_val = val[0], val[1:]
+            if ext == 35 and len(ext_val) >= 17:
+                he_cap = ext_val
+            elif ext == 36 and len(ext_val) >= 6:
+                he_op = ext_val
+            elif ext == 106 and len(ext_val) >= 5:
+                eht_op = ext_val
+            elif ext == 108 and len(ext_val) >= 11:
+                eht_cap = ext_val
         i += 2 + n
+
+    # -- channel, band and bandwidth -----------------------------------------
+    channel = ds_channel
+    if ht_op is not None:
+        channel = ht_op[0] if channel is None else channel
+    if he_op is not None:
+        params = int.from_bytes(he_op[0:4], "little")
+        pos = 6
+        if params & (1 << 14):                      # VHT operation information
+            pos += 3
+        if params & (1 << 15):                      # co-hosted BSSID indicator
+            pos += 1
+        if params & (1 << 17) and len(he_op) >= pos + 5:   # 6 GHz operation info
+            six = he_op[pos:pos + 5]
+            he_6ghz_channel = six[0]
+            he_6ghz_width = (20, 40, 80, 160)[six[1] & 3]
+            channel = he_6ghz_channel
+
+    six_ghz = he_6ghz_channel is not None
+    band = "6 GHz" if six_ghz else ("5 GHz" if channel is not None and channel > 14 else
+                                    "2.4 GHz" if channel is not None else
+                                    "5 GHz" if (vht_cap or eht_cap) else "")
+
+    width = None
+    if ht_op is not None:
+        width = 40 if (ht_op[1] & 3) in (1, 3) else 20
+    elif ht_cap is not None and int.from_bytes(ht_cap[0:2], "little") & 0x0002:
+        width = 20                                # capable of 40, operation unknown
+    if vht_op is not None:
+        width = {0: width or 20, 1: 80, 2: 160, 3: "80+80"}.get(vht_op[0], width)
+    if he_6ghz_width is not None:
+        width = he_6ghz_width
+    if eht_op is not None and eht_op[0] & 0x01 and len(eht_op) >= 8:
+        ewidth = eht_op[5] & 0x07                 # EHT operation information
+        width = (20, 40, 80, 160, 320)[ewidth] if ewidth < 5 else width
+    if width is None and (channel is not None or ht_cap or vht_cap or he_cap or eht_cap):
+        width = 20
+
+    # -- PHY generation -------------------------------------------------------
+    if eht_cap is not None:
+        wifi, phy = "Wi-Fi 7", "802.11be"
+    elif he_cap is not None:
+        wifi, phy = ("Wi-Fi 6E" if six_ghz else "Wi-Fi 6"), "802.11ax"
+    elif vht_cap is not None:
+        wifi, phy = "Wi-Fi 5", "802.11ac"
+    elif ht_cap is not None:
+        wifi, phy = "Wi-Fi 4", "802.11n"
+    elif band == "2.4 GHz":
+        wifi, phy = "802.11b/g", "802.11b/g"
+    elif band == "5 GHz":
+        wifi, phy = "802.11a", "802.11a"
+    else:
+        wifi = phy = ""
+
+    # -- security -------------------------------------------------------------
+    rsn_info = _parse_rsn(rsn) if rsn else None
+    if wpa:
+        security.append("WPA")
+    if rsn_info:
+        akms = rsn_info["akm"] or ["RSN"]
+        if "WPA2-PSK" in akms and "WPA3-SAE" in akms:
+            akms = ["WPA2/WPA3-PSK"] + [a for a in akms
+                                         if a not in ("WPA2-PSK", "WPA3-SAE")]
+        security += akms
     if not security:
         security = ["WEP" if capability & 0x10 else "open"]
-    out["security"] = "/".join(dict.fromkeys(security))
+
+    # -- useful extras --------------------------------------------------------
+    max_rate = streams = None
+    if width is not None:
+        if eht_cap is not None:
+            max_rate, streams = _eht_max_rate(eht_cap, width)
+        elif he_cap is not None:
+            max_rate, streams = _he_max_rate(he_cap, width)
+        elif vht_cap is not None:
+            max_rate, streams = _vht_max_rate(vht_cap, width)
+        elif ht_cap is not None:
+            max_rate, streams = _ht_max_rate(ht_cap, width)
+    if max_rate is None and rates:
+        max_rate = max(rates)
+
+    out.update({
+        "channel": channel, "band": band, "width": width, "wifi": wifi, "phy": phy,
+        "security": "/".join(dict.fromkeys(security)),
+    })
+    if channel is not None:
+        freq = (5_950_000_000 + 5_000_000 * channel if six_ghz
+                else channel_freq(channel))
+        out["freq_mhz"] = round(freq / 1e6, 1)
+    if max_rate is not None:
+        out["max_rate"] = round(max_rate, 1)
+    if streams:
+        out["streams"] = streams
+    speed_text = _max_speed_text(band, rates, width, ht_cap, vht_cap, he_cap, eht_cap)
+    if speed_text:
+        out["max_speed"] = speed_text
+    if rsn_info and rsn_info["pmf"]:
+        out["pmf"] = rsn_info["pmf"]
+    if wps:
+        out["wps"] = True
+    if wmm:
+        out["wmm"] = True
+    if country:
+        out["country"] = country
+    if country_env:
+        out["country_env"] = country_env
+    if country_power is not None:
+        out["country_power"] = country_power
+    if stations is not None:
+        out["stations"] = stations
+    if util is not None:
+        out["util"] = util
+    if admission is not None and admission != 0xFFFF:
+        out["admission"] = admission
+    if dtim is not None:
+        out["dtim"] = dtim
     return out
 
 
-def _akm(rsn: bytes) -> list:
-    names = {1: "WPA2-EAP", 2: "WPA2-PSK", 5: "WPA2-EAP", 6: "WPA2-PSK",
-             8: "WPA3-SAE", 12: "WPA3-EAP", 18: "OWE"}
-    pairs = int.from_bytes(rsn[6:8], "little")
-    i = 8 + 4 * pairs
-    count = int.from_bytes(rsn[i:i + 2], "little")
-    out = [names.get(rsn[i + 5 + 4 * k], "RSN") for k in range(count) if i + 5 + 4 * k < len(rsn)]
-    return out or ["RSN"]
+def _suite(suite: bytes, names: dict, wpa_names: dict | None = None) -> str:
+    if len(suite) < 4:
+        return ""
+    if suite[:3] == b"\x00\x0f\xac":
+        return names.get(suite[3], f"{suite[3]:02X}")
+    if suite[:3] == b"\x00\x50\xf2":
+        return (wpa_names or names).get(suite[3], "WPA")
+    if suite[:3] == b"\x50\x6f\x9a" and suite[3] == 2:
+        return "DPP"
+    return suite.hex().upper()
+
+
+def _parse_rsn(rsn: bytes) -> dict:
+    """RSN element: AKMs, ciphers and management-frame protection."""
+    info = {"version": None, "group": "", "pairwise": [], "akm": [],
+            "caps": 0, "pmf": ""}
+    if len(rsn) < 2:
+        return info
+    info["version"] = int.from_bytes(rsn[0:2], "little")
+    if len(rsn) < 6:
+        return info
+    info["group"] = _suite(rsn[2:6], _CIPHERS)
+    pos = 6
+    if pos + 2 > len(rsn):
+        return info
+    count = int.from_bytes(rsn[pos:pos + 2], "little")
+    pos += 2
+    for _ in range(count):
+        if pos + 4 > len(rsn):
+            return info
+        info["pairwise"].append(_suite(rsn[pos:pos + 4], _CIPHERS))
+        pos += 4
+    if pos + 2 > len(rsn):
+        return info
+    count = int.from_bytes(rsn[pos:pos + 2], "little")
+    pos += 2
+    for _ in range(count):
+        if pos + 4 > len(rsn):
+            return info
+        info["akm"].append(_suite(rsn[pos:pos + 4], _AKMS,
+                                  {1: "WPA-EAP", 2: "WPA-PSK"}))
+        pos += 4
+    if pos + 2 <= len(rsn):
+        info["caps"] = int.from_bytes(rsn[pos:pos + 2], "little")
+        if info["caps"] & 0x0080:
+            info["pmf"] = "required"
+        elif info["caps"] & 0x0040:
+            info["pmf"] = "capable"
+    return info
+
+
+def _width_mhz(width) -> int:
+    if width == "80+80":
+        return 160                               # two 80 MHz segments
+    return int(width or 20)
+
+
+def _best_rate(pairs, table, width, sgi: bool,
+               carriers: dict) -> tuple[float | None, int | None]:
+    """Highest PHY rate and the largest number of spatial streams."""
+    base = carriers[20]
+    factor = carriers.get(_width_mhz(width), base) / base
+    factor *= 10 / 9 if sgi else 1.0
+    best = 0.0
+    stream_count = 0
+    for nss, mcs in pairs:
+        if nss > 0 and 0 <= mcs < len(table):
+            stream_count = max(stream_count, nss)
+            best = max(best, table[mcs] * nss * factor)
+    return best or None, stream_count or None
+
+
+def _ht_max_rate(cap: bytes, width) -> tuple[float | None, int | None]:
+    if len(cap) < 13:
+        return None, None
+    info = int.from_bytes(cap[0:2], "little")
+    mask = int.from_bytes(cap[3:13], "little")
+    sgi = bool(info & (0x20 if _width_mhz(width) <= 20 else 0x40))
+    pairs = []
+    for nss in range(1, 5):
+        highest = None
+        for mcs in range((nss - 1) * 8, nss * 8):
+            if mask & (1 << mcs):
+                highest = mcs & 7
+        if highest is not None:
+            pairs.append((nss, highest))
+    return _best_rate(pairs, _HT_RATES_20, width, sgi, _HT_VHT_CARRIERS)
+
+
+def _vht_max_rate(cap: bytes, width) -> tuple[float | None, int | None]:
+    if len(cap) < 6:
+        return None, None
+    info = int.from_bytes(cap[0:4], "little")
+    rx_map = int.from_bytes(cap[4:6], "little")
+    sgi = bool(info & (0x20 if _width_mhz(width) <= 80 else 0x40))
+    pairs = []
+    for nss in range(1, 9):
+        code = (rx_map >> (2 * (nss - 1))) & 3
+        if code != 3:
+            pairs.append((nss, {0: 7, 1: 8, 2: 9}[code]))
+    return _best_rate(pairs, _VHT_RATES_20, width, sgi, _HT_VHT_CARRIERS)
+
+
+def _he_max_rate(cap: bytes, width) -> tuple[float | None, int | None]:
+    # HE capability: 6 MAC + 11 PHY bytes, then two 2-byte maps per bandwidth.
+    if len(cap) < 19:
+        return None, None
+    w = _width_mhz(width)
+    offset = 25 if width == "80+80" else 21 if w >= 160 else 17
+    if offset + 2 > len(cap):
+        offset = 17
+    rx_map = int.from_bytes(cap[offset:offset + 2], "little")
+    pairs = []
+    for nss in range(1, 9):
+        code = (rx_map >> (2 * (nss - 1))) & 3
+        if code != 3:
+            pairs.append((nss, {0: 7, 1: 9, 2: 11}[code]))
+    return _best_rate(pairs, _HE_RATES_20, width, False, _HE_CARRIERS)
+
+
+def _eht_max_rate(cap: bytes, width) -> tuple[float | None, int | None]:
+    # EHT capability: 11 fixed bytes, then 3-byte MCS/NSS maps per bandwidth.
+    if len(cap) < 14:
+        return None, None
+    w = _width_mhz(width)
+    group = 0 if w <= 80 else 1 if w < 320 else 2
+    offset = 11 + 3 * group
+    if offset + 3 > len(cap):
+        offset = 11
+    b0, b1, b2 = cap[offset:offset + 3]
+    pairs = []
+    for mcs, nss in ((9, b0 & 0x0F), (11, b1 & 0x0F), (13, b2 & 0x0F)):
+        if nss:
+            pairs.append((nss, mcs))
+    return _best_rate(pairs, _EHT_RATES_20, width, False, _HE_CARRIERS)
+
+
+
+
+def _speed_rate(rate: float) -> str:
+    return f"{rate:.0f}" if rate >= 100 else f"{rate:g}"
+
+
+def _mode_width(width, maximum: int):
+    """Width usable by one PHY generation; keep ``80+80`` when it fits."""
+    if width == "80+80" and maximum >= 160:
+        return width
+    return min(_width_mhz(width), maximum)
+
+
+def _max_speed_text(band, rates, width, ht_cap, vht_cap, he_cap, eht_cap) -> str:
+    """Per-generation maxima, e.g. ``b11/g54/n300(2)/ax574(2)``."""
+    parts = []
+
+    def add(prefix: str, result) -> None:
+        rate, nss = result
+        if rate:
+            parts.append(f"{prefix}{_speed_rate(rate)}" + (f"({nss})" if nss else ""))
+
+    if band == "2.4 GHz":
+        b = max((r for r in rates if r in (1.0, 2.0, 5.5, 11.0)), default=None)
+        g = max((r for r in rates if r >= 6), default=None)
+        if b is not None:
+            parts.append("b" + _speed_rate(b))
+        if g is not None:
+            parts.append("g" + _speed_rate(g))
+    elif band == "5 GHz":
+        a = max((r for r in rates if r >= 6), default=None)
+        if a is not None:
+            parts.append("a" + _speed_rate(a))
+
+    if ht_cap is not None and band in ("2.4 GHz", "5 GHz"):
+        add("n", _ht_max_rate(ht_cap, _mode_width(width, 40)))
+    if vht_cap is not None and band == "5 GHz":
+        add("ac", _vht_max_rate(vht_cap, _mode_width(width, 160)))
+    if he_cap is not None:
+        add("ax", _he_max_rate(he_cap, _mode_width(width, 160)))
+    if eht_cap is not None:
+        add("be", _eht_max_rate(eht_cap, _mode_width(width, 320)))
+    return "/".join(parts)
 
 
 # -- 802.11b, 1 Mb/s ----------------------------------------------------------
@@ -360,9 +732,9 @@ def _decode_on(iq: np.ndarray, fs: float, center: float, start: int, stop: int,
         found = decode_dsss(x, burst=True)
     for f in found:
         f["level_dbfs"] = round(10 * np.log10(f.pop("level") + 1e-20), 1)
-        f["heard_on"] = channel
+        f["heard_on"] = channel_label(channel)
         if f["channel"] is None:
-            f["channel"] = channel
+            f["channel"] = channel_label(channel)
     return found
 
 
@@ -372,7 +744,9 @@ def decode_burst(iq: np.ndarray, fs: float, center: float, start: int, stop: int
     found = _decode_on(iq, fs, center, start, stop, channel)
     if found or stop - start < 1e-3 * fs:
         return found
-    for other in (channel - 1, channel + 1):
+    # 6 GHz channel numbers are 4 apart; 2.4/5 GHz ones are 1 apart
+    step = 4 if channel >= SIX_GHZ_BASE else 1
+    for other in (channel - step, channel + step):
         # the loudest channel number can be one off when transmissions overlap
         if other in CHANNELS and abs(CHANNELS[other] - center) <= fs / 2 - 6e6:
             found = _decode_on(iq, fs, center, start, stop, other)
@@ -387,7 +761,7 @@ def scan_channel(capture: Capture, fs: float, center: float, channel: int) -> li
     found = decode_ofdm(x) + (decode_dsss(x) if channel <= 14 else [])
     for f in found:
         f["level_dbfs"] = round(10 * np.log10(f.pop("level") + 1e-20), 1)
-        f["heard_on"] = channel
+        f["heard_on"] = channel_label(channel)
         if f["channel"] is None:
-            f["channel"] = channel
+            f["channel"] = channel_label(channel)
     return found

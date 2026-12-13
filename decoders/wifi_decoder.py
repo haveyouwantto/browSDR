@@ -16,6 +16,17 @@ _REF = {"1M DSSS": [[-1, 0], [1, 0]], "6M OFDM": [[-1, 0], [1, 0]],
         "24M OFDM": [[a / 3.162, b / 3.162] for a in (-3, -1, 1, 3) for b in (-3, -1, 1, 3)]}
 
 
+def _num(value, digits: int = 1) -> str:
+    if value is None or value == "":
+        return ""
+    return f"{value:.{digits}f}".rstrip("0").rstrip(".")
+
+
+def _wifi(ap: dict) -> str:
+    name, phy = ap.get("wifi", ""), ap.get("phy", "")
+    return f"{name} ({phy})" if phy and phy != name else name
+
+
 class WiFiDecoder(DataDecoder):
     modes = ("WIFI",)
     titles = {"WIFI": "Wi-Fi beacons"}
@@ -114,8 +125,13 @@ class WiFiDecoder(DataDecoder):
         now = time.time()
         with self._lock:
             rows = sorted(self._aps.values(), key=lambda a: a["level_dbfs"], reverse=True)
-            table = [[a.get("ssid") or "<hidden>", a["bssid"], a["channel"], a["security"],
-                      a["rate"], f"{a['level_dbfs']:.1f}", a["count"], f"{now - a['seen']:.0f}"]
+            table = [[a.get("ssid") or "<hidden>", a["bssid"], a.get("channel", ""),
+                      _num(a.get("freq_mhz")), a.get("band", ""),
+                      a.get("width", ""), _wifi(a), a.get("streams", ""),
+                      a.get("max_speed", ""), a.get("security", ""), a.get("pmf", ""),
+                      a.get("rate", ""), f"{a['level_dbfs']:.1f}", _num(a.get("util")),
+                      a.get("stations", ""), a.get("country", ""),
+                      a["count"], f"{now - a['seen']:.0f}"]
                      for a in rows[:100]]
         points, rate = self._points
         return [
@@ -125,5 +141,7 @@ class WiFiDecoder(DataDecoder):
             {"id": "note", "type": "text", "label": "Status", "value": self._note},
             {"id": "count", "type": "metric", "label": "Access points", "value": str(len(rows)), "unit": ""},
             self.build_table("networks", "Networks",
-                             ["SSID", "BSSID", "Ch", "Security", "Rate", "dBFS", "Seen", "Age s"], table),
+                             ["SSID", "BSSID", "Ch", "Freq MHz", "Band", "Width MHz", "Wi-Fi",
+                              "Streams", "Speed", "Security", "PMF", "Rate", "dBFS",
+                              "Util %", "Clients", "Country", "Seen", "Age s"], table),
         ]
