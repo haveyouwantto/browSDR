@@ -212,3 +212,14 @@ Per audio service it writes `audio_<sid>.bin` (the raw coded MSC stream — exac
 node tests/test_bandplan.js             # Band-plan data & lane layout
 node tests/test_gestures.js             # Waterfall gestures, dial & audio toggle
 ```
+
+## DSP benchmark
+
+```bash
+.venv/bin/python bench_dsp.py          # full run
+.venv/bin/python bench_dsp.py --quick  # shorter run
+.venv/bin/python bench_dsp.py --json   # machine-readable output
+```
+
+Benchmarks FFTs, the stateless and incremental spectrum paths, the main
+demodulators and the Wiener denoiser. It does not open radio hardware.
