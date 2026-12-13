@@ -86,7 +86,7 @@ def parse_frame(psdu: bytes) -> dict | None:
     rates, security = [], []
     ht_cap = ht_op = vht_cap = vht_op = None
     he_cap = he_op = eht_cap = eht_op = None
-    he_6ghz_width = he_6ghz_channel = None
+    he_6ghz_width = he_6ghz_channel = he_vht_width = None
     ds_channel = None
     rsn = None
     country = country_env = country_power = None
@@ -161,6 +161,8 @@ def parse_frame(psdu: bytes) -> dict | None:
         params = int.from_bytes(he_op[0:4], "little")
         pos = 6
         if params & (1 << 14):                      # VHT operation information
+            if len(he_op) >= pos + 3:
+                he_vht_width = {1: 80, 2: 160, 3: "80+80"}.get(he_op[pos])
             pos += 3
         if params & (1 << 15):                      # co-hosted BSSID indicator
             pos += 1
@@ -182,6 +184,8 @@ def parse_frame(psdu: bytes) -> dict | None:
         width = 20                                # capable of 40, operation unknown
     if vht_op is not None:
         width = {0: width or 20, 1: 80, 2: 160, 3: "80+80"}.get(vht_op[0], width)
+    elif he_vht_width is not None:
+        width = he_vht_width
     if he_6ghz_width is not None:
         width = he_6ghz_width
     if eht_op is not None and eht_op[0] & 0x01 and len(eht_op) >= 8:
@@ -744,14 +748,16 @@ def decode_burst(iq: np.ndarray, fs: float, center: float, start: int, stop: int
     found = _decode_on(iq, fs, center, start, stop, channel)
     if found or stop - start < 1e-3 * fs:
         return found
-    # 6 GHz channel numbers are 4 apart; 2.4/5 GHz ones are 1 apart
-    step = 4 if channel >= SIX_GHZ_BASE else 1
-    for other in (channel - step, channel + step):
-        # the loudest channel number can be one off when transmissions overlap
-        if other in CHANNELS and abs(CHANNELS[other] - center) <= fs / 2 - 6e6:
+    # 5/6 GHz channel numbers are 4 apart, 2.4 GHz ones are 1 apart.  A
+    # 160 MHz transmission can be loudest on any of its eight 20 MHz channels.
+    step, span = (1, 4) if channel <= 14 else (4, 7)
+    for n in range(1, span + 1):
+        for other in (channel - n * step, channel + n * step):
+            if other not in CHANNELS or abs(CHANNELS[other] - center) > fs / 2 - 6e6:
+                continue
             found = _decode_on(iq, fs, center, start, stop, other)
             if found:
-                break
+                return found
     return found
 
 
