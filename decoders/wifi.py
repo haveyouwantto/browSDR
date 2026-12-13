@@ -80,8 +80,12 @@ def parse_frame(psdu: bytes) -> dict | None:
            "bssid": ":".join(f"{b:02X}" for b in psdu[16:22]),
            "ssid": "", "channel": None}
     if len(psdu) >= 36:
-        out["beacon_interval"] = round(int.from_bytes(psdu[32:34], "little") * 1.024)
-        out["uptime"] = int(int.from_bytes(psdu[24:32], "little") / 1e6)
+        interval_tu = int.from_bytes(psdu[32:34], "little")
+        tsf = int.from_bytes(psdu[24:32], "little")
+        out["beacon_interval_tu"] = interval_tu
+        out["beacon_interval"] = round(interval_tu * 1.024)
+        out["tsf_us"] = tsf
+        out["uptime"] = int(tsf / 1e6)
 
     rates, security = [], []
     ht_cap = ht_op = vht_cap = vht_op = None
@@ -91,7 +95,10 @@ def parse_frame(psdu: bytes) -> dict | None:
     rsn = None
     country = country_env = country_power = None
     stations = util = admission = None
-    dtim = None
+    dtim_count = dtim_period = None
+    bss_color = None
+    bss_color_partial = bss_color_disabled = False
+    twt_required = False
     wpa = wmm = wps = False
 
     i, body = 36, psdu[:-4]
@@ -107,7 +114,7 @@ def parse_frame(psdu: bytes) -> dict | None:
         elif tag == 3 and n == 1:
             ds_channel = val[0]
         elif tag == 5 and n >= 2:
-            dtim = val[1]
+            dtim_count, dtim_period = val[0], val[1]
         elif tag == 7 and n >= 3:
             code = val[:2].decode("ascii", "replace").strip()
             if code:
@@ -153,12 +160,28 @@ def parse_frame(psdu: bytes) -> dict | None:
                 eht_cap = ext_val
         i += 2 + n
 
+    twt = []
+    if he_cap is not None:
+        if he_cap[0] & 0x02:
+            twt.append("req")
+        if he_cap[0] & 0x04:
+            twt.append("resp")
+        if len(he_cap) >= 3 and he_cap[2] & 0x10:
+            twt.append("bcast")
+        if len(he_cap) >= 4 and he_cap[3] & 0x40:
+            twt.append("flex")
+
     # -- channel, band and bandwidth -----------------------------------------
     channel = ds_channel
     if ht_op is not None:
         channel = ht_op[0] if channel is None else channel
     if he_op is not None:
         params = int.from_bytes(he_op[0:4], "little")
+        color_info = (params >> 24) & 0xFF
+        bss_color = color_info & 0x3F
+        bss_color_partial = bool(color_info & 0x40)
+        bss_color_disabled = bool(color_info & 0x80)
+        twt_required = bool(params & 0x8)
         pos = 6
         if params & (1 << 14):                      # VHT operation information
             if len(he_op) >= pos + 3:
@@ -171,6 +194,8 @@ def parse_frame(psdu: bytes) -> dict | None:
             he_6ghz_channel = six[0]
             he_6ghz_width = (20, 40, 80, 160)[six[1] & 3]
             channel = he_6ghz_channel
+    if twt_required:
+        twt.append("required")
 
     six_ghz = he_6ghz_channel is not None
     band = "6 GHz" if six_ghz else ("5 GHz" if channel is not None and channel > 14 else
@@ -272,8 +297,18 @@ def parse_frame(psdu: bytes) -> dict | None:
         out["util"] = util
     if admission is not None and admission != 0xFFFF:
         out["admission"] = admission
-    if dtim is not None:
-        out["dtim"] = dtim
+    if dtim_period is not None:
+        out["dtim_period"] = dtim_period
+        out["dtim_count"] = dtim_count
+        out["dtim"] = dtim_period
+    if bss_color is not None:
+        out["bss_color"] = bss_color
+        if bss_color_partial:
+            out["bss_color_partial"] = True
+        if bss_color_disabled:
+            out["bss_color_disabled"] = True
+    if twt:
+        out["twt"] = "+".join(twt)
     return out
 
 
@@ -647,6 +682,42 @@ def decode_ofdm(x: np.ndarray, burst: bool = False) -> list:
     return found
 
 
+def _evm_db(points, nbpsc: int) -> float | None:
+    """RMS EVM of the equalised data carriers, in dB."""
+    if not points:
+        return None
+    y = np.concatenate(points).astype(np.complex128)
+    if nbpsc == 1:
+        ref = np.sign(y.real).astype(np.complex128)
+    elif nbpsc == 2:
+        ref = (np.sign(y.real) + 1j * np.sign(y.imag)) / np.sqrt(2)
+    else:
+        levels = np.array([-3.0, -1.0, 1.0, 3.0]) / np.sqrt(10)
+        re = levels[np.argmin(np.abs(y.real[:, None] - levels), axis=1)]
+        im = levels[np.argmin(np.abs(y.imag[:, None] - levels), axis=1)]
+        ref = re + 1j * im
+    err = y - ref
+    ratio = np.sqrt(np.mean(np.abs(err) ** 2) / max(np.mean(np.abs(ref) ** 2), 1e-20))
+    return float(20 * np.log10(max(ratio, 1e-6)))
+
+
+def _delay_spread_ns(h53: np.ndarray) -> float | None:
+    """RMS delay spread from the 53-carrier channel estimate."""
+    grid = np.zeros(256, np.complex128)
+    grid[np.arange(-26, 27) % 256] = h53 * np.hanning(55)[1:-1]
+    ir = np.abs(np.fft.ifft(grid))
+    window = np.concatenate((ir[-64:], ir[:128]))
+    power = window ** 2
+    peak = power.max()
+    if peak <= 0:
+        return None
+    keep = power > peak * 0.01              # ignore multipath below -20 dB
+    times = (np.arange(window.size) - 64) * 12.5
+    power, times = power[keep], times[keep]
+    mean = np.sum(times * power) / np.sum(power)
+    return float(np.sqrt(np.sum((times - mean) ** 2 * power) / np.sum(power)))
+
+
 def _ofdm_frame(x, start, coarse):
     seg = x[start:start + 480]
     if seg.size < 480:
@@ -662,6 +733,7 @@ def _ofdm_frame(x, start, coarse):
     s = s * np.exp(-1j * coarse * np.arange(s.size))
     fine = np.angle(np.vdot(s[:64], s[64:128])) / 64
     s = s * np.exp(-1j * fine * np.arange(s.size))
+    cfo_hz = float((coarse + fine) * RATE / (2 * np.pi))
     back = 3                                              # sample inside the cyclic prefix
     h = (np.fft.fft(x_window(s, -back))
          + np.fft.fft(x_window(s, 64 - back))) / 2 * _LTF_F
@@ -713,8 +785,17 @@ def _ofdm_frame(x, start, coarse):
     if frame:
         # undo the early FFT window so that the impulse response starts near 0
         aligned = h * np.exp(2j * np.pi * np.fft.fftfreq(64) * back)
-        frame.update(h=aligned[_USED].astype(np.complex64))
-        frame.update(rate=name, iq=np.concatenate(points).astype(np.complex64), level=float(np.mean(np.abs(x[base:base + 128]) ** 2)))
+        h53 = aligned[_USED]
+        frame.update(h=h53.astype(np.complex64))
+        frame.update(rate=name, iq=np.concatenate(points).astype(np.complex64),
+                     level=float(np.mean(np.abs(x[base:base + 128]) ** 2)))
+        frame["cfo_hz"] = cfo_hz
+        evm = _evm_db(points, nbpsc)
+        if evm is not None:
+            frame["evm_db"] = round(evm, 1)
+        spread = _delay_spread_ns(h53)
+        if spread is not None:
+            frame["delay_spread_ns"] = round(spread, 1)
     return frame, 80 * (nsym + 1) + 128
 
 
@@ -766,6 +847,8 @@ def _decode_on(iq: np.ndarray, fs: float, center: float, start: int, stop: int,
     for f in found:
         f["level_dbfs"] = round(10 * np.log10(f.pop("level") + 1e-20), 1)
         f["heard_on"] = channel_label(channel)
+        if "cfo_hz" in f:
+            f["cfo_ppm"] = round(f.pop("cfo_hz") / CHANNELS[channel] * 1e6, 2)
         if f["channel"] is None:
             f["channel"] = channel_label(channel)
     return found
@@ -797,6 +880,8 @@ def scan_channel(capture: Capture, fs: float, center: float, channel: int) -> li
     for f in found:
         f["level_dbfs"] = round(10 * np.log10(f.pop("level") + 1e-20), 1)
         f["heard_on"] = channel_label(channel)
+        if "cfo_hz" in f:
+            f["cfo_ppm"] = round(f.pop("cfo_hz") / CHANNELS[channel] * 1e6, 2)
         if f["channel"] is None:
             f["channel"] = channel_label(channel)
     return found

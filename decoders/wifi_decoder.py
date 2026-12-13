@@ -27,6 +27,31 @@ def _wifi(ap: dict) -> str:
     return f"{name} ({phy})" if phy and phy != name else name
 
 
+def _uptime(seconds) -> str:
+    if seconds is None:
+        return ""
+    seconds = int(seconds)
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    if days:
+        return f"{days}d {hours:02d}:{minutes:02d}"
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def _bss_color(ap: dict) -> str:
+    color = ap.get("bss_color")
+    if color is None:
+        return ""
+    if ap.get("bss_color_disabled"):
+        return f"{color} (off)"
+    if ap.get("bss_color_partial"):
+        return f"{color} (partial)"
+    return str(color)
+
+
 class WiFiDecoder(DataDecoder):
     modes = ("WIFI",)
     titles = {"WIFI": "Wi-Fi beacons"}
@@ -134,6 +159,12 @@ class WiFiDecoder(DataDecoder):
                       a.get("stations", ""), a.get("country", ""),
                       a["count"], f"{now - a['seen']:.0f}"]
                      for a in rows[:100]]
+            fingerprint = [[a.get("ssid") or "<hidden>", a["bssid"],
+                            _num(a.get("cfo_ppm"), 2), _num(a.get("evm_db")),
+                            _num(a.get("delay_spread_ns"), 0), _uptime(a.get("uptime")),
+                            a.get("beacon_interval", ""), a.get("dtim_period", ""),
+                            _bss_color(a), a.get("twt", "")]
+                           for a in rows[:100]]
         points, rate = self._points
         return [
             self.build_constellation(points, label=f"Last decoded frame {rate}".strip(),
@@ -146,4 +177,7 @@ class WiFiDecoder(DataDecoder):
                               "Max width", "Wi-Fi", "Streams", "Max speed", "Security",
                               "PMF", "Rate", "dBFS", "Util %", "Clients", "Country",
                               "Seen", "Age s"], table),
+            self.build_table("fingerprint", "RF and beacon fingerprint",
+                             ["SSID", "BSSID", "CFO ppm", "EVM dB", "Delay ns", "Uptime",
+                              "Beacon ms", "DTIM", "BSS Color", "TWT"], fingerprint),
         ]
