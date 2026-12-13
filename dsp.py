@@ -893,6 +893,79 @@ def encode_decoder_schema(snap: Dict[str, object]) -> bytes:
     return struct.pack("<BI", 0x01, uid) + body
 
 
+
+def _eye_ideal_signs(row: np.ndarray, points: int) -> int:
+    q0 = max(0, min(points - 1, points // 4))
+    q1 = max(q0, min(points - 1, (3 * points) // 4))
+    return (1 if row[q0] >= 0 else 0) | (2 if row[q1] >= 0 else 0)
+
+
+def _eye_ideal(points: int, signs: int) -> np.ndarray:
+    half = points // 2
+    ideal = np.empty(points, dtype=np.int16)
+    ideal[:half] = 85 if (signs & 1) else -85
+    ideal[half:] = 85 if (signs & 2) else -85
+    return ideal
+
+
+def _eye_delta_row(row: np.ndarray, points: int) -> bytes:
+    """One row as residual from the ideal +/- square wave, or raw if needed."""
+    row_i = np.asarray(row, dtype=np.int16)
+    signs = _eye_ideal_signs(row_i, points)
+    diff = row_i - _eye_ideal(points, signs)
+    if np.any(np.abs(diff) > 127):
+        return bytes([signs | 0x80]) + row_i.astype(np.int8).tobytes()
+    return bytes([signs]) + diff.astype(np.int8).tobytes()
+
+
+def _eye_incremental(eye: np.ndarray, prev: np.ndarray):
+    traces, points = eye.shape
+    if prev.shape != eye.shape or traces == 0:
+        return []
+    cur_i = eye.astype(np.int16)
+    prev_i = prev.astype(np.int16)
+    best_shift, best_err = 0, None
+    for shift in range(0, max(1, traces // 2) + 1):
+        overlap = traces - shift
+        if overlap < max(1, traces // 2):
+            continue
+        err = float(np.mean(np.abs(cur_i[:overlap] - prev_i[shift:])))
+        if best_err is None or err < best_err:
+            best_shift, best_err = shift, err
+    shift = best_shift
+    overlap = traces - shift
+    new_rows = eye[overlap:]
+    patch_rows = [
+        i for i in range(overlap)
+        if int(np.max(np.abs(cur_i[i] - prev_i[i + shift]))) > 2
+    ]
+    raw = bytearray([shift, len(new_rows), len(patch_rows)])
+    for row in new_rows:
+        raw += row.astype(np.int8).tobytes()
+    for i in patch_rows:
+        raw += bytes([i]) + eye[i].astype(np.int8).tobytes()
+    delta = bytearray([shift, len(new_rows), len(patch_rows)])
+    for row in new_rows:
+        delta += _eye_delta_row(row, points)
+    for i in patch_rows:
+        delta += bytes([i]) + _eye_delta_row(eye[i], points)
+    return [(2, bytes(raw)), (3, bytes(delta))]
+
+
+def _encode_eye(eye: np.ndarray, prev: np.ndarray | None):
+    """Return (mode, payload); choose the smallest zlib-compressed candidate."""
+    traces, points = eye.shape
+    candidates = []
+    if traces == 0:
+        candidates.append((0, b""))
+    else:
+        candidates.append((0, eye.tobytes()))
+        candidates.append((1, b"".join(_eye_delta_row(row, points) for row in eye)))
+        if prev is not None:
+            candidates.extend(_eye_incremental(eye, prev))
+    return min(candidates, key=lambda item: len(zlib.compress(item[1], 1)))
+
+
 def encode_decoder_data(
     snap: Dict[str, object],
     prev_scalars: Optional[Dict[int, Dict[str, object]]] = None,
@@ -928,9 +1001,23 @@ def encode_decoder_data(
             out += disp
         elif wtype == "eye":
             eye = np.ascontiguousarray(val.get("eye", np.zeros((0, 0))), dtype=np.int8)
-            traces, points = eye.shape if eye.ndim == 2 else (0, 0)
-            out += struct.pack("<BHH", slot, traces, points)
-            out += eye.tobytes()
+            if eye.ndim != 2:
+                eye = np.zeros((0, 0), dtype=np.int8)
+            traces, points = eye.shape
+            prev_eye = None
+            if prev_scalars is not None and not send_full:
+                stored = prev_scalars.get(slot)
+                if isinstance(stored, dict):
+                    candidate = stored.get("eye")
+                    if isinstance(candidate, np.ndarray) and candidate.ndim == 2:
+                        prev_eye = candidate
+            mode, payload = _encode_eye(eye, prev_eye)
+            if prev_scalars is not None:
+                prev_scalars[slot] = {"eye": eye.copy()}
+            if mode == 2 and payload == b"\x00\x00\x00":
+                continue                    # unchanged: no eye record at all
+            out += struct.pack("<BBHH", slot, mode, traces, points)
+            out += payload
         elif wtype == "table":
             table = {"columns": val.get("columns", []), "rows": val.get("rows", [])}
             raw_s = json.dumps(table, separators=(",", ":")).encode("utf-8")

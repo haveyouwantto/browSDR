@@ -203,14 +203,29 @@ export function handleDecoderPacket(packet) {
             pos += encLen;
             delta = { data: decoderSpecBuf.subarray(0, count) };
         } else if (wtype === 'eye') {
-            if (pos + 4 > packet.length) break;
+            if (pos + 5 > packet.length) break;
+            const mode = packet[pos++];
             const traces = dv.getUint16(pos, true);
             const points = dv.getUint16(pos + 2, true);
             pos += 4;
-            if (pos + traces * points > packet.length) break;
-            const bytes = packet.slice(pos, pos + traces * points);
-            pos += traces * points;
-            delta = { traces, points, eye_i8: new Int8Array(bytes.buffer) };
+            let need;
+            if (mode === 0) {
+                need = traces * points;
+            } else if (mode === 1) {
+                need = traces * (points + 1);
+            } else if (mode === 2 || mode === 3) {
+                if (pos + 3 > packet.length) break;
+                const nNew = packet[pos + 1];
+                const nPatch = packet[pos + 2];
+                const rowBytes = mode === 3 ? points + 1 : points;
+                need = 3 + nNew * rowBytes + nPatch * (1 + rowBytes);
+            } else {
+                break;
+            }
+            if (pos + need > packet.length) break;
+            const payload = packet.slice(pos, pos + need);
+            pos += need;
+            delta = { traces, points, eye_mode: mode, eye_payload: payload };
         } else if (wtype === 'table') {
             if (pos + 4 > packet.length) break;
             const slen = dv.getUint32(pos, true);

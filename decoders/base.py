@@ -146,6 +146,8 @@ class BaseDecoder(ABC):
         self._diag_iq_scale: float = 0.0
         self._diag_spec_smooth: Optional[np.ndarray] = None
         self._spec_windows: Dict[int, Tuple[np.ndarray, float]] = {}
+        self._eye_dc: Optional[float] = None
+        self._eye_scale: Optional[float] = None
 
     # -- front-end planning hooks -----------------------------------------
     @classmethod
@@ -245,6 +247,8 @@ class BaseDecoder(ABC):
         self._audio_phase = 0
         self._diag_iq_scale = 0.0
         self._diag_spec_smooth = None
+        self._eye_dc = None
+        self._eye_scale = None
         if self.audio_agc is not None:
             self.audio_agc.reset()
         if self.resampler is not None:
@@ -326,10 +330,9 @@ class BaseDecoder(ABC):
             "rows": [[cell(v) for v in list(r)[:n]] + [""] * (n - len(r)) for r in rows[:500]],
         }
 
-    @staticmethod
     def build_eye(
-        disc: np.ndarray, sps: float, label: str = "Eye diagram",
-        max_traces: int = 48, points: int = 64, trigger: bool = False,
+        self, disc: np.ndarray, sps: float, label: str = "Eye diagram",
+        max_traces: int = 32, points: int = 48, trigger: bool = False,
     ) -> Dict[str, object]:
         """Eye diagram of a real FSK discriminator signal, two symbols wide.
 
@@ -337,16 +340,29 @@ class BaseDecoder(ABC):
         each trace on its own transition, for asynchronous framing (RTTY's 1.5
         stop bits); otherwise one common symbol clock is used, so timing jitter
         and drift stay visible.
+
+        The trace data is normalised by DC removal and RMS, not by a per-frame
+        min/max or percentile rescale.  This keeps the vertical scale stable
+        when the discriminator amplitude or noise changes.  Fewer traces and
+        points also halve the telemetry payload.
         """
         empty = {"id": "eye", "type": "eye", "label": label,
                  "eye": np.zeros((0, points), np.int8)}
         d = np.asarray(disc, np.float64)
         if d.size < 4 * sps:
             return empty
-        lo, hi = np.percentile(d, [5, 95])
-        if hi - lo <= 1e-12:
+        dc = float(np.median(d))
+        rms = float(np.sqrt(np.mean((d - dc) ** 2)))
+        if rms <= 1e-12:
             return empty
-        d = (d - (hi + lo) / 2) / ((hi - lo) / 2)
+        if self._eye_dc is None or self._eye_scale is None:
+            self._eye_dc, self._eye_scale = dc, rms
+        else:
+            # Slow normalisation: old traces stay comparable between updates,
+            # so the incremental delta stream can reuse them.
+            self._eye_dc = 0.95 * self._eye_dc + 0.05 * dc
+            self._eye_scale = 0.95 * self._eye_scale + 0.05 * rms
+        d = (d - self._eye_dc) / max(self._eye_scale, 1e-12)
         k = np.flatnonzero((d[1:] >= 0) != (d[:-1] >= 0))
         if k.size < 2:
             return empty

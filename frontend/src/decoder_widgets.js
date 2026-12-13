@@ -337,6 +337,67 @@ function markdownTable(columns, rows) {
     ].join('\n');
 }
 
+function eyeReadRaw(payload, pos, points, out, offset) {
+    for (let i = 0; i < points; i++) {
+        const b = payload[pos + i];
+        out[offset + i] = b > 127 ? b - 256 : b;
+    }
+    return pos + points;
+}
+
+function eyeReadEncoded(payload, pos, points, out, offset) {
+    const flags = payload[pos++];
+    if (flags & 0x80) return eyeReadRaw(payload, pos, points, out, offset);
+    const half = points >> 1;
+    const s0 = (flags & 1) ? 85 : -85;
+    const s1 = (flags & 2) ? 85 : -85;
+    for (let i = 0; i < points; i++) {
+        const b = payload[pos + i];
+        const residual = b > 127 ? b - 256 : b;
+        const ideal = i < half ? s0 : s1;
+        const value = ideal + residual;
+        out[offset + i] = value < -127 ? -127 : value > 127 ? 127 : value;
+    }
+    return pos + points;
+}
+
+function applyEyeUpdate(nw, state) {
+    const traces = nw.traces | 0;
+    const points = nw.points | 0;
+    const payload = nw.eye_payload;
+    const mode = nw.eye_mode | 0;
+    if (!payload) return null;
+    if (mode === 0 || mode === 1) {
+        const data = new Int8Array(traces * points);
+        let pos = 0;
+        const read = mode === 0 ? eyeReadRaw : eyeReadEncoded;
+        for (let t = 0; t < traces; t++) pos = read(payload, pos, points, data, t * points);
+        return { traces, points, data };
+    }
+    if (mode !== 2 && mode !== 3) return null;
+    if (!state || state.traces !== traces || state.points !== points) return null;
+    const data = new Int8Array(state.data);
+    const shift = payload[0] | 0;
+    const nNew = payload[1] | 0;
+    const nPatch = payload[2] | 0;
+    if (shift < 0 || shift > traces || nNew < 0) return null;
+    if (shift > 0) data.copyWithin(0, shift * points, traces * points);
+    const baseRow = traces - nNew;
+    if (baseRow < 0) return null;
+    const read = mode === 3 ? eyeReadEncoded : eyeReadRaw;
+    let pos = 3;
+    for (let i = 0; i < nNew; i++) {
+        pos = read(payload, pos, points, data, (baseRow + i) * points);
+    }
+    for (let i = 0; i < nPatch; i++) {
+        if (pos >= payload.length) return null;
+        const row = payload[pos++];
+        if (row >= traces) return null;
+        pos = read(payload, pos, points, data, row * points);
+    }
+    return { traces, points, data };
+}
+
 function drawEyeWidget(canvas, w) {
     if (!canvas || !canvas.getContext) return;
     const c = canvas.getContext('2d');
@@ -344,8 +405,12 @@ function drawEyeWidget(canvas, w) {
     const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
     const width = Math.max(140, canvas.clientWidth || 240);
     const height = Math.max(110, canvas.clientHeight || 150);
-    canvas.width = Math.round(width * dpr);
-    canvas.height = Math.round(height * dpr);
+    const pixelWidth = Math.round(width * dpr);
+    const pixelHeight = Math.round(height * dpr);
+    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
+    }
     c.setTransform(dpr, 0, 0, dpr, 0, 0);
     c.clearRect(0, 0, width, height);
     // decision threshold and the two symbol instants
@@ -362,16 +427,16 @@ function drawEyeWidget(canvas, w) {
     const { eye_i8: data, traces = 0, points = 0 } = w;
     if (!data || points < 2) return;
     c.strokeStyle = 'rgba(138, 180, 248, 0.35)'; // --primary
+    c.beginPath();
     for (let t = 0; t < traces; t++) {
-        c.beginPath();
         for (let i = 0; i < points; i++) {
             const x = (i / (points - 1)) * width;
             const y = height / 2 - (data[t * points + i] / 127) * (height / 2 - 2);
             if (i) c.lineTo(x, y);
             else c.moveTo(x, y);
         }
-        c.stroke();
     }
+    c.stroke();
 }
 
 export function createDecoderSlot(w) {
@@ -499,12 +564,21 @@ export function createDecoderSlot(w) {
         cvs.className = 'dec-canvas dec-constellation';
         el.appendChild(head);
         el.appendChild(cvs);
+        let eyeState = null;
         return {
             el,
             update(nw) {
                 lbl.textContent = nw.label || '';
                 sub.textContent = '2 symbols';
-                drawEyeWidget(cvs, nw);
+                const next = applyEyeUpdate(nw, eyeState);
+                if (!next) return;
+                eyeState = next;
+                drawEyeWidget(cvs, {
+                    ...nw,
+                    traces: next.traces,
+                    points: next.points,
+                    eye_i8: next.data,
+                });
             },
         };
     }
