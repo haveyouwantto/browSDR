@@ -25,6 +25,10 @@ import numpy as np
 import dsp
 
 
+DEMOD_RATES = (250e3, 1.024e6, 2.048e6, 2.56e6, 2.88e6, 3.2e6, 5e6, 8e6,
+               10e6, 20e6, 30.72e6, 40e6, 61.44e6, 80e6)
+
+
 class _Ring:
     """Minimal ring buffer with the interface SpectrumAnalyzer expects."""
 
@@ -75,6 +79,10 @@ def _fmt(value: float, digits: int = 2) -> str:
     if value >= 1000:
         return f"{value:,.0f}"
     return f"{value:.{digits}f}"
+
+
+def _rate_label(rate: float) -> str:
+    return f"{rate / 1e6:g}M" if rate >= 1e6 else f"{rate / 1e3:g}k"
 
 
 def _add(results: list[dict], section: str, name: str, ms: float, **extra) -> None:
@@ -138,15 +146,10 @@ def bench_spectrum(results: list[dict], quick: bool) -> None:
              width=width, chunk=chunk)
 
 
-def bench_demod(results: list[dict], quick: bool, fs: float) -> None:
+def bench_demod(results: list[dict], quick: bool, rates: list[float]) -> None:
     rng = np.random.default_rng(3456)
-    block = max(1024, int(fs * 0.02))
-    t = np.arange(block) / fs
-    # A tone plus a little noise is enough to exercise every receive path.
-    x = (0.35 * np.exp(2j * np.pi * 1e3 * t)
-         + 0.02 * (rng.standard_normal(block) + 1j * rng.standard_normal(block))).astype(np.complex64)
-    target = 0.2 if quick else 0.5
-
+    target = 0.1 if quick else 0.25
+    block_seconds = 0.02
     modes = (
         ("AM", 10_000.0),
         ("NFM", 12_500.0),
@@ -155,20 +158,52 @@ def bench_demod(results: list[dict], quick: bool, fs: float) -> None:
         ("LSB", 3_000.0),
         ("CW", 500.0),
     )
-    print(f"\nDemodulator (fs={fs / 1e6:.3f} MS/s, block={block / fs * 1e3:.1f} ms)")
-    print(f"  {'mode':>6}  {'bw':>9}  {'ms/block':>10}  {'Msamp/s':>10}  {'x realtime':>11}")
-    for mode, bw in modes:
-        dem = dsp.Demodulator(fs)
-        try:
-            dem.configure(mode, bw, 0.0)
-            times = _time_calls(lambda: dem.process(x), target, max_reps=2000)
-            ms = _median_ms(times)
-            msps = block / ms / 1e3
-            realtime = msps * 1e6 / fs
-            print(f"  {mode:>6}  {bw / 1e3:7.1f}k  {ms:10.3f}  {_fmt(msps):>10}  {realtime:10.2f}x")
-            _add(results, "demod", mode, ms, msps=msps, realtime=realtime, bw=bw)
-        finally:
-            dem.close()
+    samples: dict[tuple[str, float], tuple[float, float, float]] = {}
+
+    for fs in rates:
+        block = max(1024, int(fs * block_seconds))
+        t = np.arange(block) / fs
+        x = (0.35 * np.exp(2j * np.pi * 1e3 * t)
+             + 0.02 * (rng.standard_normal(block) + 1j * rng.standard_normal(block))).astype(np.complex64)
+        for mode, bw in modes:
+            dem = dsp.Demodulator(fs)
+            try:
+                dem.configure(mode, bw, 0.0)
+                times = _time_calls(lambda: dem.process(x), target, max_reps=1000)
+                ms = _median_ms(times)
+                msps = block / ms / 1e3
+                realtime = msps * 1e6 / fs
+            finally:
+                dem.close()
+            samples[(mode, fs)] = (ms, msps, realtime)
+            _add(results, "demod", mode, ms, msps=msps, realtime=realtime,
+                 bw=bw, rate=fs, block=block)
+
+    print(f"\nDemodulator realtime (block={block_seconds * 1e3:.0f} ms)")
+    for start in range(0, len(rates), 7):
+        chunk = rates[start:start + 7]
+        print("  mode  " + "".join(f"{_rate_label(fs):>10}" for fs in chunk))
+        for mode, _ in modes:
+            cells = []
+            for fs in chunk:
+                rt = samples[(mode, fs)][2]
+                cells.append(f"{rt:9.2f}x")
+            print(f"  {mode:>5} " + "".join(cells))
+        if start + 7 < len(rates):
+            print()
+
+    print(f"\nDemodulator time per {block_seconds * 1e3:.0f} ms block (ms)")
+    for start in range(0, len(rates), 7):
+        chunk = rates[start:start + 7]
+        print("  mode  " + "".join(f"{_rate_label(fs):>10}" for fs in chunk))
+        for mode, _ in modes:
+            cells = []
+            for fs in chunk:
+                ms = samples[(mode, fs)][0]
+                cells.append(f"{ms:10.3f}")
+            print(f"  {mode:>5} " + "".join(cells))
+        if start + 7 < len(rates):
+            print()
 
 
 def bench_denoise(results: list[dict], quick: bool) -> None:
@@ -188,36 +223,37 @@ def bench_denoise(results: list[dict], quick: bool) -> None:
     _add(results, "denoise", "mono", ms, msps=msps, realtime=realtime)
 
 
-def _header(sample_rate: float) -> None:
+def _header(rates: list[float]) -> None:
     print("browSDR DSP benchmark")
     print(f"  Python   : {platform.python_version()}")
     print(f"  NumPy    : {np.__version__}")
     print(f"  FFTW     : {'yes' if dsp.FFTW_AVAILABLE else 'no'}")
     print(f"  CPU      : {os.cpu_count()} logical cores")
-    print(f"  sample fs: {sample_rate / 1e6:.3f} MS/s")
+    print(f"  demod    : {', '.join(_rate_label(fs) for fs in rates)}")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Benchmark browSDR offline DSP paths.")
     parser.add_argument("--quick", action="store_true", help="shorter, less stable run")
-    parser.add_argument("--sample-rate", type=float, default=2.048e6,
-                        help="demodulator sample rate in Hz (default: 2048000)")
+    parser.add_argument("--sample-rate", type=float, default=None,
+                        help="benchmark only this demod rate (default: all built-in rates)")
     parser.add_argument("--json", action="store_true", help="emit JSON instead of tables")
     args = parser.parse_args()
 
+    rates = [args.sample_rate] if args.sample_rate else list(DEMOD_RATES)
     results: list[dict] = []
     if not args.json:
-        _header(args.sample_rate)
+        _header(rates)
 
     sink = contextlib.redirect_stdout(io.StringIO()) if args.json else contextlib.nullcontext()
     with sink:
         bench_fft(results, args.quick)
         bench_spectrum(results, args.quick)
-        bench_demod(results, args.quick, args.sample_rate)
+        bench_demod(results, args.quick, rates)
         bench_denoise(results, args.quick)
 
     if args.json:
-        print(json.dumps({"sample_rate": args.sample_rate, "quick": args.quick,
+        print(json.dumps({"demod_rates": rates, "quick": args.quick,
                           "results": results}, indent=2))
     return 0
 
