@@ -48,12 +48,84 @@ class QuietShutdown:
             return
 
 
+class TrafficCounter:
+    """Count response body bytes per stream so the UI can show send rate."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        kind = _traffic_kind(scope.get("path", ""))
+
+        async def counting_send(message):
+            if message.get("type") == "http.response.body":
+                _traffic_add(kind, len(message.get("body", b"")))
+            await send(message)
+
+        await self.app(scope, receive, counting_send)
+
+
 app.add_middleware(QuietShutdown)
+app.add_middleware(TrafficCounter)
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 #: target waterfall/panadapter frame rate
 FFT_FPS = 20.0
+
+_TRAFFIC_KINDS = ("audio", "fft", "decoder", "events", "other")
+_TRAFFIC_TOTALS = {kind: 0 for kind in _TRAFFIC_KINDS}
+_TRAFFIC_PREV = {
+    "mono": None,
+    "totals": {kind: 0 for kind in _TRAFFIC_KINDS},
+    "rates": {kind: 0.0 for kind in _TRAFFIC_KINDS},
+}
+
+
+def _traffic_kind(path: str) -> str:
+    if path.startswith("/audio/"):
+        return "audio"
+    if path.startswith("/stream/fft"):
+        return "fft"
+    if path.startswith("/stream/decoder"):
+        return "decoder"
+    if path.startswith("/stream/events"):
+        return "events"
+    return "other"
+
+
+def _traffic_add(kind: str, n: int) -> None:
+    if n > 0:
+        _TRAFFIC_TOTALS[kind] += n
+
+
+def _traffic_snapshot() -> dict:
+    now = time.monotonic()
+    prev = _TRAFFIC_PREV
+    totals = dict(_TRAFFIC_TOTALS)
+    if prev["mono"] is None:
+        prev["mono"] = now
+        prev["totals"] = totals
+    else:
+        dt = now - prev["mono"]
+        if dt >= 0.2:
+            prev["rates"] = {
+                kind: max(0.0, (totals[kind] - prev["totals"].get(kind, 0)) / dt)
+                for kind in _TRAFFIC_KINDS
+            }
+            prev["mono"] = now
+            prev["totals"] = totals
+    rates = {kind: round(prev["rates"][kind], 1) for kind in _TRAFFIC_KINDS}
+    total = round(sum(rates.values()), 1)
+    return {
+        "bytes_per_second": total,
+        "kbit_per_second": round(total * 8.0 / 1000.0, 1),
+        **{f"{kind}_bytes_per_second": rates[kind] for kind in _TRAFFIC_KINDS},
+        "total_bytes": sum(totals.values()),
+    }
 
 
 def load_config() -> dict:
@@ -307,6 +379,7 @@ def _system_payload(workers: list[SDRWorker]) -> dict:
             "mb_per_second": round(mbps, 2),
             "total_samples": total_samples,
         },
+        "network": _traffic_snapshot(),
         "process": {
             "pid": os.getpid(),
             "uptime_s": round(time.monotonic() - _PROCESS_START, 1),

@@ -22,6 +22,18 @@ function fmtNumber(value, digits = 2) {
     return Number.isFinite(n) ? n.toFixed(digits) : '--';
 }
 
+function fmtBitrate(bytesPerSecond) {
+    const bits = Number(bytesPerSecond) * 8;
+    if (!Number.isFinite(bits) || bits <= 0) return '0 kbit/s';
+    if (bits >= 1e9) return `${(bits / 1e9).toFixed(2)} Gbit/s`;
+    if (bits >= 1e6) return `${(bits / 1e6).toFixed(2)} Mbit/s`;
+    return `${(bits / 1e3).toFixed(bits >= 1e4 ? 0 : 1)} kbit/s`;
+}
+
+function fmtByteRate(bytesPerSecond) {
+    return `${fmtBytes(bytesPerSecond)}/s`;
+}
+
 function fmtUptime(seconds) {
     const n = Number(seconds);
     if (!Number.isFinite(n) || n < 0) return '--';
@@ -63,6 +75,18 @@ function render(st) {
     setText('sys-throughput',
         `${fmtNumber(Number(thr.samples_per_second) / 1e6, 2)} Msps · ${fmtNumber(thr.mb_per_second, 1)} MB/s`,
         'SDR input rate; MB/s uses 8-byte complex64 ring samples');
+    const net = st.network || {};
+    const netTotal = Number(net.bytes_per_second) || 0;
+    const parts = [
+        ['audio', net.audio_bytes_per_second],
+        ['fft', net.fft_bytes_per_second],
+        ['decoder', net.decoder_bytes_per_second],
+        ['events', net.events_bytes_per_second],
+        ['other', net.other_bytes_per_second],
+    ].filter(([, value]) => Number(value) > 0)
+        .map(([name, value]) => `${name} ${fmtBitrate(value)}`);
+    setText('sys-network', `${fmtBitrate(netTotal)} · ${fmtByteRate(netTotal)}`,
+        parts.length ? `send breakdown: ${parts.join(' · ')}` : '');
     setText('sys-uptime', fmtUptime(os.uptime_s));
     setText('sys-process',
         `PID ${proc.pid ?? '--'} · ${proc.threads ?? '--'} thr · ${fmtNumber(proc.cpu_percent, 1)}% · ${fmtBytes(proc.rss)}`);
