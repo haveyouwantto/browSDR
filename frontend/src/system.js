@@ -90,9 +90,6 @@ function render(st) {
     setText('sys-uptime', fmtUptime(os.uptime_s));
     setText('sys-process',
         `PID ${proc.pid ?? '--'} · ${proc.threads ?? '--'} thr · ${fmtNumber(proc.cpu_percent, 1)}% · ${fmtBytes(proc.rss)}`);
-
-    const badge = $('sys-clients-badge');
-    if (badge) badge.textContent = st.clients ? String(st.clients) : '';
 }
 
 async function refresh(panel) {
