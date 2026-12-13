@@ -8,7 +8,9 @@ import asyncio
 import re
 import json
 import os
+import platform
 import struct
+import threading
 import time
 import uuid
 import zlib
@@ -125,6 +127,194 @@ def _resolve_session(session_id: str) -> tuple[SDRWorker | None, object | None]:
         c = sdr_worker.clients.get(session_id)
         return (sdr_worker, c) if c is not None else (None, None)
     return None, None
+
+
+_PROCESS_START = time.monotonic()
+_SYS_LOCK = threading.Lock()
+_SYS_PREV = {
+    "mono": None,
+    "cpu": None,
+    "proc_cpu": None,
+    "samples": None,
+    "cpu_pct": 0.0,
+    "app_cpu_pct": 0.0,
+    "sps": 0.0,
+    "mbps": 0.0,
+}
+
+
+def _read_cpu_ticks():
+    try:
+        with open("/proc/stat", "r", encoding="ascii") as fh:
+            fields = fh.readline().split()[1:]
+        values = [int(v) for v in fields]
+        idle = values[3] + (values[4] if len(values) > 4 else 0)
+        return sum(values), sum(values) - idle
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _read_meminfo():
+    try:
+        info = {}
+        with open("/proc/meminfo", "r", encoding="ascii") as fh:
+            for line in fh:
+                key, _, rest = line.partition(":")
+                info[key] = int(rest.split()[0]) * 1024
+        total = info.get("MemTotal", 0)
+        available = info.get(
+            "MemAvailable",
+            info.get("MemFree", 0) + info.get("Buffers", 0) + info.get("Cached", 0),
+        )
+        swap_total = info.get("SwapTotal", 0)
+        swap_free = info.get("SwapFree", 0)
+        used = max(0, total - available)
+        return {
+            "total": total,
+            "available": available,
+            "used": used,
+            "percent": round(100.0 * used / total, 1) if total else 0.0,
+            "swap_total": swap_total,
+            "swap_used": max(0, swap_total - swap_free),
+        }
+    except (OSError, ValueError):
+        try:
+            page = os.sysconf("SC_PAGE_SIZE")
+            total = page * os.sysconf("SC_PHYS_PAGES")
+            available = page * os.sysconf("SC_AVPHYS_PAGES")
+        except (OSError, ValueError, AttributeError):
+            return {"total": 0, "available": 0, "used": 0, "percent": 0.0,
+                    "swap_total": 0, "swap_used": 0}
+        used = max(0, total - available)
+        return {"total": total, "available": available, "used": used,
+                "percent": round(100.0 * used / total, 1) if total else 0.0,
+                "swap_total": 0, "swap_used": 0}
+
+
+def _read_os_pretty() -> str:
+    try:
+        with open("/etc/os-release", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("PRETTY_NAME="):
+                    return line.split("=", 1)[1].strip().strip('"\'')
+    except OSError:
+        pass
+    return platform.platform()
+
+
+def _read_uptime() -> float | None:
+    try:
+        with open("/proc/uptime", "r", encoding="ascii") as fh:
+            return float(fh.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _read_process_rss() -> int:
+    try:
+        with open("/proc/self/statm", "r", encoding="ascii") as fh:
+            pages = int(fh.read().split()[1])
+        return pages * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, IndexError, AttributeError):
+        return 0
+
+
+def _system_payload(workers: list[SDRWorker]) -> dict:
+    now = time.monotonic()
+    total_samples = sum(int(getattr(w, "samples_seen", 0) or 0) for w in workers)
+    proc_cpu = os.times()
+    current_proc_cpu = proc_cpu.user + proc_cpu.system
+    cpu_ticks = _read_cpu_ticks()
+    cpu_pct = 0.0
+    app_cpu_pct = 0.0
+    sps = 0.0
+    mbps = 0.0
+
+    with _SYS_LOCK:
+        prev = _SYS_PREV
+        dt = now - prev["mono"] if prev["mono"] is not None else 0.0
+        if dt >= 0.15:
+            if cpu_ticks is not None and prev["cpu"] is not None:
+                d_total = cpu_ticks[0] - prev["cpu"][0]
+                d_busy = cpu_ticks[1] - prev["cpu"][1]
+                if d_total > 0:
+                    cpu_pct = 100.0 * d_busy / d_total
+                    prev["cpu_pct"] = cpu_pct
+            if prev["proc_cpu"] is not None and dt > 0:
+                app_cpu_pct = max(0.0, 100.0 * (current_proc_cpu - prev["proc_cpu"]) / dt)
+                prev["app_cpu_pct"] = app_cpu_pct
+            if prev["samples"] is not None and dt > 0:
+                d_samples = total_samples - prev["samples"]
+                if d_samples >= 0:
+                    sps = d_samples / dt
+                    mbps = sps * 8.0 / 1e6
+                    prev["sps"] = sps
+                    prev["mbps"] = mbps
+        else:
+            cpu_pct = prev["cpu_pct"]
+            app_cpu_pct = prev["app_cpu_pct"]
+            sps = prev["sps"]
+            mbps = prev["mbps"]
+
+        prev["mono"] = now
+        prev["cpu"] = cpu_ticks
+        prev["proc_cpu"] = current_proc_cpu
+        prev["samples"] = total_samples
+
+    worker_rows = []
+    clients = 0
+    for w in workers:
+        n = len(getattr(w, "clients", {}) or {})
+        clients += n
+        worker_rows.append({
+            "id": w.device_id,
+            "name": w.name or w.device_id,
+            "clients": n,
+            "state": w.state,
+            "sample_rate": w.sample_rate,
+            "center_freq": w.center_freq,
+        })
+
+    try:
+        load = list(os.getloadavg())
+    except (AttributeError, OSError):
+        load = [0.0, 0.0, 0.0]
+    threads = threading.active_count()
+    try:
+        threads = len(os.listdir(f"/proc/{os.getpid()}/task"))
+    except OSError:
+        pass
+
+    return {
+        "os": {
+            "name": platform.system(),
+            "release": platform.release(),
+            "machine": platform.machine(),
+            "pretty": _read_os_pretty(),
+            "uptime_s": _read_uptime(),
+        },
+        "cpu": {
+            "percent": round(cpu_pct, 1),
+            "cores": os.cpu_count() or 1,
+            "load": [round(v, 2) for v in load],
+        },
+        "memory": _read_meminfo(),
+        "clients": clients,
+        "worker_count": len(workers),
+        "workers": worker_rows,
+        "throughput": {
+            "samples_per_second": round(sps, 1),
+            "mb_per_second": round(mbps, 2),
+            "total_samples": total_samples,
+        },
+        "process": {
+            "pid": os.getpid(),
+            "uptime_s": round(time.monotonic() - _PROCESS_START, 1),
+            "threads": threads,
+            "cpu_percent": round(app_cpu_pct, 1),
+            "rss": _read_process_rss(),
+        },
+    }
 
 
 def _status_payload(worker: SDRWorker) -> dict:
@@ -313,6 +503,17 @@ async def api_status(device_id: str | None = None,
     if worker is None:
         return {"source": None, "error": "worker not ready", "devices": []}
     return _status_payload(worker)
+
+
+@app.get("/api/system")
+async def api_system() -> dict:
+    if manager is not None:
+        workers = list(manager.workers.values())
+    elif sdr_worker is not None:
+        workers = [sdr_worker]
+    else:
+        workers = []
+    return _system_payload(workers)
 
 
 @app.get("/api/devices")

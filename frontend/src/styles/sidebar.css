@@ -246,6 +246,24 @@ input[type="checkbox"]:active { transform: scale(0.9); }
 
 .buffer-display .label { font-size: 0.75rem; color: var(--on-surface-variant); }
 
+.sys-list { display: flex; flex-direction: column; gap: 6px; }
+.sys-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 7px 10px;
+    background: var(--surface-2);
+    border-radius: 8px;
+    font-size: 0.75rem;
+}
+.sys-row .k { color: var(--on-surface-variant); flex: none; }
+.sys-row .v {
+    font-family: var(--font-mono);
+    text-align: right;
+    overflow-wrap: anywhere;
+}
+
 .audio-fft-wrap {
     background: #0f1115;
     border: 1px solid var(--outline-variant);

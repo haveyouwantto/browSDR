@@ -29,6 +29,7 @@ import {
     initFabBindings, buildDial, renderFab, stepBw, setDemodFreq, stepDemod,
 } from './fab.js';
 import { initUi, openSidebar, updateCanvasClock } from './ui.js';
+import { initSystemPanel } from './system.js';
 import { initLock } from './lock.js';
 import { bwLabel, fmtSI } from './utils.js';
 
@@ -102,6 +103,7 @@ initAudioBindings();
 initDecoderBindings();
 initFabBindings();
 initUi();
+initSystemPanel();
 initLock();
 
 register();

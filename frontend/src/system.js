@@ -1,0 +1,121 @@
+import { $ } from './utils.js';
+
+const POLL_MS = 2000;
+let timer = null;
+let busy = false;
+
+function fmtBytes(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let value = n;
+    let unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+        value /= 1024;
+        unit += 1;
+    }
+    return `${value.toFixed(unit === 0 ? 0 : value >= 100 ? 0 : 1)} ${units[unit]}`;
+}
+
+function fmtNumber(value, digits = 2) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n.toFixed(digits) : '--';
+}
+
+function fmtUptime(seconds) {
+    const n = Number(seconds);
+    if (!Number.isFinite(n) || n < 0) return '--';
+    let rest = Math.floor(n);
+    const days = Math.floor(rest / 86400);
+    rest %= 86400;
+    const hours = Math.floor(rest / 3600);
+    const minutes = Math.floor((rest % 3600) / 60);
+    if (days) return `${days}d ${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
+    if (hours) return `${hours}:${String(minutes).padStart(2, '0')}`;
+    return `${minutes}m`;
+}
+
+function setText(id, text, title) {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = text;
+    if (title !== undefined) el.title = title;
+}
+
+function render(st) {
+    if (!st || typeof st !== 'object') return;
+    const os = st.os || {};
+    const cpu = st.cpu || {};
+    const mem = st.memory || {};
+    const thr = st.throughput || {};
+    const proc = st.process || {};
+
+    const osLabel = os.pretty || `${os.name || ''} ${os.release || ''}`.trim() || '--';
+    setText('sys-os', osLabel, `${os.name || ''} ${os.release || ''} ${os.machine || ''}`.trim());
+    setText('sys-cpu', `${fmtNumber(cpu.percent, 0)}% · ${cpu.cores || '?'} cores`);
+    setText('sys-load', Array.isArray(cpu.load)
+        ? cpu.load.map((v) => fmtNumber(v, 2)).join(' / ') : '--');
+    setText('sys-mem', mem.total
+        ? `${fmtBytes(mem.used)} / ${fmtBytes(mem.total)} (${fmtNumber(mem.percent, 0)}%)`
+        : '--', mem.swap_total ? `Swap ${fmtBytes(mem.swap_used)} / ${fmtBytes(mem.swap_total)}` : '');
+    setText('sys-clients', String(st.clients ?? 0));
+    setText('sys-radios', String(st.worker_count ?? 0));
+    setText('sys-throughput',
+        `${fmtNumber(Number(thr.samples_per_second) / 1e6, 2)} Msps · ${fmtNumber(thr.mb_per_second, 1)} MB/s`,
+        'SDR input rate; MB/s uses 8-byte complex64 ring samples');
+    setText('sys-uptime', fmtUptime(os.uptime_s));
+    setText('sys-process',
+        `PID ${proc.pid ?? '--'} · ${proc.threads ?? '--'} thr · ${fmtNumber(proc.cpu_percent, 1)}% · ${fmtBytes(proc.rss)}`);
+
+    const badge = $('sys-clients-badge');
+    if (badge) badge.textContent = st.clients ? String(st.clients) : '';
+}
+
+async function refresh(panel) {
+    if (busy || !panel || !panel.open || document.hidden) return;
+    busy = true;
+    try {
+        const response = await fetch('/api/system', { cache: 'no-store' });
+        if (!response.ok) return;
+        render(await response.json());
+    } catch (_) {
+        /* server may be restarting; keep the last values */
+    } finally {
+        busy = false;
+    }
+}
+
+export function initSystemPanel() {
+    if (typeof document === 'undefined' || typeof fetch !== 'function' || typeof setInterval !== 'function') return;
+    const panel = document.querySelector
+        ? document.querySelector('details.panel[data-key="system"]') : null;
+    if (!panel) return;
+
+    const start = () => {
+        if (timer) return;
+        timer = setInterval(() => refresh(panel), POLL_MS);
+    };
+    const stop = () => {
+        if (!timer) return;
+        clearInterval(timer);
+        timer = null;
+    };
+
+    panel.addEventListener('toggle', () => {
+        if (panel.open) {
+            start();
+            refresh(panel);
+        } else {
+            stop();
+        }
+    });
+    if (typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden && panel.open) refresh(panel);
+        });
+    }
+    if (panel.open) {
+        start();
+        refresh(panel);
+    }
+}
