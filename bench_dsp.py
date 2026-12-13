@@ -223,13 +223,14 @@ def bench_denoise(results: list[dict], quick: bool) -> None:
     _add(results, "denoise", "mono", ms, msps=msps, realtime=realtime)
 
 
-def _header(rates: list[float]) -> None:
+def _header(rates: list[float], wfm_iir: bool) -> None:
     print("browSDR DSP benchmark")
     print(f"  Python   : {platform.python_version()}")
     print(f"  NumPy    : {np.__version__}")
     print(f"  FFTW     : {'yes' if dsp.FFTW_AVAILABLE else 'no'}")
     print(f"  CPU      : {os.cpu_count()} logical cores")
     print(f"  demod    : {', '.join(_rate_label(fs) for fs in rates)}")
+    print(f"  WFM IIR  : {'on' if wfm_iir else 'off'}")
 
 
 def main() -> int:
@@ -238,12 +239,20 @@ def main() -> int:
     parser.add_argument("--sample-rate", type=float, default=None,
                         help="benchmark only this demod rate (default: all built-in rates)")
     parser.add_argument("--json", action="store_true", help="emit JSON instead of tables")
+    parser.add_argument("--wfm-iir", action="store_true",
+                        help="benchmark the opt-in IIR WFM decimator")
+    parser.add_argument("--wfm-iir-min-fs", type=float, default=20e6,
+                        help="minimum sample rate for --wfm-iir (default: 20000000)")
     args = parser.parse_args()
+
+    if args.wfm_iir:
+        os.environ["BROWSDR_WFM_IIR"] = "1"
+    os.environ["BROWSDR_WFM_IIR_MIN_FS"] = str(args.wfm_iir_min_fs)
 
     rates = [args.sample_rate] if args.sample_rate else list(DEMOD_RATES)
     results: list[dict] = []
     if not args.json:
-        _header(rates)
+        _header(rates, args.wfm_iir)
 
     sink = contextlib.redirect_stdout(io.StringIO()) if args.json else contextlib.nullcontext()
     with sink:
@@ -254,7 +263,7 @@ def main() -> int:
 
     if args.json:
         print(json.dumps({"demod_rates": rates, "quick": args.quick,
-                          "results": results}, indent=2))
+                          "wfm_iir": args.wfm_iir, "results": results}, indent=2))
     return 0
 
 
