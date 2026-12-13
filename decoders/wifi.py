@@ -193,6 +193,7 @@ def parse_frame(psdu: bytes) -> dict | None:
         width = (20, 40, 80, 160, 320)[ewidth] if ewidth < 5 else width
     if width is None and (channel is not None or ht_cap or vht_cap or he_cap or eht_cap):
         width = 20
+    max_width = _max_width(band, width, ht_cap, vht_cap, he_cap, eht_cap)
 
     # -- PHY generation -------------------------------------------------------
     if eht_cap is not None:
@@ -238,7 +239,8 @@ def parse_frame(psdu: bytes) -> dict | None:
         max_rate = max(rates)
 
     out.update({
-        "channel": channel, "band": band, "width": width, "wifi": wifi, "phy": phy,
+        "channel": channel, "band": band, "width": width, "max_width": max_width,
+        "wifi": wifi, "phy": phy,
         "security": "/".join(dict.fromkeys(security)),
     })
     if channel is not None:
@@ -412,6 +414,33 @@ def _eht_max_rate(cap: bytes, width) -> tuple[float | None, int | None]:
     return _best_rate(pairs, _EHT_RATES_20, width, False, _HE_CARRIERS)
 
 
+
+
+
+def _max_width(band, width, ht_cap, vht_cap, he_cap, eht_cap) -> int | None:
+    """Largest channel width the AP advertises a capability for."""
+    if width is None:
+        return None
+    best = _width_mhz(width)
+    if ht_cap is not None and int.from_bytes(ht_cap[0:2], "little") & 0x0002:
+        best = max(best, 40)
+    if vht_cap is not None and band != "2.4 GHz":
+        info = int.from_bytes(vht_cap[0:4], "little")
+        best = max(best, 160 if info & 0x000C else 80)
+    if he_cap is not None and len(he_cap) >= 7:
+        phy0 = he_cap[6]
+        if phy0 & 0x18:                          # 160 or 80+80 MHz in 5 GHz
+            best = max(best, 160)
+        elif phy0 & 0x04:                        # 40/80 MHz in 5 GHz
+            best = max(best, 80)
+        elif phy0 & 0x02:                        # 40 MHz in 2.4 GHz
+            best = max(best, 40)
+    if eht_cap is not None and len(eht_cap) >= 3:
+        if band == "6 GHz" and eht_cap[2] & 0x02:    # 320 MHz in 6 GHz
+            best = max(best, 320)
+        elif band != "2.4 GHz":
+            best = max(best, 160)
+    return best
 
 
 def _speed_rate(rate: float) -> str:

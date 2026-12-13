@@ -127,7 +127,8 @@ class WiFiDecoder(DataDecoder):
             rows = sorted(self._aps.values(), key=lambda a: a["level_dbfs"], reverse=True)
             table = [[a.get("ssid") or "<hidden>", a["bssid"], a.get("channel", ""),
                       _num(a.get("freq_mhz")), a.get("band", ""),
-                      a.get("width", ""), _wifi(a), a.get("streams", ""),
+                      a.get("width", ""), a.get("max_width", ""),
+                      _wifi(a), a.get("streams", ""),
                       a.get("max_speed", ""), a.get("security", ""), a.get("pmf", ""),
                       a.get("rate", ""), f"{a['level_dbfs']:.1f}", _num(a.get("util")),
                       a.get("stations", ""), a.get("country", ""),
@@ -141,7 +142,8 @@ class WiFiDecoder(DataDecoder):
             {"id": "note", "type": "text", "label": "Status", "value": self._note},
             {"id": "count", "type": "metric", "label": "Access points", "value": str(len(rows)), "unit": ""},
             self.build_table("networks", "Networks",
-                             ["SSID", "BSSID", "Ch", "Freq MHz", "Band", "Width MHz", "Wi-Fi",
-                              "Streams", "Speed", "Security", "PMF", "Rate", "dBFS",
-                              "Util %", "Clients", "Country", "Seen", "Age s"], table),
+                             ["SSID", "BSSID", "Ch", "Freq MHz", "Band", "Width MHz",
+                              "Max width", "Wi-Fi", "Streams", "Max speed", "Security",
+                              "PMF", "Rate", "dBFS", "Util %", "Clients", "Country",
+                              "Seen", "Age s"], table),
         ]
