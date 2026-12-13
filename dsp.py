@@ -14,6 +14,7 @@ The spectrum path (crop / zoom) is separate and stateless.
 from __future__ import annotations
 
 import json
+import os
 import struct
 import threading
 import time
@@ -893,6 +894,13 @@ def encode_decoder_schema(snap: Dict[str, object]) -> bytes:
     return struct.pack("<BI", 0x01, uid) + body
 
 
+def _eye_min_interval() -> float:
+    try:
+        fps = float(os.environ.get("BROWSDR_EYE_FPS", "2"))
+    except ValueError:
+        fps = 2.0
+    return 1.0 / max(0.5, min(20.0, fps))
+
 
 def _eye_ideal_signs(row: np.ndarray, points: int) -> int:
     q0 = max(0, min(points - 1, points // 4))
@@ -1004,16 +1012,19 @@ def encode_decoder_data(
             if eye.ndim != 2:
                 eye = np.zeros((0, 0), dtype=np.int8)
             traces, points = eye.shape
+            now = time.monotonic()
             prev_eye = None
-            if prev_scalars is not None and not send_full:
-                stored = prev_scalars.get(slot)
-                if isinstance(stored, dict):
-                    candidate = stored.get("eye")
-                    if isinstance(candidate, np.ndarray) and candidate.ndim == 2:
-                        prev_eye = candidate
+            stored = prev_scalars.get(slot) if prev_scalars is not None else None
+            if not send_full and isinstance(stored, dict):
+                last = stored.get("eye_time")
+                if last is not None and now - last < _eye_min_interval():
+                    continue                # throttle: keep the last sent eye
+                candidate = stored.get("eye")
+                if isinstance(candidate, np.ndarray) and candidate.ndim == 2:
+                    prev_eye = candidate
             mode, payload = _encode_eye(eye, prev_eye)
             if prev_scalars is not None:
-                prev_scalars[slot] = {"eye": eye.copy()}
+                prev_scalars[slot] = {"eye": eye.copy(), "eye_time": now}
             if mode == 2 and payload == b"\x00\x00\x00":
                 continue                    # unchanged: no eye record at all
             out += struct.pack("<BBHH", slot, mode, traces, points)

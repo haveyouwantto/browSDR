@@ -155,6 +155,7 @@ After `[0x02][schema_uid: uint32 LE]`, the remainder of the packet is a sequence
   - `mode 2`: incremental raw: `[shift: u8][n_new: u8][n_patch: u8]`, then `n_new` raw rows, then `n_patch × ([row: u8] + raw row)`. The client shifts old rows left by `shift`, appends new rows, then replaces patched rows.
   - `mode 3`: same incremental header, but new and patched rows use the delta-row encoding from mode 1.
   - Unchanged eye widgets are omitted entirely. Full mode is used on schema/stream start; the server chooses the smallest zlib-compressed candidate per update.
+  - Eye records are throttled to **2 fps** by default (`BROWSDR_EYE_FPS`, 0.5–20). Other decoder widgets keep their normal update rate.
 
 ---
 

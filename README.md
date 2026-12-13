@@ -60,6 +60,9 @@ WWV/DRM and other symbol/OFDM modes stay on FIR.
 For `uvicorn main:app`, set `BROWSDR_IIR=1` (and optionally
 `BROWSDR_IIR_MIN_FS=40000000`) in the environment.
 
+Decoder eye diagrams are throttled to 2 fps. Adjust with
+`--eye-fps` or `BROWSDR_EYE_FPS` (0.5–20).
+
 ## Configuration (`config.json`)
 
 ### Single radio

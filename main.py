@@ -1450,9 +1450,13 @@ if __name__ == "__main__":
                         help="use IIR decimation for phase-insensitive modes (AM, NFM, WFM)")
     parser.add_argument("--iir-min-fs", type=float, default=None,
                         help="minimum sample rate in Hz for --iir (default: 20000000)")
+    parser.add_argument("--eye-fps", type=float, default=None,
+                        help="eye-diagram telemetry rate in fps (default: 2)")
     args = parser.parse_args()
     if args.iir:
         os.environ["BROWSDR_IIR"] = "1"
     if args.iir_min_fs is not None:
         os.environ["BROWSDR_IIR_MIN_FS"] = str(args.iir_min_fs)
+    if args.eye_fps is not None:
+        os.environ["BROWSDR_EYE_FPS"] = str(args.eye_fps)
     uvicorn.run(app, host=args.host, port=args.port)
