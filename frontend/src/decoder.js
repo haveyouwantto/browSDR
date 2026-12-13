@@ -202,6 +202,24 @@ export function handleDecoderPacket(packet) {
             const count = decodeSpectrumDb(packet.subarray(pos, pos + encLen), decoderSpecBuf);
             pos += encLen;
             delta = { data: decoderSpecBuf.subarray(0, count) };
+        } else if (wtype === 'eye') {
+            if (pos + 4 > packet.length) break;
+            const traces = dv.getUint16(pos, true);
+            const points = dv.getUint16(pos + 2, true);
+            pos += 4;
+            if (pos + traces * points > packet.length) break;
+            const bytes = packet.slice(pos, pos + traces * points);
+            pos += traces * points;
+            delta = { traces, points, eye_i8: new Int8Array(bytes.buffer) };
+        } else if (wtype === 'table') {
+            if (pos + 4 > packet.length) break;
+            const slen = dv.getUint32(pos, true);
+            pos += 4;
+            if (pos + slen > packet.length) break;
+            try {
+                delta = JSON.parse(decodeUtf8(packet.subarray(pos, pos + slen)));
+            } catch (_) { /* skip a damaged table, keep reading */ }
+            pos += slen;
         } else if (wtype === 'mltext_inc') {
             if (pos + 3 > packet.length) break;
             const flags = packet[pos++];

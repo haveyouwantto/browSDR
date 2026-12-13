@@ -881,7 +881,8 @@ def slip_frame(payload: bytes) -> bytes:
 # ---------------------------------------------------------------------------
 
 _TONE_IDS = {"neutral": 0, "ok": 1, "warn": 2, "bad": 3, "info": 4}
-_SCALAR_TYPES = frozenset(("badge", "metric", "text", "meter"))
+# types that are only re-sent when their value changes
+_SCALAR_TYPES = frozenset(("badge", "metric", "text", "meter", "table"))
 
 
 def encode_decoder_schema(snap: Dict[str, object]) -> bytes:
@@ -925,6 +926,16 @@ def encode_decoder_data(
             disp = str(val.get("display", "")).encode("utf-8")[:255]
             out += struct.pack("<BBfB", slot, tone_id, fval, len(disp))
             out += disp
+        elif wtype == "eye":
+            eye = np.ascontiguousarray(val.get("eye", np.zeros((0, 0))), dtype=np.int8)
+            traces, points = eye.shape if eye.ndim == 2 else (0, 0)
+            out += struct.pack("<BHH", slot, traces, points)
+            out += eye.tobytes()
+        elif wtype == "table":
+            table = {"columns": val.get("columns", []), "rows": val.get("rows", [])}
+            raw_s = json.dumps(table, separators=(",", ":")).encode("utf-8")
+            out += struct.pack("<BI", slot, len(raw_s))
+            out += raw_s
         elif wtype == "constellation":
             scale = float(val.get("scale", 1.0) or 1.0)
             q_raw = val.get("q")
@@ -992,6 +1003,8 @@ def decoder_widgets_for_json(widgets: List[Dict[str, object]]) -> List[Dict[str,
     out: List[Dict[str, object]] = []
     for w in widgets:
         item = dict(w)
+        if "eye" in item:
+            item["eye"] = np.asarray(item["eye"]).tolist()
         if "q" in item:
             q = np.asarray(item.pop("q"), dtype=np.int8)
             sc = float(item.get("scale", 1.0) or 1.0)

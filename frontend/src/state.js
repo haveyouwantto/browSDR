@@ -1,6 +1,6 @@
 export const CANVAS_FONT_MONO = '"JetBrains Mono", "Cascadia Mono", "Consolas", "Roboto Mono", ui-monospace, monospace';
 
-export const MODES = ['AM', 'SAM', 'SAM-U', 'SAM-L', 'SAM-B', 'DSB', 'USB', 'LSB', 'CW', 'NFM', 'WFM', 'RAW', 'PSK31', 'RTTY', 'NAVTEX', 'WWV', 'DRM', 'BLE'];
+export const MODES = ['AM', 'SAM', 'SAM-U', 'SAM-L', 'SAM-B', 'DSB', 'USB', 'LSB', 'CW', 'NFM', 'WFM', 'RAW', 'PSK31', 'RTTY', 'NAVTEX', 'WWV', 'DRM', 'BLE', 'WIFI'];
 
 export const MODE_GROUPS = {
     AM: ['AM', 'SAM', 'SAM-U', 'SAM-L', 'SAM-B'],
@@ -38,6 +38,11 @@ export const ADV_DECODERS = [
         name: 'BLE',
         desc: 'Bluetooth LE advertisements (data only, 2.4 GHz)',
     },
+    {
+        mode: 'WIFI',
+        name: 'Wi-Fi',
+        desc: 'Wi-Fi beacons: SSID, BSSID, security (data only)',
+    },
 ];
 
 export const ADV_MODES = ADV_DECODERS.map(d => d.mode);
@@ -62,6 +67,7 @@ export const bwPresets = {
     'WWV': [3000, 6000, 9000],
     'DRM': [4500, 5000, 9000, 10000, 18000, 20000],
     'BLE': [2000000],
+    'WIFI': [5000000],
 };
 
 //: bandwidth a mode starts with, the first time it is selected (its own remembered
@@ -85,6 +91,7 @@ export const bwDefaults = {
     'WWV': 6000,
     'DRM': 10000,
     'BLE': 2000000,
+    'WIFI': 5000000,
 };
 
 export const PREFS_KEY = 'browSDR.prefs';

@@ -318,15 +318,14 @@ class DRMDecoder(BaseDecoder):
 
     @staticmethod
     def _services_widget(rx: DrmReceiver) -> Dict[str, object]:
+        columns = ["Service", "Type", "kbps", "Programme", "Language", "CA"]
         if not rx.locked:
-            return {"id": "label", "type": "text", "label": "Service", "value": "--"}
+            return BaseDecoder.build_table("services", "Services", columns, [])
         si = rx.sdc_info
         fac_map = rx.fac_services
         sids = sorted(set(si.labels) | set(si.audio) | set(si.data) | set(fac_map))
-        if not sids:
-            return {"id": "label", "type": "text", "label": "Service", "value": "--"}
         mux = si.mux
-        lines: List[str] = []
+        rows: List[list] = []
         for sid in sids:
             fac = fac_map.get(sid)
             name = si.labels.get(sid, "").strip() or f"Service {sid}"
@@ -350,31 +349,21 @@ class DRMDecoder(BaseDecoder):
             else:
                 kind = "Service"
                 stream_id = -1
-            parts = [name, kind]
+            kbps = ""
             if mux is not None and 0 <= stream_id < len(mux.streams):
                 a, b = mux.streams[stream_id]
-                kbps = (a + b) * 8 / 0.4 / 1000.0
-                parts.append(f"{kbps:.1f} kbps")
-            if pty:
-                parts.append(pty)
+                kbps = f"{(a + b) * 8 / 0.4 / 1000.0:.1f}"
             lang_name = fac.language_name if (fac is not None and fac.language != 0) else ""
+            language = lang_name
             lc = si.lang_country.get(sid)
             if lc is not None:
                 iso_lang, country = lc
-                if lang_name and country:
-                    parts.append(f"{lang_name} ({country})")
-                elif lang_name:
-                    parts.append(lang_name)
-                elif iso_lang and country:
-                    parts.append(f"{iso_lang} ({country})")
-                elif iso_lang or country:
-                    parts.append(iso_lang or country)
-            elif lang_name:
-                parts.append(lang_name)
-            if fac is not None and fac.ca_indication:
-                parts.append("CA")
-            lines.append(" · ".join(parts))
-        return {"id": "label", "type": "text", "label": "Service", "value": chr(10).join(lines)}
+                language = lang_name or iso_lang
+                if country:
+                    language = f"{language} ({country})" if language else country
+            ca = "yes" if fac is not None and fac.ca_indication else ""
+            rows.append([name, kind, kbps, pty, language, ca])
+        return BaseDecoder.build_table("services", "Services", columns, rows)
 
     @staticmethod
     def _audio_badge(rx: DrmReceiver, decoder=None) -> Dict[str, object]:

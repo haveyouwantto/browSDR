@@ -142,6 +142,7 @@ class NAVTEXDecoder(BaseDecoder):
 
     def __init__(self, ctx: DecoderContext) -> None:
         super().__init__(ctx)
+        self._eye_buf = np.zeros(0, np.float32)
         self.audio_lpf = lowpass(
             ctx.ch_rate, min(1000.0 + 0.5 * ctx.bw + 200.0, 4000.0), order=4
         )
@@ -211,6 +212,7 @@ class NAVTEXDecoder(BaseDecoder):
         return (pb, sb)
 
     def reset(self) -> None:
+        self._eye_buf = np.zeros(0, np.float32)
         super().reset()
         self.mon_nco.reset()
         if self._decim1 is not None:
@@ -535,6 +537,9 @@ class NAVTEXDecoder(BaseDecoder):
             self._lo_pow = 0.92 * self._lo_pow + 0.08 * float(np.mean(lo * lo))
 
             disc = m_env - s_env
+            # rolling window of about 100 symbols for the eye diagram
+            keep = int(100 * self.NAVTEX_FS / self.BAUD)
+            self._eye_buf = np.concatenate((self._eye_buf[-keep:], disc.astype(np.float32)))[-keep:]
             for d in disc:
                 self._push_disc_sample(float(d))
 
@@ -605,6 +610,7 @@ class NAVTEXDecoder(BaseDecoder):
             {"x": round(self._carrier_hz - m_sign * 0.5 * self._shift_hz, 1), "label": "S", "color": "#38bdf8"},
             {"x": round(self._carrier_hz + m_sign * 0.5 * self._shift_hz, 1), "label": "M", "color": "#f0c36d"},
         ]
+        widgets.append(self.build_eye(self._eye_buf, self.NAVTEX_FS / self.BAUD, trigger=False))
         widgets.append(
             self.build_spectrum(
                 y,

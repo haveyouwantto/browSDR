@@ -302,6 +302,62 @@ function drawSpectrumWidget(canvas, w) {
     c.fillText(`${xMax}${unit}`, width - padR, height - 2);
 }
 
+// Sort choice per table, kept when the decoder view is rebuilt.
+const tableSort = new Map();
+const tableCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+// Material "arrow_upward"
+const SORT_ICON = 'M4 12l1.41 1.41L11 7.83V20h2V7.83l5.58 5.59L20 12l-8-8-8 8z';
+
+// Numbers compare as numbers (so -41 < -25); empty cells stay at the bottom.
+function sortTableRows(rows, col, dir) {
+    return [...rows].sort((a, b) => {
+        const x = String(a[col]);
+        const y = String(b[col]);
+        if (x === '' || y === '') return (x === '') - (y === '');
+        const nx = Number(x);
+        const ny = Number(y);
+        const c = Number.isFinite(nx) && Number.isFinite(ny) ? nx - ny : tableCollator.compare(x, y);
+        return dir * c;
+    });
+}
+
+function drawEyeWidget(canvas, w) {
+    if (!canvas || !canvas.getContext) return;
+    const c = canvas.getContext('2d');
+    if (!c) return;
+    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
+    const width = Math.max(140, canvas.clientWidth || 240);
+    const height = Math.max(110, canvas.clientHeight || 150);
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.clearRect(0, 0, width, height);
+    // decision threshold and the two symbol instants
+    c.strokeStyle = 'rgba(148, 163, 184, 0.3)';
+    c.lineWidth = 1;
+    c.beginPath();
+    c.moveTo(0, height / 2);
+    c.lineTo(width, height / 2);
+    for (const x of [width / 2, 1, width - 1]) {
+        c.moveTo(x, 0);
+        c.lineTo(x, height);
+    }
+    c.stroke();
+    const { eye_i8: data, traces = 0, points = 0 } = w;
+    if (!data || points < 2) return;
+    c.strokeStyle = 'rgba(138, 180, 248, 0.35)'; // --primary
+    for (let t = 0; t < traces; t++) {
+        c.beginPath();
+        for (let i = 0; i < points; i++) {
+            const x = (i / (points - 1)) * width;
+            const y = height / 2 - (data[t * points + i] / 127) * (height / 2 - 2);
+            if (i) c.lineTo(x, y);
+            else c.moveTo(x, y);
+        }
+        c.stroke();
+    }
+}
+
 export function createDecoderSlot(w) {
     const type = w.type || 'text';
     if (type === 'badge') {
@@ -413,6 +469,132 @@ export function createDecoderSlot(w) {
             },
         };
     }
+    if (type === 'eye') {
+        const el = document.createElement('div');
+        el.className = 'dec-plot';
+        const head = document.createElement('div');
+        head.className = 'dec-plot-head';
+        const lbl = document.createElement('span');
+        const sub = document.createElement('span');
+        sub.className = 'dec-plot-sub';
+        head.appendChild(lbl);
+        head.appendChild(sub);
+        const cvs = document.createElement('canvas');
+        cvs.className = 'dec-canvas dec-constellation';
+        el.appendChild(head);
+        el.appendChild(cvs);
+        return {
+            el,
+            update(nw) {
+                lbl.textContent = nw.label || '';
+                sub.textContent = '2 symbols';
+                drawEyeWidget(cvs, nw);
+            },
+        };
+    }
+
+    if (type === 'table') {
+        const el = document.createElement('div');
+        el.className = 'dec-table';
+        const head = document.createElement('div');
+        head.className = 'dec-mltext-head';
+        const lbl = document.createElement('span');
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'dec-mltext-btn';
+        copyBtn.textContent = 'Copy';
+        head.appendChild(lbl);
+        head.appendChild(copyBtn);
+        const scroller = document.createElement('div');
+        scroller.className = 'dec-table-scroll';
+        const table = document.createElement('table');
+        const thead = document.createElement('thead');
+        const tbody = document.createElement('tbody');
+        table.appendChild(thead);
+        table.appendChild(tbody);
+        scroller.appendChild(table);
+        el.appendChild(head);
+        el.appendChild(scroller);
+
+        const key = w.id || 'table';
+        let columns = [];
+        let rows = [];
+        let shown = [];
+        let headerSig = null;
+        let headers = [];
+
+        const fillBody = () => {
+            const sort = tableSort.get(key);
+            const col = sort ? columns.indexOf(sort.name) : -1;
+            shown = col < 0 ? rows : sortTableRows(rows, col, sort.dir);
+            headers.forEach(({ th }, n) => {
+                th.setAttribute('aria-sort', n !== col ? 'none' : sort.dir > 0 ? 'ascending' : 'descending');
+            });
+            // replacing only the body keeps the scroll position and header focus
+            tbody.replaceChildren(...shown.map((cells) => {
+                const tr = document.createElement('tr');
+                for (const value of cells) {
+                    const td = document.createElement('td');
+                    td.textContent = String(value); // never innerHTML: off-air data
+                    tr.appendChild(td);
+                }
+                return tr;
+            }));
+        };
+        // click cycles ascending -> descending -> the decoder's own order
+        const toggleSort = (name) => {
+            const sort = tableSort.get(key);
+            if (!sort || sort.name !== name) tableSort.set(key, { name, dir: 1 });
+            else if (sort.dir > 0) tableSort.set(key, { name, dir: -1 });
+            else tableSort.delete(key);
+            fillBody();
+        };
+        const buildHeader = () => {
+            const tr = document.createElement('tr');
+            headers = columns.map((name) => {
+                const th = document.createElement('th');
+                const button = document.createElement('button');
+                button.type = 'button';
+                const text = document.createElement('span');
+                text.textContent = String(name);
+                const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+                icon.setAttribute('viewBox', '0 0 24 24');
+                icon.setAttribute('aria-hidden', 'true');
+                const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+                path.setAttribute('d', SORT_ICON);
+                icon.appendChild(path);
+                button.appendChild(text);
+                button.appendChild(icon);
+                button.onclick = () => toggleSort(name);
+                th.appendChild(button);
+                tr.appendChild(th);
+                return { th };
+            });
+            thead.replaceChildren(tr);
+        };
+        copyBtn.onclick = async () => {
+            const tsv = [columns, ...shown].map((r) => r.join('\t')).join('\n');
+            const ok = await copyTextToClipboard(tsv);
+            copyBtn.textContent = ok ? 'Copied' : 'Failed';
+            setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1200);
+        };
+        return {
+            el,
+            update(nw) {
+                lbl.textContent = nw.label || '';
+                if (!Array.isArray(nw.columns) || !Array.isArray(nw.rows)) return;
+                columns = nw.columns;
+                rows = nw.rows;
+                const sig = JSON.stringify(columns);
+                if (sig !== headerSig) {
+                    headerSig = sig;
+                    buildHeader();
+                }
+                fillBody();
+            },
+        };
+    }
+
     if (type === 'mltext_inc') {
         const el = document.createElement('div');
         el.className = 'dec-mltext';

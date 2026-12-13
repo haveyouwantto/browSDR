@@ -289,6 +289,63 @@ class BaseDecoder(ABC):
             p = float(np.mean(a * a))
         return float(20.0 * np.log10(max(np.sqrt(max(p, 0.0)), 1e-6)))
 
+    @staticmethod
+    def build_table(wid: str, label: str, columns: list, rows: list) -> Dict[str, object]:
+        """A table widget: ``columns`` are header names, ``rows`` lists of cells.
+
+        Cells are shown as text.  Control characters are removed because cell
+        data (SSIDs, device names) often comes off the air.  Short rows are
+        padded and extra cells dropped, so every row matches the header.
+        """
+        def cell(v) -> str:
+            return "".join(c for c in str("" if v is None else v) if c.isprintable())
+
+        n = len(columns)
+        return {
+            "id": wid, "type": "table", "label": label,
+            "columns": [cell(c) for c in columns],
+            "rows": [[cell(v) for v in list(r)[:n]] + [""] * (n - len(r)) for r in rows[:500]],
+        }
+
+    @staticmethod
+    def build_eye(
+        disc: np.ndarray, sps: float, label: str = "Eye diagram",
+        max_traces: int = 48, points: int = 64, trigger: bool = False,
+    ) -> Dict[str, object]:
+        """Eye diagram of a real FSK discriminator signal, two symbols wide.
+
+        Symbol timing comes from the zero crossings.  ``trigger=True`` aligns
+        each trace on its own transition, for asynchronous framing (RTTY's 1.5
+        stop bits); otherwise one common symbol clock is used, so timing jitter
+        and drift stay visible.
+        """
+        empty = {"id": "eye", "type": "eye", "label": label,
+                 "eye": np.zeros((0, points), np.int8)}
+        d = np.asarray(disc, np.float64)
+        if d.size < 4 * sps:
+            return empty
+        lo, hi = np.percentile(d, [5, 95])
+        if hi - lo <= 1e-12:
+            return empty
+        d = (d - (hi + lo) / 2) / ((hi - lo) / 2)
+        k = np.flatnonzero((d[1:] >= 0) != (d[:-1] >= 0))
+        if k.size < 2:
+            return empty
+        cross = k + d[k] / (d[k] - d[k + 1])            # sub-sample crossing times
+        if trigger:
+            starts = cross - 0.5 * sps
+        else:
+            phase = np.angle(np.sum(np.exp(2j * np.pi * cross / sps))) / (2 * np.pi)
+            first = ((phase - 0.5) % 1.0) * sps         # crossings land at 0.5 and 1.5 UI
+            starts = np.arange(first, d.size - 2 * sps, sps)
+        starts = starts[(starts >= 0) & (starts + 2 * sps < d.size - 1)][-max_traces:]
+        if not starts.size:
+            return empty
+        at = starts[:, None] + np.linspace(0, 2 * sps, points)
+        traces = np.interp(at, np.arange(d.size), d)
+        empty["eye"] = np.clip(np.rint(traces * 85), -127, 127).astype(np.int8)  # 1.0 -> 2/3 height
+        return empty
+
     def build_constellation(
         self,
         samples: np.ndarray,

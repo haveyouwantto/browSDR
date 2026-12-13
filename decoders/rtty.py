@@ -71,6 +71,7 @@ class RTTYDecoder(BaseDecoder):
 
     def __init__(self, ctx: DecoderContext) -> None:
         super().__init__(ctx)
+        self._eye_buf = np.zeros(0, np.float32)
         self.audio_lpf = lowpass(
             ctx.ch_rate, min(1000.0 + 0.5 * ctx.bw + 200.0, 4000.0), order=4
         )
@@ -127,6 +128,7 @@ class RTTYDecoder(BaseDecoder):
         return (pb, sb)
 
     def reset(self) -> None:
+        self._eye_buf = np.zeros(0, np.float32)
         super().reset()
         self.mon_nco.reset()
         if self._decim1 is not None:
@@ -295,6 +297,9 @@ class RTTYDecoder(BaseDecoder):
             self._lo_pow = 0.92 * self._lo_pow + 0.08 * float(np.mean(lo * lo))
 
             disc = m_env - s_env
+            # rolling window of about 100 symbols for the eye diagram
+            keep = int(100 * self.RTTY_FS / self.BAUD)
+            self._eye_buf = np.concatenate((self._eye_buf[-keep:], disc.astype(np.float32)))[-keep:]
             sub = disc[self._disc_phase::5]
             self._disc_phase = (self._disc_phase - disc.size) % 5
             for d in sub:
@@ -352,6 +357,7 @@ class RTTYDecoder(BaseDecoder):
             {"x": round(self._carrier_hz - 0.5 * self.SHIFT_HZ, 1), "label": "S", "color": "#38bdf8"},
             {"x": round(self._carrier_hz + 0.5 * self.SHIFT_HZ, 1), "label": "M", "color": "#f0c36d"},
         ]
+        widgets.append(self.build_eye(self._eye_buf, self.RTTY_FS / self.BAUD, trigger=True))
         widgets.append(
             self.build_spectrum(
                 y,

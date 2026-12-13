@@ -4,6 +4,8 @@ from __future__ import annotations
 import threading
 import time
 
+import numpy as np
+
 from . import ble
 from .data import DataDecoder
 
@@ -19,6 +21,7 @@ class BLEDecoder(DataDecoder):
         self._devices: dict = {}
         self._lock = threading.Lock()
         self._extended = 0      # extended adverts whose address we never got
+        self._eye = np.zeros(0, np.float32)
         self._followed = 0
         self._why = ""
         self._note = "waiting for the first snapshot"
@@ -31,7 +34,12 @@ class BLEDecoder(DataDecoder):
         if not channels:
             self._note = "no advertising channel in view (2402, 2426, 2480 MHz)"
             return
-        packets = ble.scan(iq, fs, center, max_offset=usable / 2)
+        began, stats = time.monotonic(), {}
+        packets = ble.scan(iq, fs, center, max_offset=usable / 2, stats=stats)
+        took = time.monotonic() - began
+        eyes = [p.pop("eye") for p in packets if "eye" in p]
+        if eyes:
+            self._eye = max(eyes, key=len)
         now = time.time()
         with self._lock:
             for pkt in packets:
@@ -51,22 +59,19 @@ class BLEDecoder(DataDecoder):
                 self._devices[pkt["address"]] = old
             self._devices = {a: d for a, d in self._devices.items()
                              if now - d["seen"] < EXPIRE_SECONDS}
-        self._note = "channels " + ", ".join(map(str, channels))
+        self._note = (f"channels {', '.join(map(str, channels))}: {stats['bursts']} bursts, "
+                      f"{len(packets)} packets in {took:.2f} s")
 
     def result_widgets(self):
         now = time.time()
         with self._lock:
             rows = sorted(self._devices.values(), key=lambda d: d["level_dbfs"], reverse=True)
-            lines = []
-            for d in rows[:60]:
-                # names come off the air: strip control characters
-                name = "".join(c for c in d.get("name", "") if c.isprintable())
-                company = f" co=0x{d['company_id']:04x}" if "company_id" in d else ""
-                if "aux_info" in d:
-                    company += f" [{d['aux_info']}]"
-                lines.append(f"{d['address']}  {d['level_dbfs']:6.1f} dB  x{d['count']}  "
-                             f"{now - d['seen']:3.0f}s  {d['type']}{company} {name}".rstrip())
+            table = [[d["address"], d.get("name", ""),
+                      f"0x{d['company_id']:04x}" if "company_id" in d else "",
+                      d["type"], d.get("aux_info", ""), f"{d['level_dbfs']:.1f}",
+                      d["count"], f"{now - d['seen']:.0f}"] for d in rows[:100]]
         return [
+            self.build_eye(self._eye, ble.SPS, label="Eye (last packet)"),
             {"id": "note", "type": "text", "label": "Status", "value": self._note},
             {"id": "followed", "type": "metric", "label": "Pointers followed",
              "value": str(self._followed), "unit": ""},
@@ -74,6 +79,6 @@ class BLEDecoder(DataDecoder):
             {"id": "ext", "type": "metric", "label": "Extended, unresolved",
              "value": str(self._extended), "unit": ""},
             {"id": "count", "type": "metric", "label": "Devices", "value": str(len(rows)), "unit": ""},
-            {"id": "log", "type": "mltext_inc", "label": "Advertisers", "mono": True,
-             "max_lines": 60, "clear": True, "value": "\n".join(lines)},
+            self.build_table("devices", "Advertisers",
+                             ["Address", "Name", "Company", "Type", "Aux", "dBFS", "Seen", "Age s"], table),
         ]

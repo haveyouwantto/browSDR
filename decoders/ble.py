@@ -6,7 +6,9 @@ inside the same capture.  The Coded PHY is not supported.
 """
 from __future__ import annotations
 import numpy as np
-from scipy.signal import firwin, upfirdn, fftconvolve
+from scipy.signal import firwin, fftconvolve
+
+from .channelizer import Capture, band_power, runs
 
 CHANNELS = {37: 2_402_000_000, 38: 2_426_000_000, 39: 2_480_000_000}
 ACCESS_ADDRESS = 0x8E89BED6
@@ -46,13 +48,8 @@ def channelise(iq: np.ndarray, fs: float, offset: float, rate: float = RATE) -> 
     decim = int(round(fs / rate))
     if decim < 1 or abs(fs / decim - rate) > 1:
         raise ValueError(f"sample rate must be a multiple of {rate / 1e6:g} MS/s")
-    # band-pass at the channel, decimate, then mix down at the low rate: much
-    # cheaper than mixing the whole wideband capture first
     taps = firwin(12 * decim + 1, 0.15 * rate, fs=fs)
-    taps = (taps * np.exp(2j * np.pi * offset / fs * np.arange(taps.size))).astype(np.complex64)
-    y = upfirdn(taps, iq, 1, decim)
-    n = np.arange(y.size, dtype=np.float64)
-    return y * np.exp(-2j * np.pi * np.mod(n * (offset * decim / fs), 1.0)).astype(np.complex64)
+    return Capture(iq).channel(taps, fs, offset, decim)
 
 
 def _parse_ad(data: bytes) -> dict:
@@ -163,6 +160,7 @@ def decode_channel(x: np.ndarray, channel: int, phy: int = 0, max_len: int = 37)
             pkt.update(channel=channel, sample=int(i), pdu=data[:end].hex(),
                        level_dbfs=round(float(10 * np.log10(power + 1e-20)), 1),
                        freq_offset_khz=round(float(dc) * rate / (2 * np.pi) / 1e3, 1))
+            pkt["eye"] = d[i:stop].astype(np.float32)
             found.append(pkt)
             busy_until = stop
             break
@@ -237,15 +235,43 @@ def follow_aux(iq, fs, center, limit, pkt, start: int) -> str:
     return "ok"
 
 
-def scan(iq: np.ndarray, fs: float, center: float, max_offset: float | None = None) -> list:
-    """Decode every advertising channel that falls inside the capture."""
+def detect(power: np.ndarray, block: int, fs: float) -> list:
+    """Sample ranges of one channel that could hold an advertising packet."""
+    hot = power > 4 * np.percentile(power, 10)
+    spans: list = []
+    for a, b in runs(hot):
+        # an advertisement lasts 80 us to 2.1 ms; longer is some other signal
+        if not 60e-6 <= (b - a) * block / fs <= 2.5e-3:
+            continue
+        lo, hi = max(0, a - 2) * block, (b + 2) * block
+        if spans and lo <= spans[-1][1]:
+            spans[-1][1] = hi                 # merge, so nothing is decoded twice
+        else:
+            spans.append([lo, hi])
+    return spans
+
+
+def scan(iq: np.ndarray, fs: float, center: float, max_offset: float | None = None,
+         stats: dict | None = None) -> list:
+    """Decode every advertising channel that falls inside the capture.
+
+    Only the stretches where a channel shows energy are channelised.
+    """
     limit = (max_offset or fs / 2) - 1e6
-    out = []
-    for ch, f in CHANNELS.items():
-        if abs(f - center) <= limit:
-            for pkt in decode_channel(channelise(iq, fs, f - center), ch):
+    channels = [c for c, f in CHANNELS.items() if abs(f - center) <= limit]
+    decim = int(round(fs / RATE))
+    block, powers = band_power(iq, fs, [CHANNELS[c] - center for c in channels], 1e6)
+    out, bursts = [], 0
+    for ch, power in zip(channels, powers):
+        for lo, hi in detect(power, block, fs):
+            bursts += 1
+            x = channelise(iq[lo:hi], fs, CHANNELS[ch] - center)
+            for pkt in decode_channel(x, ch):
+                start = lo + pkt["sample"] * decim
+                pkt["sample"] = int(start // decim)   # relative to the whole capture
                 if "aux" in pkt:
-                    start = pkt["sample"] * int(round(fs / RATE))
                     pkt["aux_status"] = follow_aux(iq, fs, center, limit, pkt, start)
                 out.append(pkt)
+    if stats is not None:
+        stats["bursts"] = bursts
     return out

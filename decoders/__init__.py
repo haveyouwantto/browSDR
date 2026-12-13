@@ -20,6 +20,7 @@ from .rtty import RTTYDecoder
 from .sam import SAMDecoder
 from .ssb import SSBDecoder
 from .wfm import WFMDecoder
+from .wifi_decoder import WiFiDecoder
 from .wwv import WWVDecoder
 
 DECODERS: Dict[str, Type[BaseDecoder]] = {}
@@ -50,6 +51,7 @@ for _cls in (
     WWVDecoder,
     DRMDecoder,
     BLEDecoder,
+    WiFiDecoder,
 ):
     register_decoder(_cls)
 
@@ -86,6 +88,7 @@ __all__ = [
     "SAMDecoder",
     "SSBDecoder",
     "WFMDecoder",
+    "WiFiDecoder",
     "WWVDecoder",
     "create_decoder",
     "get_decoder_class",
