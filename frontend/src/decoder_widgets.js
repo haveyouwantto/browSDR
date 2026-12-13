@@ -321,6 +321,22 @@ function sortTableRows(rows, col, dir) {
     });
 }
 
+function markdownCell(value) {
+    return String(value ?? '')
+        .replace(/\\/g, '\\\\')
+        .replace(/\|/g, '\\|')
+        .replace(/\r?\n/g, ' ');
+}
+
+function markdownTable(columns, rows) {
+    const line = (cells) => `| ${cells.map(markdownCell).join(' | ')} |`;
+    return [
+        line(columns),
+        `| ${columns.map(() => '---').join(' | ')} |`,
+        ...rows.map((row) => line(columns.map((_, i) => row[i] ?? ''))),
+    ].join('\n');
+}
+
 function drawEyeWidget(canvas, w) {
     if (!canvas || !canvas.getContext) return;
     const c = canvas.getContext('2d');
@@ -573,8 +589,7 @@ export function createDecoderSlot(w) {
             thead.replaceChildren(tr);
         };
         copyBtn.onclick = async () => {
-            const tsv = [columns, ...shown].map((r) => r.join('\t')).join('\n');
-            const ok = await copyTextToClipboard(tsv);
+            const ok = await copyTextToClipboard(markdownTable(columns, shown));
             copyBtn.textContent = ok ? 'Copied' : 'Failed';
             setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1200);
         };

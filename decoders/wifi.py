@@ -588,7 +588,12 @@ def _dsss_frame(sym: np.ndarray):
     frame = parse_frame(np.packbits(data, bitorder="little").tobytes())
     if frame:
         points = (d * np.exp(-1j * theta))[start + 55:start + 55 + 8 * n]
-        frame["iq"] = (points / np.mean(np.abs(points))).astype(np.complex64)
+        frame["cfo_hz"] = float(theta * 1e6 / (2 * np.pi))
+        points = points / max(np.mean(np.abs(points)), 1e-20)
+        evm = _evm_db([points], 1)
+        if evm is not None:
+            frame["evm_db"] = round(evm, 1)
+        frame["iq"] = points.astype(np.complex64)
     return frame, int(start + 56 + 8 * n)
 
 
