@@ -11,6 +11,7 @@ from .common import AudioAgc, DcBlocker, LinearResampler, deemph_sos, lowpass
 
 
 class NFMDecoder(BaseDecoder):
+    iir_ok = True
     modes = ("NFM",)
     titles = {"NFM": "NFM · Narrow FM"}
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
@@ -18,6 +19,19 @@ from .common import (
     LinearResampler,
     MultiFirDecimator,
 )
+
+
+
+def iir_enabled(fs: float) -> bool:
+    """Opt-in IIR channel decimation for phase-insensitive modes."""
+    enabled = os.environ.get("BROWSDR_IIR", "").strip().lower()
+    if enabled not in ("1", "true", "yes", "on"):
+        return False
+    try:
+        minimum = float(os.environ.get("BROWSDR_IIR_MIN_FS", "20000000"))
+    except ValueError:
+        minimum = 20_000_000.0
+    return fs >= minimum
 
 
 def _largest_prime_factor(n: int) -> int:
@@ -100,6 +114,9 @@ class BaseDecoder(ABC):
     onesided: bool = False
     #: True: no audio and no channelizer, the decoder is fed the raw capture
     data_only: bool = False
+    #: opt-in: IIR channel decimation is acceptable for this mode
+    iir_ok: bool = False
+    iir_atten: float = 45.0
 
     def __init__(self, ctx: DecoderContext) -> None:
         self.ctx = ctx
@@ -173,6 +190,8 @@ class BaseDecoder(ABC):
         decim = max(1, int(decim))
         if decim <= 1:
             return Decimator(fs, 1, passband=passband)
+        if cls.iir_ok and iir_enabled(fs):
+            return Decimator(fs, decim, passband=passband, atten=cls.iir_atten)
         ch_rate = fs / decim
         sb_final = 0.5 * ch_rate
         factors = _factor_decim_stages(fs, decim, sb_final)

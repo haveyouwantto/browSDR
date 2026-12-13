@@ -11,6 +11,7 @@ from .common import AudioAgc, DcBlocker, LinearResampler, lowpass
 
 
 class AMDecoder(BaseDecoder):
+    iir_ok = True
     modes = ("AM",)
     titles = {"AM": "AM · Envelope"}
 

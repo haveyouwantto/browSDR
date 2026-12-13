@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import os
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
 from ._accel import fm_disc_dc_fast, wfm_lmr_mix_fast
-from .base import BaseDecoder, DecoderContext
+from .base import BaseDecoder, DecoderContext, iir_enabled
 from .common import (
     AudioAgc,
     DcBlocker,
@@ -23,18 +22,9 @@ from .common import (
 from .rds import RdsDecoder
 
 
-def _wfm_iir_enabled(fs: float) -> bool:
-    enabled = os.environ.get("BROWSDR_WFM_IIR", "").strip().lower()
-    if enabled not in ("1", "true", "yes", "on"):
-        return False
-    try:
-        minimum = float(os.environ.get("BROWSDR_WFM_IIR_MIN_FS", "20000000"))
-    except ValueError:
-        minimum = 20_000_000.0
-    return fs >= minimum
-
-
 class WFMDecoder(BaseDecoder):
+    iir_ok = True
+    iir_atten = 55.0
     modes = ("WFM",)
     titles = {"WFM": "WFM · Broadcast FM"}
 
@@ -92,10 +82,10 @@ class WFMDecoder(BaseDecoder):
         ch_rate = fs / max(1, decim)
         pb = min(passband, 88e3, 0.36 * ch_rate)
         sb = min(0.48 * ch_rate, max(pb + 35e3, min(140e3, 0.5 * bw + 40e3)))
-        if _wfm_iir_enabled(fs):
+        if iir_enabled(fs):
             # Opt-in high-rate path.  IIR is much cheaper at 40-80 MS/s but has
             # non-linear phase, so it stays off unless requested at launch.
-            return Decimator(fs, decim, passband=pb, atten=55.0)
+            return Decimator(fs, decim, passband=pb, atten=cls.iir_atten)
         return _build_wfm_decimator(fs, decim, pb=pb, sb=sb, atten=55.0, bandpass=True)
 
     @property

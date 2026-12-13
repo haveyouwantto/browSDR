@@ -43,19 +43,22 @@ SoapySDRUtil --find
 
 Open <http://localhost:8073/> and click **AUDIO** to start playback.
 
-### High-rate WFM decimation
+### High-rate IIR decimation
 
-WFM normally uses linear-phase FIR decimation. At very high sample rates the
-optional IIR path is much cheaper, but it has non-linear phase. It is off by
-default and can be enabled at launch:
+AM, NFM and WFM normally use linear-phase FIR decimation. At very high sample
+rates the optional IIR path is much cheaper, but it has non-linear phase. It is
+off by default and can be enabled at launch:
 
 ```bash
-.venv/bin/python main.py --wfm-iir
-.venv/bin/python main.py --wfm-iir --wfm-iir-min-fs 40000000
+.venv/bin/python main.py --iir
+.venv/bin/python main.py --iir --iir-min-fs 40000000
 ```
 
-For `uvicorn main:app`, set `BROWSDR_WFM_IIR=1` (and optionally
-`BROWSDR_WFM_IIR_MIN_FS=40000000`) in the environment.
+Only phase-insensitive modes (AM, NFM, WFM) use the IIR path. PSK/RTTY/NAVTEX/
+WWV/DRM and other symbol/OFDM modes stay on FIR.
+
+For `uvicorn main:app`, set `BROWSDR_IIR=1` (and optionally
+`BROWSDR_IIR_MIN_FS=40000000`) in the environment.
 
 ## Configuration (`config.json`)
 
@@ -233,7 +236,7 @@ node tests/test_gestures.js             # Waterfall gestures, dial & audio toggl
 .venv/bin/python bench_dsp.py          # full run
 .venv/bin/python bench_dsp.py --quick  # shorter run
 .venv/bin/python bench_dsp.py --json   # machine-readable output
-.venv/bin/python bench_dsp.py --wfm-iir # benchmark the opt-in IIR WFM path
+.venv/bin/python bench_dsp.py --iir     # benchmark opt-in IIR (AM/NFM/WFM)
 ```
 
 Benchmarks FFTs, the stateless and incremental spectrum paths, the main

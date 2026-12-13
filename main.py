@@ -1172,13 +1172,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="browSDR web SDR server")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8073)
-    parser.add_argument("--wfm-iir", action="store_true",
-                        help="use the faster IIR WFM decimator above a sample-rate threshold")
-    parser.add_argument("--wfm-iir-min-fs", type=float, default=None,
-                        help="minimum sample rate in Hz for --wfm-iir (default: 20000000)")
+    parser.add_argument("--iir", action="store_true",
+                        help="use IIR decimation for phase-insensitive modes (AM, NFM, WFM)")
+    parser.add_argument("--iir-min-fs", type=float, default=None,
+                        help="minimum sample rate in Hz for --iir (default: 20000000)")
     args = parser.parse_args()
-    if args.wfm_iir:
-        os.environ["BROWSDR_WFM_IIR"] = "1"
-    if args.wfm_iir_min_fs is not None:
-        os.environ["BROWSDR_WFM_IIR_MIN_FS"] = str(args.wfm_iir_min_fs)
+    if args.iir:
+        os.environ["BROWSDR_IIR"] = "1"
+    if args.iir_min_fs is not None:
+        os.environ["BROWSDR_IIR_MIN_FS"] = str(args.iir_min_fs)
     uvicorn.run(app, host=args.host, port=args.port)
