@@ -6,6 +6,7 @@ from typing import Dict, Tuple, Type
 
 from .am import AMDecoder
 from .base import BaseDecoder, DecoderContext
+from .ble_decoder import BLEDecoder
 from .cw import CWDecoder
 from .dsb import DSBDecoder
 from .drm import DRMDecoder
@@ -48,6 +49,7 @@ for _cls in (
     NAVTEXDecoder,
     WWVDecoder,
     DRMDecoder,
+    BLEDecoder,
 ):
     register_decoder(_cls)
 
@@ -66,6 +68,7 @@ def create_decoder(ctx: DecoderContext) -> BaseDecoder:
 
 __all__ = [
     "AMDecoder",
+    "BLEDecoder",
     "BaseDecoder",
     "BpskDemodulator",
     "CWDecoder",

@@ -260,6 +260,9 @@ class Demodulator:
         self.mode = "AM"
         self.bw = 6000.0
         self.f_offset = 0.0
+        #: hardware tuning, only used by data-only decoders
+        self.center_freq = 0.0
+        self.usable_bw = self.fs
         self.ch_rate = self.fs
         self._stereo_enabled = True
 
@@ -343,6 +346,9 @@ class Demodulator:
         self.f_offset = f_offset
 
         decoder_cls = get_decoder_class(mode)
+        if decoder_cls.data_only:
+            self._build_data(mode, bw, decoder_cls)
+            return
         self.out_fs = decoder_cls.output_rate(mode, bw, self.fs, self.audio_fs)
 
         decim = decoder_cls.select_decim(mode, bw, self.fs, self.audio_fs)
@@ -399,8 +405,11 @@ class Demodulator:
             channel_lpf=self.channel_lpf,
             stereo_enabled=self._stereo_enabled,
         )
+        self._install(create_decoder(ctx))
+
+    def _install(self, decoder: BaseDecoder) -> None:
         old_dec = getattr(self, "decoder", None)
-        self.decoder = create_decoder(ctx)
+        self.decoder = decoder
         if old_dec is not None and old_dec is not self.decoder:
             try:
                 old_dec.close()
@@ -409,6 +418,35 @@ class Demodulator:
 
         with self._diag_lock:
             self._diag_payload = None
+
+    def _build_data(self, mode: str, bw: float, decoder_cls) -> None:
+        """No mixer or decimator: the decoder sees the capture at full rate."""
+        self.out_fs = self.audio_fs
+        self.decim, self.ch_rate = 1, self.fs
+        self.mixer = self._bp_stage = self.decimator = self.channel_lpf = None
+        self.audio_decim = self.ad1 = self.ad2 = 1
+        self._install(create_decoder(DecoderContext(
+            mode=mode, bw=bw, fs=self.fs, ch_rate=self.fs, audio_fs=self.audio_fs,
+            out_fs=self.audio_fs, audio_decim=1, ad1=1, ad2=1,
+            audio_rate=self.audio_fs, channel_lpf=None,
+        )))
+
+    def _process_data(self, chunks) -> np.ndarray:
+        now = time.monotonic()
+        diag_active = now < self._diag_until
+        diag_due = diag_active and (now - self._diag_last_ts) >= self.DIAG_INTERVAL
+        dec = self.decoder
+        dec.diag_active = diag_active
+        dec.center_freq, dec.usable_bw = self.center_freq, self.usable_bw
+        parts, widgets = [], None
+        for i, ch in enumerate(chunks):
+            audio, w = dec.process(ch, capture_diag=diag_due and i == len(chunks) - 1)
+            parts.append(audio)
+            widgets = w if w is not None else widgets
+        if widgets is not None:
+            self._diag_last_ts = time.monotonic()
+            self._capture_diag_commit(self.mode, widgets)
+        return np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
 
     def reset(self) -> None:
         self._key = None
@@ -469,6 +507,8 @@ class Demodulator:
         """Consume a block of complex baseband, return float32 audio."""
         if x.size == 0:
             return np.zeros(0, dtype=np.float32)
+        if self.decoder.data_only:
+            return self._process_data((x,))
         y = self.mixer.process(x) if self.mixer is not None else x
         y = self.decimator.process(y)
         if y.size == 0:
@@ -489,6 +529,8 @@ class Demodulator:
 
     def process_chunks(self, chunks: Tuple[np.ndarray, ...] | List[np.ndarray]) -> np.ndarray:
         """Consume one or two contiguous slices without concatenating at input rate."""
+        if self.decoder.data_only:
+            return self._process_data(chunks)
         if len(chunks) == 1:
             return self.process(chunks[0])
         parts = []

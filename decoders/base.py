@@ -98,6 +98,8 @@ class BaseDecoder(ABC):
     modes: Tuple[str, ...] = ()
     titles: Dict[str, str] = {}
     onesided: bool = False
+    #: True: no audio and no channelizer, the decoder is fed the raw capture
+    data_only: bool = False
 
     def __init__(self, ctx: DecoderContext) -> None:
         self.ctx = ctx

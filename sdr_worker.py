@@ -1404,6 +1404,8 @@ class SDRWorker:
             with client.lock:
                 if client.closed:
                     return None
+                client.demod.center_freq = self.center_freq
+                client.demod.usable_bw = self.analog_bandwidth()
                 rebuilt = client.demod.configure(
                     client.demod_mode,
                     float(client.demod_bw),
@@ -1419,7 +1421,8 @@ class SDRWorker:
                 if zero_copy and (ring.oldest > start or ring.total < start + got):
                     client.audio_ptr = max(0, ring.total - int(self.sample_rate * 0.08))
                     return None
-                if client.denoise and client.demod.mode != "RAW":
+                if (client.denoise and client.demod.mode != "RAW"
+                        and not client.demod.decoder.data_only):
                     audio = client.denoiser.process(
                         audio, strength=client.denoise_strength
                     )

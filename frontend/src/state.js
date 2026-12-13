@@ -1,6 +1,6 @@
 export const CANVAS_FONT_MONO = '"JetBrains Mono", "Cascadia Mono", "Consolas", "Roboto Mono", ui-monospace, monospace';
 
-export const MODES = ['AM', 'SAM', 'SAM-U', 'SAM-L', 'SAM-B', 'DSB', 'USB', 'LSB', 'CW', 'NFM', 'WFM', 'RAW', 'PSK31', 'RTTY', 'NAVTEX', 'WWV', 'DRM'];
+export const MODES = ['AM', 'SAM', 'SAM-U', 'SAM-L', 'SAM-B', 'DSB', 'USB', 'LSB', 'CW', 'NFM', 'WFM', 'RAW', 'PSK31', 'RTTY', 'NAVTEX', 'WWV', 'DRM', 'BLE'];
 
 export const MODE_GROUPS = {
     AM: ['AM', 'SAM', 'SAM-U', 'SAM-L', 'SAM-B'],
@@ -33,6 +33,11 @@ export const ADV_DECODERS = [
         name: 'DRM',
         desc: 'Digital Radio Mondiale (MF/HF broadcast)',
     },
+    {
+        mode: 'BLE',
+        name: 'BLE',
+        desc: 'Bluetooth LE advertisements (data only, 2.4 GHz)',
+    },
 ];
 
 export const ADV_MODES = ADV_DECODERS.map(d => d.mode);
@@ -56,6 +61,7 @@ export const bwPresets = {
     'NAVTEX': [500, 1000, 2400],
     'WWV': [3000, 6000, 9000],
     'DRM': [4500, 5000, 9000, 10000, 18000, 20000],
+    'BLE': [2000000],
 };
 
 //: bandwidth a mode starts with, the first time it is selected (its own remembered
@@ -78,6 +84,7 @@ export const bwDefaults = {
     'NAVTEX': 1000,
     'WWV': 6000,
     'DRM': 10000,
+    'BLE': 2000000,
 };
 
 export const PREFS_KEY = 'browSDR.prefs';
