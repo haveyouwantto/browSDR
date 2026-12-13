@@ -351,7 +351,8 @@ class BaseDecoder(ABC):
         d = np.asarray(disc, np.float64)
         if d.size < 4 * sps:
             return empty
-        dc = float(np.median(d))
+        lo, hi = np.percentile(d, [5, 95])
+        dc = 0.5 * (lo + hi)
         rms = float(np.sqrt(np.mean((d - dc) ** 2)))
         if rms <= 1e-12:
             return empty

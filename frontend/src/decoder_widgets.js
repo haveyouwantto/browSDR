@@ -427,16 +427,16 @@ function drawEyeWidget(canvas, w) {
     const { eye_i8: data, traces = 0, points = 0 } = w;
     if (!data || points < 2) return;
     c.strokeStyle = 'rgba(138, 180, 248, 0.35)'; // --primary
-    c.beginPath();
     for (let t = 0; t < traces; t++) {
+        c.beginPath();
         for (let i = 0; i < points; i++) {
             const x = (i / (points - 1)) * width;
             const y = height / 2 - (data[t * points + i] / 127) * (height / 2 - 2);
             if (i) c.lineTo(x, y);
             else c.moveTo(x, y);
         }
+        c.stroke();
     }
-    c.stroke();
 }
 
 export function createDecoderSlot(w) {
