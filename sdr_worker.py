@@ -649,6 +649,7 @@ class SDRWorker:
         self._fft_executor = self._new_executor("fft", "fft_threads", 2)
         self._hw_buf: Optional[np.ndarray] = None
         self.samples_seen = 0
+        self.audio_samples_seen = 0
         self.last_sample_time = 0.0
 
         # hot plug
@@ -1429,6 +1430,9 @@ class SDRWorker:
                 client.audio_fs = getattr(client.demod, "out_fs", client.demod.audio_fs)
                 agc = float(getattr(client.demod.audio_agc, "gain", 1.0) or 1.0)
                 stereo = bool(client.demod.stereo)
+                if audio.size:
+                    frames = int(audio.shape[0]) if audio.ndim > 1 else int(audio.size)
+                    self.audio_samples_seen += frames
         except Exception as exc:  # noqa: BLE001
             print(f"demod error: {type(exc).__name__}: {exc}")
             traceback.print_exc()
