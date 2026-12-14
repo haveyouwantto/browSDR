@@ -1,8 +1,6 @@
 import { $ } from './utils.js';
 
-const POLL_MS = 2000;
-let timer = null;
-let busy = false;
+let source = null;
 
 function fmtBytes(bytes) {
     const n = Number(bytes);
@@ -105,51 +103,42 @@ function render(st) {
         `PID ${proc.pid ?? '--'} · ${proc.threads ?? '--'} thr · ${fmtNumber(proc.cpu_percent, 1)}% · ${fmtBytes(proc.rss)}`);
 }
 
-async function refresh(panel) {
-    if (busy || !panel || !panel.open || document.hidden) return;
-    busy = true;
-    try {
-        const response = await fetch('/api/system', { cache: 'no-store' });
-        if (!response.ok) return;
-        render(await response.json());
-    } catch (_) {
-        /* server may be restarting; keep the last values */
-    } finally {
-        busy = false;
-    }
+function openStream(panel) {
+    if (source || typeof EventSource === 'undefined' || !panel || !panel.open || document.hidden) return;
+    source = new EventSource('/stream/system');
+    source.addEventListener('system', (event) => {
+        try {
+            render(JSON.parse(event.data));
+        } catch (_) {
+            /* ignore a damaged event, keep the last values */
+        }
+    });
+}
+
+function closeStream() {
+    if (!source) return;
+    source.close();
+    source = null;
 }
 
 export function initSystemPanel() {
-    if (typeof document === 'undefined' || typeof fetch !== 'function' || typeof setInterval !== 'function') return;
+    if (typeof document === 'undefined' || typeof EventSource === 'undefined') return;
     const panel = document.querySelector
         ? document.querySelector('details.panel[data-key="system"]') : null;
     if (!panel) return;
 
-    const start = () => {
-        if (timer) return;
-        timer = setInterval(() => refresh(panel), POLL_MS);
-    };
-    const stop = () => {
-        if (!timer) return;
-        clearInterval(timer);
-        timer = null;
-    };
-
     panel.addEventListener('toggle', () => {
-        if (panel.open) {
-            start();
-            refresh(panel);
-        } else {
-            stop();
-        }
+        if (panel.open) openStream(panel);
+        else closeStream();
     });
     if (typeof document.addEventListener === 'function') {
         document.addEventListener('visibilitychange', () => {
-            if (!document.hidden && panel.open) refresh(panel);
+            if (document.hidden) closeStream();
+            else if (panel.open) openStream(panel);
         });
     }
-    if (panel.open) {
-        start();
-        refresh(panel);
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('pagehide', closeStream);
     }
+    if (panel.open) openStream(panel);
 }

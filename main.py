@@ -762,6 +762,7 @@ async def api_settings(request: Request) -> JSONResponse:
 
 
 STREAM_KEEPALIVE_SEC = 5.0
+SYSTEM_PUSH_SEC = 2.0
 _session_streams: dict[str, set[object]] = {}
 
 
@@ -1132,6 +1133,29 @@ async def decoder_stream(session_id: str):
     finally:
         if last_demod is not None:
             last_demod.disable_diagnostics()
+
+
+async def system_stream():
+    """Push host/system stats to the System panel without client polling."""
+    while True:
+        if manager is not None:
+            workers = list(manager.workers.values())
+        elif sdr_worker is not None:
+            workers = [sdr_worker]
+        else:
+            workers = []
+        payload = _system_payload(workers)
+        yield f"event: system\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n"
+        await asyncio.sleep(SYSTEM_PUSH_SEC)
+
+
+@app.get("/stream/system")
+async def get_system_stream() -> Response:
+    return _SafeStreamingResponse(
+        _stream_guard(system_stream()),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/stream/decoder/{session_id}")

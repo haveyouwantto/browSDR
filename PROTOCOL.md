@@ -13,6 +13,7 @@ This document specifies the HTTP endpoints, framing, compression, and binary wir
 | `POST /api/session/{session_id}/device` | Switch the session to another active radio (`{"device_id": "..."}`). |
 | `GET /api/status` | Snapshot of active device status and `devices` summary (`?device_id=...` or `?session_id=...`). |
 | `GET /api/system` | Host/system snapshot: OS, CPU/load, memory, clients, radio count, SDR input throughput, audio sample rate and actual audio send bytes, network send rate/stream breakdown and process info. |
+| `GET /stream/system` | Server-Sent Events push stream of the same system snapshot for the System panel. |
 | `GET /api/session/{session_id}` | Snapshot of session demodulator settings and lag counters. |
 | `GET /api/devices` | Enumerated SoapySDR devices and active worker summaries. |
 | `POST /api/devices/add` | Open and start an additional radio worker. |
@@ -159,7 +160,14 @@ After `[0x02][schema_uid: uint32 LE]`, the remainder of the packet is a sequence
 
 ---
 
-## 5. State & Control Push Stream (`GET /stream/events/{session_id}`)
+## 5. Push Streams
+
+### 5.1 System (`GET /stream/system`)
+
+- **Transport**: Server-Sent Events (`text/event-stream`, `Cache-Control: no-store`, `X-Accel-Buffering: no`).
+- **Behavior**: Pushes `event: system` with the `/api/system` payload every `2` seconds while the System panel is open. The browser opens this stream only when the panel is visible and closes it when the panel is hidden, so there is no client-side polling.
+
+### 5.2 State & control (`GET /stream/events/{session_id}`)
 
 - **Transport**: Server-Sent Events (`text/event-stream`, `Cache-Control: no-store`, `X-Accel-Buffering: no`).
 - **Behavior**: Replaces status/session polling. Pushes an `event: state` JSON payload whenever the non-volatile state fingerprint changes (`SDRWorker.notify_state()` / `WorkerManager.notify_state()`), coalescing bursts over `30` ms and sending a `: keepalive` SSE comment every `15` s (which also refreshes `client.touch()`).
