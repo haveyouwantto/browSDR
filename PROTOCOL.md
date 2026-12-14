@@ -12,7 +12,7 @@ This document specifies the HTTP endpoints, framing, compression, and binary wir
 | `POST /control/{session_id}` | Update per-session parameters (`demod_freq`, `demod_mode`, `demod_bw`, `view_center_freq`, `zoom`, `canvas_width`, `fft_enabled`, `fft_fps`, `denoise`, `denoise_strength`, `device_id`, `center_freq`). |
 | `POST /api/session/{session_id}/device` | Switch the session to another active radio (`{"device_id": "..."}`). |
 | `GET /api/status` | Snapshot of active device status and `devices` summary (`?device_id=...` or `?session_id=...`). |
-| `GET /api/system` | Host/system snapshot: OS, CPU/load, memory, clients, radio count, SDR input throughput, network send rate/stream breakdown and process info. |
+| `GET /api/system` | Host/system snapshot: OS, CPU/load, memory, clients, radio count, SDR input throughput, decoded audio throughput, network send rate/stream breakdown and process info. |
 | `GET /api/session/{session_id}` | Snapshot of session demodulator settings and lag counters. |
 | `GET /api/devices` | Enumerated SoapySDR devices and active worker summaries. |
 | `POST /api/devices/add` | Open and start an additional radio worker. |

@@ -22,6 +22,14 @@ function fmtNumber(value, digits = 2) {
     return Number.isFinite(n) ? n.toFixed(digits) : '--';
 }
 
+function fmtSampleRate(samplesPerSecond) {
+    const n = Number(samplesPerSecond);
+    if (!Number.isFinite(n) || n <= 0) return '0 sps';
+    if (n >= 1e6) return `${(n / 1e6).toFixed(2)} Msps`;
+    if (n >= 1e3) return `${(n / 1e3).toFixed(1)} ksps`;
+    return `${n.toFixed(0)} sps`;
+}
+
 function fmtBitrate(bytesPerSecond) {
     const bits = Number(bytesPerSecond) * 8;
     if (!Number.isFinite(bits) || bits <= 0) return '0 kbit/s';
@@ -73,8 +81,12 @@ function render(st) {
     setText('sys-clients', String(st.clients ?? 0));
     setText('sys-radios', String(st.worker_count ?? 0));
     setText('sys-throughput',
-        `${fmtNumber(Number(thr.samples_per_second) / 1e6, 2)} Msps · ${fmtNumber(thr.mb_per_second, 1)} MB/s`,
-        'SDR input rate; MB/s uses 8-byte complex64 ring samples');
+        `${fmtSampleRate(thr.samples_per_second)} · ${fmtByteRate(thr.bytes_per_second)}`,
+        'SDR input rate; bytes use 8-byte complex64 ring samples');
+    const audio = st.audio || {};
+    setText('sys-audio',
+        `${fmtSampleRate(audio.samples_per_second)} · ${fmtByteRate(audio.bytes_per_second)}`,
+        'decoded audio before compression');
     const net = st.network || {};
     const netTotal = Number(net.bytes_per_second) || 0;
     const parts = [

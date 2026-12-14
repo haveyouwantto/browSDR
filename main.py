@@ -208,10 +208,14 @@ _SYS_PREV = {
     "cpu": None,
     "proc_cpu": None,
     "samples": None,
+    "audio_samples": None,
+    "audio_bytes": None,
     "cpu_pct": 0.0,
     "app_cpu_pct": 0.0,
     "sps": 0.0,
     "mbps": 0.0,
+    "audio_sps": 0.0,
+    "audio_bps": 0.0,
 }
 
 
@@ -294,6 +298,8 @@ def _read_process_rss() -> int:
 def _system_payload(workers: list[SDRWorker]) -> dict:
     now = time.monotonic()
     total_samples = sum(int(getattr(w, "samples_seen", 0) or 0) for w in workers)
+    total_audio_samples = sum(int(getattr(w, "audio_samples_seen", 0) or 0) for w in workers)
+    total_audio_bytes = sum(int(getattr(w, "audio_bytes_seen", 0) or 0) for w in workers)
     proc_cpu = os.times()
     current_proc_cpu = proc_cpu.user + proc_cpu.system
     cpu_ticks = _read_cpu_ticks()
@@ -301,6 +307,8 @@ def _system_payload(workers: list[SDRWorker]) -> dict:
     app_cpu_pct = 0.0
     sps = 0.0
     mbps = 0.0
+    audio_sps = 0.0
+    audio_bps = 0.0
 
     with _SYS_LOCK:
         prev = _SYS_PREV
@@ -322,16 +330,28 @@ def _system_payload(workers: list[SDRWorker]) -> dict:
                     mbps = sps * 8.0 / 1e6
                     prev["sps"] = sps
                     prev["mbps"] = mbps
+            if prev["audio_samples"] is not None and dt > 0:
+                d_audio = total_audio_samples - prev["audio_samples"]
+                d_audio_bytes = total_audio_bytes - prev["audio_bytes"]
+                if d_audio >= 0 and d_audio_bytes >= 0:
+                    audio_sps = d_audio / dt
+                    audio_bps = d_audio_bytes / dt
+                    prev["audio_sps"] = audio_sps
+                    prev["audio_bps"] = audio_bps
         else:
             cpu_pct = prev["cpu_pct"]
             app_cpu_pct = prev["app_cpu_pct"]
             sps = prev["sps"]
             mbps = prev["mbps"]
+            audio_sps = prev["audio_sps"]
+            audio_bps = prev["audio_bps"]
 
         prev["mono"] = now
         prev["cpu"] = cpu_ticks
         prev["proc_cpu"] = current_proc_cpu
         prev["samples"] = total_samples
+        prev["audio_samples"] = total_audio_samples
+        prev["audio_bytes"] = total_audio_bytes
 
     worker_rows = []
     clients = 0
@@ -376,8 +396,14 @@ def _system_payload(workers: list[SDRWorker]) -> dict:
         "workers": worker_rows,
         "throughput": {
             "samples_per_second": round(sps, 1),
+            "bytes_per_second": round(sps * 8.0, 1),
             "mb_per_second": round(mbps, 2),
             "total_samples": total_samples,
+        },
+        "audio": {
+            "samples_per_second": round(audio_sps, 1),
+            "bytes_per_second": round(audio_bps, 1),
+            "total_samples": total_audio_samples,
         },
         "network": _traffic_snapshot(),
         "process": {
