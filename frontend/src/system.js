@@ -83,11 +83,10 @@ function render(st) {
     setText('sys-throughput',
         `${fmtSampleRate(thr.samples_per_second)} · ${fmtByteRate(thr.bytes_per_second)}`,
         'SDR input rate; bytes use 8-byte complex64 ring samples');
-    const audio = st.audio || {};
-    setText('sys-audio',
-        `${fmtSampleRate(audio.samples_per_second)} · ${fmtByteRate(audio.bytes_per_second)}`,
-        'decoded audio before compression');
     const net = st.network || {};
+    const audioBytes = Number(net.audio_bytes_per_second) || 0;
+    setText('sys-audio', `${fmtBitrate(audioBytes)} · ${fmtByteRate(audioBytes)}`,
+        'actual compressed audio bytes sent to clients');
     const netTotal = Number(net.bytes_per_second) || 0;
     const parts = [
         ['audio', net.audio_bytes_per_second],
