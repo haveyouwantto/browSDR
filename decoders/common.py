@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -17,6 +18,40 @@ from ._accel import (
 )
 
 AUDIO_FS = 48000
+
+# ---------------------------------------------------------------------------
+# filter design selection / runtime summary
+# ---------------------------------------------------------------------------
+
+_FILTER_DESIGN_USED = set()
+_FILTER_DESIGN_LOCK = threading.Lock()
+_FIR_DESIGN_CACHE: Dict[Tuple, Tuple[np.ndarray, str]] = {}
+_FIR_DESIGN_CACHE_LOCK = threading.Lock()
+
+
+def _record_filter_design(name: str) -> None:
+    with _FILTER_DESIGN_LOCK:
+        _FILTER_DESIGN_USED.add(name)
+
+
+def filter_designs_used() -> List[str]:
+    with _FILTER_DESIGN_LOCK:
+        return sorted(_FILTER_DESIGN_USED)
+
+
+def filter_design_summary() -> str:
+    used = filter_designs_used()
+    if not used:
+        return "alias-band FIRLS + Kaiser FIR"
+    order = {"alias-band FIRLS": 0, "Kaiser FIR": 1, "IIR elliptic": 2}
+    used.sort(key=lambda name: (order.get(name, 9), name))
+    return " + ".join(used)
+
+
+def dsp_backend_summary() -> str:
+    from ._accel import NUMBA_AVAILABLE
+
+    return "NumPy/SciPy + Numba" if NUMBA_AVAILABLE else "NumPy/SciPy"
 
 
 def lowpass(fs: float, cutoff: float, order: int = 4, atten: float = 60.0) -> np.ndarray:
@@ -168,6 +203,9 @@ class Decimator:
         self.out_rate = fs_in
         self._zi: List[Optional[np.ndarray]] = [None] * len(self.stages)
         self._phase: List[int] = [0] * len(self.stages)
+        if self.stages:
+            self.design_method = "IIR elliptic"
+            _record_filter_design(self.design_method)
 
     def reset(self) -> None:
         self._zi = [None] * len(self.stages)
@@ -192,6 +230,153 @@ class Decimator:
         return y
 
 
+def _kaiser_fir_taps(
+    fs: float, passband: float, stopband: float, atten: float
+) -> np.ndarray:
+    """Classic Kaiser-window low-pass FIR (the original design)."""
+    nyq = fs / 2.0
+    passband = min(float(passband), 0.97 * stopband)
+    width = max((stopband - passband) / nyq, 1e-4)
+    numtaps, beta = signal.kaiserord(atten, width)
+    numtaps = int(max(numtaps, 3))
+    if numtaps % 2 == 0:
+        numtaps += 1
+    cutoff = 0.5 * (passband + stopband) / nyq
+    return signal.firwin(numtaps, cutoff, window=("kaiser", beta))
+
+
+def _alias_firls_spec(
+    fs: float, decim: int, passband: float, stopband: float
+):
+    """Least-squares multi-band spec for an intermediate decimation stage.
+
+    Only the passband and the bands that alias into it are constrained; the
+    large unused regions between alias bands are left as don't-care regions.
+    Returns ``None`` when no useful alias-band design exists (notably the
+    final stage, whose stopband already reaches the output Nyquist).
+    """
+    f_out = fs / decim
+    nyq_out = 0.5 * f_out
+    if decim <= 1 or stopband <= nyq_out * 1.000001:
+        return None
+    half_bw = min(nyq_out, f_out - stopband)
+    p = min(float(passband), 0.97 * stopband)
+    if half_bw <= p or half_bw <= 0.0:
+        return None
+
+    intervals = []
+    k = 1
+    while True:
+        lo = k * f_out - half_bw
+        if lo >= fs / 2.0:
+            break
+        hi = min(k * f_out + half_bw, fs / 2.0)
+        if hi > lo:
+            intervals.append((max(lo, p), hi))
+        k += 1
+        if k > 4096:
+            return None
+    if not intervals:
+        return None
+
+    merged = []
+    for lo, hi in intervals:
+        if merged and lo <= merged[-1][1] + 1e-9:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    if merged[0][0] <= p + 1e-9:
+        return None
+
+    bands = [0.0, p]
+    desired = [1.0, 1.0]
+    weights = [1.0]
+    for lo, hi in merged:
+        bands.extend((lo, hi))
+        desired.extend((0.0, 0.0))
+        weights.append(1.0)
+    return bands, desired, weights, p, merged
+
+
+def _alias_firls_ok(
+    taps: np.ndarray, fs: float, passband: float, merged, atten: float
+) -> bool:
+    points = [np.linspace(0.0, passband, 512)]
+    for lo, hi in merged:
+        points.append(np.linspace(lo, hi, 512))
+    w = np.concatenate(points)
+    _, h = signal.freqz(taps, 1.0, worN=w, fs=fs)
+    mag = np.abs(h)
+    pb = mag[:512]
+    if pb.size == 0 or float(np.max(np.abs(pb - 1.0))) > 0.002:
+        return False
+    limit = 10.0 ** (-(float(atten) + 1.0) / 20.0)
+    idx = 512
+    for _ in merged:
+        seg = mag[idx:idx + 512]
+        idx += 512
+        if seg.size and float(seg.max()) > limit:
+            return False
+    return True
+
+
+def _design_fir_taps(
+    fs: float, decim: int, passband: float, stopband: float, atten: float
+):
+    """Choose the fastest FIR design meeting the requested attenuation."""
+    key = (
+        round(float(fs), 3),
+        int(decim),
+        round(float(passband), 3),
+        round(float(stopband), 3),
+        round(float(atten), 3),
+    )
+    with _FIR_DESIGN_CACHE_LOCK:
+        cached = _FIR_DESIGN_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    kaiser = _kaiser_fir_taps(fs, passband, stopband, atten).astype(np.float64)
+    s = float(kaiser.sum())
+    if s != 0.0:
+        kaiser = kaiser / s
+    taps = kaiser.astype(np.float32)
+    method = "Kaiser FIR"
+
+    spec = _alias_firls_spec(fs, decim, passband, stopband)
+    if spec is not None and len(kaiser) > 5:
+        bands, desired, weights, p, merged = spec
+        nk = len(kaiser)
+        nt = max(3, int(nk * 0.5))
+        if nt % 2 == 0:
+            nt += 1
+        attempts = 0
+        while nt < nk and attempts < 16:
+            attempts += 1
+            try:
+                candidate = signal.firls(
+                    nt, bands, desired, weight=weights, fs=fs
+                )
+            except Exception:  # noqa: BLE001 - fall back to Kaiser
+                candidate = None
+            if candidate is not None and np.all(np.isfinite(candidate)):
+                csum = float(candidate.sum())
+                if abs(csum) > 1e-12:
+                    candidate = candidate / csum
+                    if _alias_firls_ok(candidate, fs, p, merged, atten):
+                        taps = candidate.astype(np.float32)
+                        method = "alias-band FIRLS"
+                        break
+            nt += 2
+
+    result = (taps, method)
+    with _FIR_DESIGN_CACHE_LOCK:
+        if len(_FIR_DESIGN_CACHE) >= 256:
+            _FIR_DESIGN_CACHE.clear()
+        _FIR_DESIGN_CACHE[key] = result
+    return result
+
+
 class FirDecimator:
     """Linear-phase (FIR) polyphase decimator."""
 
@@ -205,18 +390,15 @@ class FirDecimator:
     ):
         self.fs = float(fs)
         self.decim = max(1, int(decim))
-        nyq = self.fs / 2.0
         stopband = float(stopband if stopband is not None else 0.5 * self.fs / self.decim)
         passband = min(float(passband), 0.97 * stopband)
-        width = max((stopband - passband) / nyq, 1e-4)
-        numtaps, beta = signal.kaiserord(atten, width)
-        numtaps = int(max(numtaps, 3))
-        if numtaps % 2 == 0:
-            numtaps += 1
-        cutoff = 0.5 * (passband + stopband) / nyq
-        taps = signal.firwin(numtaps, cutoff, window=("kaiser", beta))
-        self.taps = taps.astype(np.float32)
+        taps, method = _design_fir_taps(
+            self.fs, self.decim, passband, stopband, atten
+        )
+        self.taps = np.array(taps, dtype=np.float32, copy=True)
         self.taps /= self.taps.sum()
+        self.design_method = method
+        _record_filter_design(method)
         self._taps_rev = np.ascontiguousarray(self.taps[::-1], dtype=np.float32)
         self.delay = (len(self.taps) - 1) // 2
         self.out_rate = self.fs / self.decim

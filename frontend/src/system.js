@@ -67,6 +67,7 @@ function render(st) {
     const mem = st.memory || {};
     const thr = st.throughput || {};
     const proc = st.process || {};
+    const dsp = st.dsp || {};
 
     const osLabel = os.pretty || `${os.name || ''} ${os.release || ''}`.trim() || '--';
     setText('sys-os', osLabel, `${os.name || ''} ${os.release || ''} ${os.machine || ''}`.trim());
@@ -101,6 +102,8 @@ function render(st) {
     setText('sys-uptime', fmtUptime(os.uptime_s));
     setText('sys-process',
         `PID ${proc.pid ?? '--'} · ${proc.threads ?? '--'} thr · ${fmtNumber(proc.cpu_percent, 1)}% · ${fmtBytes(proc.rss)}`);
+    setText('sys-filter', dsp.filter || '--');
+    setText('sys-backend', dsp.backend || '--');
 }
 
 function openStream(panel) {

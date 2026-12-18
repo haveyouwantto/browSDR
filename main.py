@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 
 import dsp
 import opus_webm
+from decoders.common import dsp_backend_summary, filter_design_summary
 from sdr_worker import SDRWorker, WorkerManager, list_devices
 
 app = FastAPI(title="browSDR")
@@ -402,6 +403,10 @@ def _system_payload(workers: list[SDRWorker]) -> dict:
             "threads": threads,
             "cpu_percent": round(app_cpu_pct, 1),
             "rss": _read_process_rss(),
+        },
+        "dsp": {
+            "filter": filter_design_summary(),
+            "backend": dsp_backend_summary(),
         },
     }
 
