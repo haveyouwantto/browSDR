@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from contextlib import contextmanager
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -23,29 +24,43 @@ AUDIO_FS = 48000
 # filter design selection / runtime summary
 # ---------------------------------------------------------------------------
 
-_FILTER_DESIGN_USED = set()
-_FILTER_DESIGN_LOCK = threading.Lock()
+_FILTER_DESIGN_LOCAL = threading.local()
 _FIR_DESIGN_CACHE: Dict[Tuple, Tuple[np.ndarray, str]] = {}
 _FIR_DESIGN_CACHE_LOCK = threading.Lock()
 
 
-def _record_filter_design(name: str) -> None:
-    with _FILTER_DESIGN_LOCK:
-        _FILTER_DESIGN_USED.add(name)
+@contextmanager
+def collect_filter_designs():
+    """Capture filter designs created by the current call chain, in order."""
+    prev = getattr(_FILTER_DESIGN_LOCAL, "entries", None)
+    if prev is not None:
+        yield prev
+        return
+    entries = []
+    _FILTER_DESIGN_LOCAL.entries = entries
+    try:
+        yield entries
+    finally:
+        _FILTER_DESIGN_LOCAL.entries = None
 
 
-def filter_designs_used() -> List[str]:
-    with _FILTER_DESIGN_LOCK:
-        return sorted(_FILTER_DESIGN_USED)
+def _record_filter_design(name: str, order: int) -> None:
+    entries = getattr(_FILTER_DESIGN_LOCAL, "entries", None)
+    if entries is not None:
+        entries.append((name, int(order)))
 
 
-def filter_design_summary() -> str:
-    used = filter_designs_used()
-    if not used:
-        return "alias-band FIRLS + Kaiser FIR"
-    order = {"alias-band FIRLS": 0, "Kaiser FIR": 1, "IIR elliptic": 2}
-    used.sort(key=lambda name: (order.get(name, 9), name))
-    return " + ".join(used)
+def _format_filter_chain(chain) -> str:
+    return " -> ".join(f"{name}({int(order)})" for name, order in chain)
+
+
+def filter_design_summary(chains=()) -> str:
+    texts = []
+    for chain in chains:
+        text = _format_filter_chain(chain)
+        if text and text not in texts:
+            texts.append(text)
+    return " | ".join(texts) if texts else "idle"
 
 
 def dsp_backend_summary() -> str:
@@ -180,6 +195,7 @@ class Decimator:
         self.fs = float(fs)
         self.decim = max(1, int(decim))
         self.stages: List[Tuple[int, np.ndarray]] = []
+        self.stage_orders: List[int] = []
         fs_in = self.fs
         if passband is None:
             passband = 0.4 * self.fs / self.decim
@@ -199,13 +215,16 @@ class Decimator:
                 order, 0.5, atten, wn, btype="low", output="sos"
             ).astype(np.float32)
             self.stages.append((factor, sos))
+            self.stage_orders.append(order)
             fs_in = out_rate
         self.out_rate = fs_in
+        self.order = sum(self.stage_orders)
         self._zi: List[Optional[np.ndarray]] = [None] * len(self.stages)
         self._phase: List[int] = [0] * len(self.stages)
         if self.stages:
             self.design_method = "IIR elliptic"
-            _record_filter_design(self.design_method)
+            for order in self.stage_orders:
+                _record_filter_design(self.design_method, order)
 
     def reset(self) -> None:
         self._zi = [None] * len(self.stages)
@@ -398,7 +417,8 @@ class FirDecimator:
         self.taps = np.array(taps, dtype=np.float32, copy=True)
         self.taps /= self.taps.sum()
         self.design_method = method
-        _record_filter_design(method)
+        self.order = len(self.taps) - 1
+        _record_filter_design(method, self.order)
         self._taps_rev = np.ascontiguousarray(self.taps[::-1], dtype=np.float32)
         self.delay = (len(self.taps) - 1) // 2
         self.out_rate = self.fs / self.decim

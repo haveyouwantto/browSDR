@@ -42,6 +42,7 @@ from decoders.common import (  # noqa: F401 - re-exported for callers
     MultiFirDecimator,
     Nco,
     Squelch,
+    collect_filter_designs,
     lowpass,
     steep_lowpass,
 )
@@ -279,6 +280,7 @@ class Demodulator:
         self._diag_lock = threading.Lock()
 
         self.decoder: BaseDecoder
+        self.filter_chain = ()
         self._build("AM", 6000.0, 0.0)
         self._chain_key = ("AM", 6000.0, self.fs)
         self._key = ("AM", 6000.0, 0.0)
@@ -342,6 +344,11 @@ class Demodulator:
         return cls.output_rate((mode or "AM").upper(), float(bw), float(fs), int(audio_fs))
 
     def _build(self, mode: str, bw: float, f_offset: float) -> None:
+        with collect_filter_designs() as entries:
+            self._build_chain(mode, bw, f_offset)
+        self.filter_chain = tuple(entries)
+
+    def _build_chain(self, mode: str, bw: float, f_offset: float) -> None:
         self.mode = mode
         self.bw = bw
         self.f_offset = f_offset

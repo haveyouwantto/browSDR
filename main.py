@@ -345,11 +345,20 @@ def _system_payload(workers: list[SDRWorker]) -> dict:
         prev["samples"] = total_samples
         prev["audio_samples"] = total_audio_samples
 
+    filter_chains = []
     worker_rows = []
     clients = 0
     for w in workers:
-        n = len(getattr(w, "clients", {}) or {})
+        client_map = getattr(w, "clients", {}) or {}
+        n = len(client_map)
         clients += n
+        for client in list(client_map.values()):
+            if getattr(client, "closed", False):
+                continue
+            demod = getattr(client, "demod", None)
+            chain = getattr(demod, "filter_chain", None)
+            if chain:
+                filter_chains.append(chain)
         worker_rows.append({
             "id": w.device_id,
             "name": w.name or w.device_id,
@@ -405,7 +414,7 @@ def _system_payload(workers: list[SDRWorker]) -> dict:
             "rss": _read_process_rss(),
         },
         "dsp": {
-            "filter": filter_design_summary(),
+            "filter": filter_design_summary(filter_chains),
             "backend": dsp_backend_summary(),
         },
     }
