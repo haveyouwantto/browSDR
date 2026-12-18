@@ -1,6 +1,8 @@
 import { $ } from './utils.js';
+import { S } from './state.js';
 
 let source = null;
+let sourceSession = null;
 
 function fmtBytes(bytes) {
     const n = Number(bytes);
@@ -108,7 +110,9 @@ function render(st) {
 
 function openStream(panel) {
     if (source || typeof EventSource === 'undefined' || !panel || !panel.open || document.hidden) return;
-    source = new EventSource('/stream/system');
+    sourceSession = S.sessionId || '';
+    const query = sourceSession ? `?session_id=${encodeURIComponent(sourceSession)}` : '';
+    source = new EventSource(`/stream/system${query}`);
     source.addEventListener('system', (event) => {
         try {
             render(JSON.parse(event.data));
@@ -122,6 +126,16 @@ function closeStream() {
     if (!source) return;
     source.close();
     source = null;
+    sourceSession = null;
+}
+
+export function refreshSystemStream() {
+    if (!source) return;
+    if ((S.sessionId || '') === (sourceSession || '')) return;
+    const panel = document.querySelector
+        ? document.querySelector('details.panel[data-key="system"]') : null;
+    closeStream();
+    if (panel && panel.open && !document.hidden) openStream(panel);
 }
 
 export function initSystemPanel() {

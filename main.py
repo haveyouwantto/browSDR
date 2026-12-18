@@ -294,7 +294,7 @@ def _read_process_rss() -> int:
         return 0
 
 
-def _system_payload(workers: list[SDRWorker]) -> dict:
+def _system_payload(workers: list[SDRWorker], session_id: str | None = None) -> dict:
     now = time.monotonic()
     total_samples = sum(int(getattr(w, "samples_seen", 0) or 0) for w in workers)
     total_audio_samples = sum(int(getattr(w, "audio_samples_seen", 0) or 0) for w in workers)
@@ -345,20 +345,23 @@ def _system_payload(workers: list[SDRWorker]) -> dict:
         prev["samples"] = total_samples
         prev["audio_samples"] = total_audio_samples
 
-    filter_chains = []
+    filter_chain = ()
+    if session_id:
+        for w in workers:
+            client = (getattr(w, "clients", None) or {}).get(session_id)
+            if client is not None and not getattr(client, "closed", False):
+                demod = getattr(client, "demod", None)
+                filter_chain = getattr(demod, "filter_chain", None) or ()
+                break
+    filter_value = (
+        filter_design_summary([filter_chain]) if filter_chain else "idle"
+    )
     worker_rows = []
     clients = 0
     for w in workers:
         client_map = getattr(w, "clients", {}) or {}
         n = len(client_map)
         clients += n
-        for client in list(client_map.values()):
-            if getattr(client, "closed", False):
-                continue
-            demod = getattr(client, "demod", None)
-            chain = getattr(demod, "filter_chain", None)
-            if chain:
-                filter_chains.append(chain)
         worker_rows.append({
             "id": w.device_id,
             "name": w.name or w.device_id,
@@ -414,7 +417,7 @@ def _system_payload(workers: list[SDRWorker]) -> dict:
             "rss": _read_process_rss(),
         },
         "dsp": {
-            "filter": filter_design_summary(filter_chains),
+            "filter": filter_value,
             "backend": dsp_backend_summary(),
         },
     }
@@ -609,14 +612,14 @@ async def api_status(device_id: str | None = None,
 
 
 @app.get("/api/system")
-async def api_system() -> dict:
+async def api_system(session_id: str | None = None) -> dict:
     if manager is not None:
         workers = list(manager.workers.values())
     elif sdr_worker is not None:
         workers = [sdr_worker]
     else:
         workers = []
-    return _system_payload(workers)
+    return _system_payload(workers, session_id=session_id)
 
 
 @app.get("/api/devices")
@@ -1149,7 +1152,7 @@ async def decoder_stream(session_id: str):
             last_demod.disable_diagnostics()
 
 
-async def system_stream():
+async def system_stream(session_id: str | None = None):
     """Push host/system stats to the System panel without client polling."""
     while True:
         if manager is not None:
@@ -1158,15 +1161,15 @@ async def system_stream():
             workers = [sdr_worker]
         else:
             workers = []
-        payload = _system_payload(workers)
+        payload = _system_payload(workers, session_id=session_id)
         yield f"event: system\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n"
         await asyncio.sleep(SYSTEM_PUSH_SEC)
 
 
 @app.get("/stream/system")
-async def get_system_stream() -> Response:
+async def get_system_stream(session_id: str | None = None) -> Response:
     return _SafeStreamingResponse(
-        _stream_guard(system_stream()),
+        _stream_guard(system_stream(session_id)),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )

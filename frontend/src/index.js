@@ -29,7 +29,7 @@ import {
     initFabBindings, buildDial, renderFab, stepBw, setDemodFreq, stepDemod,
 } from './fab.js';
 import { initUi, openSidebar, updateCanvasClock } from './ui.js';
-import { initSystemPanel } from './system.js';
+import { initSystemPanel, refreshSystemStream } from './system.js';
 import { initLock } from './lock.js';
 import { bwLabel, fmtSI } from './utils.js';
 
@@ -56,6 +56,7 @@ registerApiHooks({
     formatPpm,
     resetWaterfallOnDeviceSwitch,
     updateRecordingUi,
+    systemSessionChanged: refreshSystemStream,
 });
 
 registerWaterfallHooks({

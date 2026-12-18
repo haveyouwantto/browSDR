@@ -28,6 +28,7 @@ const hooks = {
     onUiRelayout: null,
     onUiRangeChange: null,
     onUiToast: null,
+    systemSessionChanged: null,
 };
 
 export function registerApiHooks(h) {
@@ -569,6 +570,7 @@ export async function reRegisterSession() {
             return;
         }
         S.sessionId = data.session_id;
+        if (hooks.systemSessionChanged) hooks.systemSessionChanged();
         if (data.device_id) S.currentDeviceId = data.device_id;
         if (data.devices) applyDevicesList(data.devices);
         if (data.status) {
@@ -694,6 +696,7 @@ export async function register() {
         return;
     }
     S.sessionId = data.session_id;
+    if (hooks.systemSessionChanged) hooks.systemSessionChanged();
     if (data.device_id) S.currentDeviceId = data.device_id;
     S.hwCenterFreq = data.center_freq;
     S.centerFreq = data.center_freq;
