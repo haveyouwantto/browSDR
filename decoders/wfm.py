@@ -349,6 +349,7 @@ class WFMDecoder(BaseDecoder):
                     label="FM MPX Spectrum",
                     x_unit="kHz",
                     x_scale=1000.0,
+                    n_bins=320,
                     smooth_attr="_diag_mpx_smooth",
                     markers=markers,
                     y_min=-80.0,
